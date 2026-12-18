@@ -738,7 +738,11 @@ def compute_learned_burn_rates(
     if len(history) < min_snapshots:
         return {}
 
-    # Per (series_key, account_key): chronological (ts, remaining_pct, resets_at).
+    live_index = live_window_index(current)
+    if not live_index:
+        return {}
+
+    # Per (series_key, live_account_key): chronological (ts, remaining_pct, resets_at).
     series_points: dict[tuple[str, str], dict[datetime, tuple[float, datetime | None]]] = {}
     series_window_minutes: dict[str, int] = {}
 
@@ -752,7 +756,8 @@ def compute_learned_burn_rates(
             provider = canonical_provider(str(prev_account.get("provider") or ""))
             if not provider_in_scope(current, provider):
                 continue
-            akey = account_key(prev_account.get("account") if isinstance(prev_account.get("account"), str) else None)
+            raw_account = prev_account.get("account")
+            prev_acc_str = raw_account if isinstance(raw_account, str) else None
             for prev_window in prev_account.get("windows") or []:
                 prev_remaining = prev_window.get("remaining_percent")
                 if prev_remaining is None:
@@ -772,10 +777,14 @@ def compute_learned_burn_rates(
                     window_minutes,
                     prev_window.get("window_id"),
                 )
+                live = resolve_live_window(live_index, pk, prev_acc_str)
+                if live is None:
+                    continue
+                live_akey = account_key(live["account"])
                 series_window_minutes.setdefault(pk, window_minutes)
                 resets_raw = prev_window.get("resets_at")
                 resets_at = parse_dt(str(resets_raw)) if resets_raw else None
-                series_points.setdefault((pk, akey), {})[prev_time] = (prev_remaining_f, resets_at)
+                series_points.setdefault((pk, live_akey), {})[prev_time] = (prev_remaining_f, resets_at)
 
     # Append current snapshot readings at ``now`` (takes precedence at ``now``).
     for acc in current.accounts:

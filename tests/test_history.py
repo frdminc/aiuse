@@ -1455,3 +1455,95 @@ def test_reset_boundary_does_not_invent_phantom_burn(tmp_path: Path):
         rate, n = rates["codex:-:weekly"]
         assert rate == pytest.approx(0.05, abs=0.01)
         assert n == 2
+
+
+def test_learned_burn_rates_excludes_switched_account_history(tmp_path: Path):
+    """Historical readings for a retired named account must not bleed into a newly active account."""
+    with patch("aiuse.analysis.history.snapshot_dir", return_value=tmp_path):
+        now = _now()
+        resets = now + timedelta(days=4)
+        for ago, rem in [(3.0, 90.0), (2.0, 60.0), (1.0, 30.0)]:
+            _write_ts_snapshot(
+                tmp_path,
+                now - timedelta(days=ago),
+                [
+                    {
+                        "provider": "codex",
+                        "account": "old@example.com",
+                        "windows": [
+                            {
+                                "label": "weekly",
+                                "remaining_percent": rem,
+                                "window_minutes": 10080,
+                                "resets_at": resets.isoformat(),
+                            }
+                        ],
+                    }
+                ],
+            )
+        current = Snapshot(
+            collected_at=now,
+            accounts=[
+                AccountUsage(
+                    source="codexbar",
+                    provider="codex",
+                    account="new@example.com",
+                    billing_kind=BillingKind.SUBSCRIPTION_WINDOW,
+                    windows=[
+                        QuotaWindow(
+                            label="weekly",
+                            remaining_percent=95.0,
+                            resets_at=resets,
+                            window_minutes=10080,
+                        )
+                    ],
+                )
+            ],
+        )
+        rates = compute_learned_burn_rates(current=current, retention_days=90, min_snapshots=2)
+        assert "codex:-:weekly" not in rates
+
+        # Anonymous history (e.g. provider-scoped OpenUsage) still joins an unambiguous sole live account.
+        for ago, rem in [(2.0, 90.0), (1.0, 80.0)]:
+            _write_ts_snapshot(
+                tmp_path,
+                now - timedelta(days=ago) + timedelta(minutes=5),
+                [
+                    {
+                        "provider": "codex",
+                        "account": None,
+                        "windows": [
+                            {
+                                "label": "weekly",
+                                "remaining_percent": rem,
+                                "window_minutes": 10080,
+                                "resets_at": resets.isoformat(),
+                            }
+                        ],
+                    }
+                ],
+            )
+        current_after = Snapshot(
+            collected_at=now,
+            accounts=[
+                AccountUsage(
+                    source="codexbar",
+                    provider="codex",
+                    account="new@example.com",
+                    billing_kind=BillingKind.SUBSCRIPTION_WINDOW,
+                    windows=[
+                        QuotaWindow(
+                            label="weekly",
+                            remaining_percent=70.0,
+                            resets_at=resets,
+                            window_minutes=10080,
+                        )
+                    ],
+                )
+            ],
+        )
+        rates_anon = compute_learned_burn_rates(current=current_after, retention_days=90, min_snapshots=2)
+        assert "codex:-:weekly" in rates_anon
+        rate, n = rates_anon["codex:-:weekly"]
+        assert rate == pytest.approx(0.10, abs=0.01)
+        assert n == 2
