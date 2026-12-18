@@ -12,6 +12,22 @@ Releases before 3.9.0 are in the
 
 ## [Unreleased]
 
+## [5.11.1] - 2026-12-18
+
+### Fixed
+
+- Learned burn rates now load time-strided multi-day history and compute
+  consumption across chronological same-cycle intervals with recency decay,
+  zero-burn idle inclusion, right-censored `0%` exclusion, and live-account
+  filtering. Short dense sampling bursts no longer inflate weekly burn rates or
+  misclassify under-paced pools as `slow` / `conserve`, and late-cycle pace
+  blending preserves current-cycle weight
+  ([#89](https://github.com/frdminc/aiuse/pull/89)).
+- Updated data-source upstream links for CodexBar (`steipete/CodexBar`) and
+  tokscale (`junhoyeo/tokscale`) in `README.md` and
+  `docs/collectors-caut-openusage.md`
+  ([#88](https://github.com/frdminc/aiuse/pull/88)).
+
 ## [5.11.0] - 2026-12-17
 
 ### Added
