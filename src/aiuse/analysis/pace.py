@@ -54,7 +54,11 @@ def compute_pace(
 
     r_now = used_fraction / (max(elapsed, e_min) * d_days)  # fraction/day
     if learned_rate_per_day is not None and learned_sample_count > 0:
-        lam = learned_sample_count / (learned_sample_count + 2.0)
+        elapsed_units = elapsed * d_days if duration_minutes >= 1440 else elapsed
+        current_weight = max(2.0, elapsed_units)
+        prior_cap = max(6.0, 2.0 * d_days) if duration_minutes >= 1440 else 6.0
+        prior_weight = min(float(learned_sample_count), prior_cap)
+        lam = prior_weight / (prior_weight + current_weight)
         r_hat = (1 - lam) * r_now + lam * learned_rate_per_day
         blended_n = learned_sample_count
     else:

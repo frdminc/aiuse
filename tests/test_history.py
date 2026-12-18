@@ -1164,3 +1164,294 @@ def test_chronic_waste_uses_a_time_window_not_a_file_count(tmp_path: Path):
         # 7-day lookback over daily snapshots: 8 cycles (day 0 through day 7),
         # not the 7 files the old slice happened to take.
         assert wasted[0]["sample_count"] == 8
+
+
+def _write_ts_snapshot(directory: Path, collected_at: datetime, accounts: list[dict]) -> None:
+    name = collected_at.astimezone(timezone.utc).strftime("%Y-%m-%dT%H%M%S.%fZ") + ".json"
+    payload = {"collected_at": collected_at.astimezone(timezone.utc).isoformat(), "accounts": accounts}
+    (directory / name).write_text(json.dumps(payload), encoding="utf-8")
+
+
+def test_dense_sampling_burst_does_not_starve_multiday_history(tmp_path: Path):
+    """35 ten-minute snapshots in a 5-hour burst must not crowd out multi-day history (aiuse-76z)."""
+    from aiuse.analysis.pace import classify_pace, compute_pace
+
+    with patch("aiuse.analysis.history.snapshot_dir", return_value=tmp_path):
+        now = _now()
+        resets = now + timedelta(days=1.7)
+
+        def row(rem: float) -> list[dict]:
+            return [
+                {
+                    "provider": "antigravity",
+                    "account": None,
+                    "windows": [
+                        {
+                            "label": "Gemini weekly",
+                            "window_id": "antigravity-quota-summary-gemini-weekly",
+                            "remaining_percent": rem,
+                            "window_minutes": 10080,
+                            "resets_at": resets.isoformat(),
+                        }
+                    ],
+                }
+            ]
+
+        # Five earlier days of steady light usage: 100% -> 71% over ~5 days (~5.8%/day).
+        for day_ago, rem in [(5.0, 100.0), (4.0, 94.0), (3.0, 88.0), (2.0, 82.0), (1.0, 76.0)]:
+            _write_ts_snapshot(tmp_path, now - timedelta(days=day_ago), row(rem))
+
+        # Recent 3.5-hour burst sampled every 10 minutes (22 files) + 13 flat files = 35 files > 30 cap.
+        for mins_ago in range(350, 210, -10):
+            _write_ts_snapshot(tmp_path, now - timedelta(minutes=mins_ago), row(71.4))
+        for step, mins_ago in enumerate(range(210, 0, -10), start=1):
+            rem = 71.4 - (13.4 * step / 21.0)
+            _write_ts_snapshot(tmp_path, now - timedelta(minutes=mins_ago), row(rem))
+
+        window = QuotaWindow(
+            label="Gemini weekly",
+            window_id="antigravity-quota-summary-gemini-weekly",
+            used_percent=42.0,
+            remaining_percent=58.0,
+            resets_at=resets,
+            window_minutes=10080,
+        )
+        current = Snapshot(
+            collected_at=now,
+            accounts=[
+                AccountUsage(
+                    source="codexbar",
+                    provider="antigravity",
+                    account=None,
+                    billing_kind=BillingKind.SUBSCRIPTION_WINDOW,
+                    windows=[window],
+                )
+            ],
+        )
+
+        rates = compute_learned_burn_rates(current=current, retention_days=90, min_snapshots=2)
+        assert "antigravity:gemini:weekly" in rates
+        rate, n = rates["antigravity:gemini:weekly"]
+        # True 5-day average is ~8.4%/day (slightly higher with recency decay), never ~77%/day.
+        assert 0.05 < rate < 0.15
+        # Effective samples reflect ~5 observed days, not 30+ correlated 10-minute files.
+        assert 4 <= n <= 7
+
+        pace = compute_pace(window, now=now, learned_rate_per_day=rate, learned_sample_count=n)
+        assert pace is not None
+        assert pace.projected_waste_fraction is not None
+        assert pace.projected_waste_fraction >= 0.30
+        verdict = classify_pace(
+            pace,
+            resets_at=resets,
+            waste_alert_fraction=0.30,
+            min_elapsed_fraction=0.15,
+            conserve_min_lead_hours=4.0,
+            has_learned_rate=True,
+        )
+        assert verdict == "burn"
+
+
+def test_short_burst_without_multiday_span_does_not_fabricate_weekly_rate(tmp_path: Path):
+    """5 hours of 10-minute snapshots alone must not fabricate a weekly daily burn rate."""
+    with patch("aiuse.analysis.history.snapshot_dir", return_value=tmp_path):
+        now = _now()
+        resets = now + timedelta(days=2)
+        for i in range(1, 31):
+            rem = 58.0 + (i * 0.4)
+            _write_ts_snapshot(
+                tmp_path,
+                now - timedelta(minutes=10 * i),
+                [
+                    {
+                        "provider": "antigravity",
+                        "account": None,
+                        "windows": [
+                            {
+                                "label": "Gemini weekly",
+                                "remaining_percent": rem,
+                                "window_minutes": 10080,
+                                "resets_at": resets.isoformat(),
+                            }
+                        ],
+                    }
+                ],
+            )
+        current = Snapshot(
+            collected_at=now,
+            accounts=[
+                AccountUsage(
+                    source="codexbar",
+                    provider="antigravity",
+                    account=None,
+                    billing_kind=BillingKind.SUBSCRIPTION_WINDOW,
+                    windows=[
+                        QuotaWindow(
+                            label="Gemini weekly",
+                            remaining_percent=58.0,
+                            resets_at=resets,
+                            window_minutes=10080,
+                        )
+                    ],
+                )
+            ],
+        )
+        rates = compute_learned_burn_rates(current=current, retention_days=90, min_snapshots=2)
+        assert "antigravity:gemini:weekly" not in rates
+
+
+def test_zero_burn_idle_intervals_dilute_active_bursts(tmp_path: Path):
+    """Idle intervals with remaining > 0 must count toward the denominator, not be skipped."""
+    with patch("aiuse.analysis.history.snapshot_dir", return_value=tmp_path):
+        now = _now()
+        resets = now + timedelta(days=2)
+        # Idle at 80% for 3 days, then 20% burned on the final day -> ~5%/day average (not 20%/day).
+        for ago, rem in [(4.0, 80.0), (3.0, 80.0), (2.0, 80.0), (1.0, 80.0)]:
+            _write_ts_snapshot(
+                tmp_path,
+                now - timedelta(days=ago),
+                [
+                    {
+                        "provider": "codex",
+                        "account": "u@example.com",
+                        "windows": [
+                            {
+                                "label": "weekly",
+                                "remaining_percent": rem,
+                                "window_minutes": 10080,
+                                "resets_at": resets.isoformat(),
+                            }
+                        ],
+                    }
+                ],
+            )
+        current = Snapshot(
+            collected_at=now,
+            accounts=[
+                AccountUsage(
+                    source="codexbar",
+                    provider="codex",
+                    account="u@example.com",
+                    billing_kind=BillingKind.SUBSCRIPTION_WINDOW,
+                    windows=[
+                        QuotaWindow(
+                            label="weekly",
+                            remaining_percent=60.0,
+                            resets_at=resets,
+                            window_minutes=10080,
+                        )
+                    ],
+                )
+            ],
+        )
+        rates = compute_learned_burn_rates(current=current, retention_days=90, min_snapshots=2)
+        rate, n = rates["codex:-:weekly"]
+        assert 0.04 <= rate <= 0.08
+        assert n == 4
+
+
+def test_censored_empty_intervals_excluded_from_burn_rate(tmp_path: Path):
+    """Days spent already at 0% remaining are right-censored and must not dilute burn rate."""
+    with patch("aiuse.analysis.history.snapshot_dir", return_value=tmp_path):
+        now = _now()
+        resets = now + timedelta(days=1)
+        # Burned 100% -> 0% over 2 days (50%/day), then sat exhausted at 0% for 2 more days.
+        for ago, rem in [(4.0, 100.0), (3.0, 50.0), (2.0, 0.0), (1.0, 0.0)]:
+            _write_ts_snapshot(
+                tmp_path,
+                now - timedelta(days=ago),
+                [
+                    {
+                        "provider": "claude",
+                        "account": "u@example.com",
+                        "windows": [
+                            {
+                                "label": "Claude Code weekly",
+                                "remaining_percent": rem,
+                                "window_minutes": 10080,
+                                "resets_at": resets.isoformat(),
+                            }
+                        ],
+                    }
+                ],
+            )
+        current = Snapshot(
+            collected_at=now,
+            accounts=[
+                AccountUsage(
+                    source="cswap",
+                    provider="claude",
+                    account="u@example.com",
+                    billing_kind=BillingKind.SUBSCRIPTION_WINDOW,
+                    windows=[
+                        QuotaWindow(
+                            label="Claude Code weekly",
+                            remaining_percent=0.0,
+                            resets_at=resets,
+                            window_minutes=10080,
+                        )
+                    ],
+                )
+            ],
+        )
+        rates = compute_learned_burn_rates(current=current, retention_days=90, min_snapshots=2)
+        rate, n = rates["claude:-:weekly"]
+        assert rate == pytest.approx(0.50, abs=0.02)
+        assert n == 2
+
+
+def test_reset_boundary_does_not_invent_phantom_burn(tmp_path: Path):
+    """Unspent quota expiring at a reset must not be counted as burned right before reset."""
+    with patch("aiuse.analysis.history.snapshot_dir", return_value=tmp_path):
+        now = _now()
+        prev_reset = now - timedelta(days=2) + timedelta(hours=1)
+        curr_reset = now + timedelta(days=5)
+        # Previous cycle burned ~5%/day and expired with 75% unused 1h before reset.
+        # New cycle also burns 5%/day (95% -> 90%).
+        points = [
+            (3.0, 80.0, prev_reset),
+            (2.0, 75.0, prev_reset),
+            (1.0, 95.0, curr_reset),
+        ]
+        for ago, rem, r_at in points:
+            _write_ts_snapshot(
+                tmp_path,
+                now - timedelta(days=ago),
+                [
+                    {
+                        "provider": "codex",
+                        "account": "u@example.com",
+                        "windows": [
+                            {
+                                "label": "weekly",
+                                "remaining_percent": rem,
+                                "window_minutes": 10080,
+                                "resets_at": r_at.isoformat(),
+                            }
+                        ],
+                    }
+                ],
+            )
+        current = Snapshot(
+            collected_at=now,
+            accounts=[
+                AccountUsage(
+                    source="codexbar",
+                    provider="codex",
+                    account="u@example.com",
+                    billing_kind=BillingKind.SUBSCRIPTION_WINDOW,
+                    windows=[
+                        QuotaWindow(
+                            label="weekly",
+                            remaining_percent=90.0,
+                            resets_at=curr_reset,
+                            window_minutes=10080,
+                        )
+                    ],
+                )
+            ],
+        )
+        rates = compute_learned_burn_rates(current=current, retention_days=90, min_snapshots=2)
+        rate, n = rates["codex:-:weekly"]
+        assert rate == pytest.approx(0.05, abs=0.01)
+        assert n == 2

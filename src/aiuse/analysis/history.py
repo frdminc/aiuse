@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 from collections.abc import Iterator
 from dataclasses import dataclass
@@ -633,47 +634,125 @@ def _read_snapshot_file(path: Path) -> dict[str, Any] | None:
     return data if isinstance(data, dict) else None
 
 
+def _load_strided_snapshots(
+    *,
+    now: datetime,
+    retention_days: int = _DEFAULT_RETENTION_DAYS,
+) -> list[dict[str, Any]]:
+    """Load retained snapshots across the full window without parsing every file.
+
+    Timestamped filenames encode their collection time, so dense 10-minute
+    sampling does not starve multi-day history behind a small ``max_count`` cap:
+    keep at most 1 snapshot/hour for the last 2 days (for 5-hour pools),
+    1 snapshot/6h for days 2–14, and 1 snapshot/24h beyond that. Unparsed
+    filenames (such as test fixtures) are read directly up to a safety cap.
+    """
+    directory = snapshot_dir()
+    if not directory.is_dir():
+        return []
+    cutoff = now - timedelta(days=retention_days)
+    recent_cutoff = now - timedelta(days=2)
+    mid_cutoff = now - timedelta(days=14)
+
+    timestamped: list[tuple[datetime, Path]] = []
+    unparsed: list[Path] = []
+    for entry in directory.iterdir():
+        if not entry.is_file() or entry.suffix.lower() != ".json":
+            continue
+        if entry.name == "latest.json":
+            continue
+        stamp = _snapshot_file_time(entry.name)
+        if stamp is not None:
+            timestamped.append((stamp, entry))
+        else:
+            unparsed.append(entry)
+
+    timestamped.sort(key=lambda item: item[0], reverse=True)
+    selected: list[Path] = []
+    last_kept: datetime | None = None
+    for stamp, path in timestamped:
+        if stamp < cutoff:
+            break
+        if stamp >= recent_cutoff:
+            min_gap_s = 3600.0
+        elif stamp >= mid_cutoff:
+            min_gap_s = 6.0 * 3600.0
+        else:
+            min_gap_s = 24.0 * 3600.0
+        if last_kept is not None and (last_kept - stamp).total_seconds() < min_gap_s:
+            continue
+        last_kept = stamp
+        selected.append(path)
+
+    snapshots: list[dict[str, Any]] = []
+    for path in selected + sorted(unparsed, reverse=True)[:200]:
+        data = _read_snapshot_file(path)
+        if data is None:
+            continue
+        ts_str = data.get("collected_at")
+        if ts_str:
+            collected = parse_dt(str(ts_str))
+            if collected is None or collected < cutoff:
+                continue
+        snapshots.append(data)
+    return snapshots
+
+
+def _same_cycle_interval(
+    prev_resets: datetime | None,
+    curr_resets: datetime | None,
+    prev_remaining: float,
+    curr_remaining: float,
+) -> bool:
+    """Whether two consecutive readings belong to the same quota cycle."""
+    if curr_remaining > prev_remaining + 1.0:
+        return False
+    if prev_resets is not None and curr_resets is not None:
+        return abs((curr_resets - prev_resets).total_seconds()) <= 1800
+    return True
+
+
 def compute_learned_burn_rates(
     *,
     current: Snapshot,
     retention_days: int = _DEFAULT_RETENTION_DAYS,
     min_snapshots: int = _DEFAULT_MIN_SNAPSHOTS,
 ) -> dict[str, tuple[float, int]]:
-    """Return ``{'provider:duration_kind': (avg_fraction_per_day, sample_count)}``.
+    """Return ``{'provider:pool:duration_kind': (avg_fraction_per_day, sample_count)}``.
 
     ``avg_fraction_per_day`` is remaining-percent consumed per day / 100
     (e.g. 0.30 means ~30% of the window per day).
 
-    Pairs are weighted by elapsed time so multi-minute noise does not dominate
-    day-scale samples. Snapshot pairs that straddle a window reset contribute a
-    reconstructed tail-of-cycle point instead of being dropped.
+    Measures consumption over chronological, non-overlapping same-cycle
+    intervals across time-strided history so dense sampling cannot amplify a
+    short burst into dozens of correlated samples, genuine idle intervals
+    (remaining > 0 and unchanged) dilute active bursts, right-censored empty
+    intervals (0% -> 0%) are skipped, and reset boundaries never invent phantom
+    end-of-cycle burn.
     """
-    history = load_recent_snapshots(retention_days=retention_days)
+    now = current.collected_at
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+
+    history = _load_strided_snapshots(now=now, retention_days=retention_days)
     if len(history) < min_snapshots:
         return {}
 
-    provider_window_burns: dict[str, list[tuple[float, float]]] = {}
+    # Per (series_key, account_key): chronological (ts, remaining_pct, resets_at).
+    series_points: dict[tuple[str, str], dict[datetime, tuple[float, datetime | None]]] = {}
+    series_window_minutes: dict[str, int] = {}
 
-    now = utcnow()
     for prev_data in history:
-        ts_str = prev_data.get("collected_at", "")
-        try:
-            prev_time = datetime.fromisoformat(ts_str)
-            if prev_time.tzinfo is None:
-                prev_time = prev_time.replace(tzinfo=timezone.utc)
-        except ValueError:
+        prev_time = parse_dt(str(prev_data.get("collected_at") or ""))
+        if prev_time is None or prev_time >= now:
             continue
-
-        time_delta_days = max(0.01, (now - prev_time).total_seconds() / 86400.0)
-        if time_delta_days > retention_days:
+        if (now - prev_time).total_seconds() / 86400.0 > retention_days:
             continue
-        # Weight by elapsed days (capped at 1) so 3-minute pairs barely matter.
-        weight = min(time_delta_days, 1.0)
-
         for prev_account in prev_data.get("accounts") or []:
             provider = canonical_provider(str(prev_account.get("provider") or ""))
             if not provider_in_scope(current, provider):
                 continue
+            akey = account_key(prev_account.get("account") if isinstance(prev_account.get("account"), str) else None)
             for prev_window in prev_account.get("windows") or []:
                 prev_remaining = prev_window.get("remaining_percent")
                 if prev_remaining is None:
@@ -684,62 +763,87 @@ def compute_learned_burn_rates(
                     prev_remaining_f = float(prev_remaining)
                 except (TypeError, ValueError):
                     continue
-
-                current_remaining = _find_current_remaining(current, prev_account, prev_window, match_resets=True)
-                burn_rate: float | None = None
-                pair_weight = weight
-
-                if current_remaining is not None:
-                    consumed = prev_remaining_f - current_remaining
-                    if consumed > 0:
-                        burn_rate = consumed / time_delta_days
-                    elif current_remaining > prev_remaining_f:
-                        # Same resets_at match but remaining rose — ignore.
-                        continue
-                    else:
-                        continue
-                else:
-                    # No same-cycle match: try same label (possible reset).
-                    loose = _find_current_remaining(current, prev_account, prev_window, match_resets=False)
-                    if loose is None or loose <= prev_remaining_f:
-                        continue
-                    # Reset between snapshots: attribute remaining at prev as
-                    # consumption closed out over prev → previous resets_at.
-                    resets_raw = prev_window.get("resets_at")
-                    days_to_reset = time_delta_days
-                    if resets_raw:
-                        try:
-                            resets_at = datetime.fromisoformat(str(resets_raw).replace("Z", "+00:00"))
-                            if resets_at.tzinfo is None:
-                                resets_at = resets_at.replace(tzinfo=timezone.utc)
-                            if prev_time < resets_at <= now:
-                                days_to_reset = max(0.01, (resets_at - prev_time).total_seconds() / 86400.0)
-                        except ValueError:
-                            pass
-                    burn_rate = prev_remaining_f / days_to_reset
-                    pair_weight = min(days_to_reset, 1.0)
-
-                if burn_rate is None:
-                    continue
                 window_minutes = effective_window_minutes(prev_window.get("label"), prev_window.get("window_minutes"))
-                if _duration_key(window_minutes):
-                    pk = window_series_key(
-                        provider,
-                        str(prev_window.get("label") or ""),
-                        window_minutes,
-                        prev_window.get("window_id"),
-                    )
-                    provider_window_burns.setdefault(pk, []).append((burn_rate, pair_weight))
+                if not window_minutes or not _duration_key(window_minutes):
+                    continue
+                pk = window_series_key(
+                    provider,
+                    str(prev_window.get("label") or ""),
+                    window_minutes,
+                    prev_window.get("window_id"),
+                )
+                series_window_minutes.setdefault(pk, window_minutes)
+                resets_raw = prev_window.get("resets_at")
+                resets_at = parse_dt(str(resets_raw)) if resets_raw else None
+                series_points.setdefault((pk, akey), {})[prev_time] = (prev_remaining_f, resets_at)
+
+    # Append current snapshot readings at ``now`` (takes precedence at ``now``).
+    for acc in current.accounts:
+        provider = canonical_provider(acc.provider)
+        if not provider_in_scope(current, provider):
+            continue
+        akey = account_key(acc.account)
+        for window in acc.windows:
+            rem = window.remaining()
+            if rem is None:
+                continue
+            window_minutes = effective_window_minutes(window.label, window.window_minutes)
+            if not window_minutes or not _duration_key(window_minutes):
+                continue
+            pk = window_series_key(provider, window.label, window_minutes, window.window_id)
+            series_window_minutes[pk] = window_minutes
+            resets_at = window.resets_at
+            if resets_at is not None and resets_at.tzinfo is None:
+                resets_at = resets_at.replace(tzinfo=timezone.utc)
+            series_points.setdefault((pk, akey), {})[now] = (float(rem), resets_at)
+
+    # Aggregate consecutive same-cycle intervals per series_key across accounts.
+    # Each entry holds (weighted_consumed_pct, weighted_days, raw_days).
+    aggregated: dict[str, list[float]] = {}
+    for (pk, _akey), by_ts in series_points.items():
+        if len(by_ts) < 2:
+            continue
+        wm = series_window_minutes[pk]
+        win_days = wm / 1440.0
+        max_gap_days = min(max(win_days, 1.0), 7.0)
+        half_life_days = 30.0 if wm >= 28 * 1440 else 14.0
+
+        ordered = sorted(by_ts.items(), key=lambda item: item[0])
+        w_consumed = 0.0
+        w_days = 0.0
+        raw_days = 0.0
+        for (t_a, (r_a, ra_a)), (t_b, (r_b, ra_b)) in zip(ordered, ordered[1:], strict=False):
+            dt_days = (t_b - t_a).total_seconds() / 86400.0
+            if dt_days <= 0.0 or dt_days > max_gap_days:
+                continue
+            if not _same_cycle_interval(ra_a, ra_b, r_a, r_b):
+                continue
+            # Already exhausted throughout the interval: right-censored, cannot burn.
+            if r_a <= 0.0 and r_b <= 0.0:
+                continue
+            consumed = max(0.0, r_a - r_b)
+            age_days = max(0.0, (now - t_b).total_seconds() / 86400.0 + dt_days / 2.0)
+            decay = math.pow(0.5, age_days / half_life_days)
+            w_consumed += consumed * decay
+            w_days += dt_days * decay
+            raw_days += dt_days
+        if raw_days > 0.0 and w_days > 0.0:
+            acc_totals = aggregated.setdefault(pk, [0.0, 0.0, 0.0])
+            acc_totals[0] += w_consumed
+            acc_totals[1] += w_days
+            acc_totals[2] += raw_days
 
     rates: dict[str, tuple[float, int]] = {}
-    for pk, burns in provider_window_burns.items():
-        if len(burns) < 2:
+    for pk, (w_consumed, w_days, raw_days) in aggregated.items():
+        wm = series_window_minutes[pk]
+        win_days = wm / 1440.0
+        min_span_days = min(0.5, win_days * 0.5)
+        if raw_days < min_span_days or w_days <= 0.0:
             continue
-        total_w = sum(w for _, w in burns)
-        if total_w <= 0:
-            continue
-        avg_burn_pct = sum(b * w for b, w in burns) / total_w
-        rates[pk] = (avg_burn_pct / 100.0, len(burns))
+        avg_burn_pct = w_consumed / w_days
+        unit_days = 1.0 if wm >= 1440 else max(win_days, 1.0 / 24.0)
+        effective_n = max(1, round(raw_days / unit_days))
+        rates[pk] = (avg_burn_pct / 100.0, effective_n)
     return rates
 
 

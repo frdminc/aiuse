@@ -256,3 +256,23 @@ def test_early_window_on_pace_even_if_usage_looks_high():
         has_learned_rate=False,
     )
     assert kind == "on_pace"
+
+
+def test_compute_pace_late_window_gives_current_cycle_real_weight():
+    """Late in a weekly cycle, large learned_sample_count must not crush current-cycle pace."""
+    now = _now()
+    # 75% elapsed (5.25 days into 7-day cycle), 21% used -> r_now = 0.04/day.
+    window = QuotaWindow(
+        label="Weekly",
+        used_percent=21.0,
+        remaining_percent=79.0,
+        resets_at=now + timedelta(days=1.75),
+        window_minutes=10080,
+    )
+    pace = compute_pace(window, now=now, learned_rate_per_day=0.25, learned_sample_count=60)
+    assert pace is not None
+    assert pace.projected_used_fraction is not None
+    # With capped prior (14) vs 5.25 elapsed days (~27% current weight), r_hat ≈ 0.193/day
+    # rather than ~0.243/day (97% prior weight), so projected waste stays clearly above 40%.
+    assert pace.projected_waste_fraction is not None
+    assert pace.projected_waste_fraction > 0.40
