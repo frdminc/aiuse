@@ -240,7 +240,18 @@ def collect_watch_frame(
     ledger_sample = None
     # Only a live collect has rows arriving one collector at a time. A frame
     # read from disk (returned above) is already complete, so it sends nothing partial.
-    collect = run_collectors if on_progress is None else (lambda cfg: run_collectors(cfg, on_progress=on_progress))
+    if on_progress is None:
+        collect: Callable[[dict[str, Any]], Snapshot] = run_collectors
+    else:
+
+        def _report_progress(progress: Snapshot, pending: list[str]) -> None:
+            apply_credit_overrides_to_snapshot(progress, config)
+            apply_shared_rate_gate_to_snapshot(progress)
+            on_progress(progress, pending)
+
+        def collect(cfg: dict[str, Any]) -> Snapshot:
+            return run_collectors(cfg, on_progress=_report_progress)
+
     if persist:
         snapshot, ledger_sample, _ledger_error = sampler.collect_with_ledger(config, collect)
     else:

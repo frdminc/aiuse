@@ -482,7 +482,7 @@ def _run_collectors(
                 except Exception as exc:  # noqa: BLE001
                     snapshot.collector_errors.append(f"{name}: {exc}")
                 if on_progress is not None and pending:
-                    on_progress(_progress_snapshot(copy.deepcopy(snapshot), config), sorted(pending))
+                    on_progress(_progress_snapshot(snapshot, config), sorted(pending))
         except KeyboardInterrupt:
             pool.shutdown(wait=False, cancel_futures=True)
             raise
@@ -544,21 +544,44 @@ def _drop_out_of_scope(
 def _progress_snapshot(snapshot: Snapshot, config: dict[str, Any]) -> Snapshot:
     """A display copy of a collect that is still running.
 
-    Source picking and the cross-check wait for the finished snapshot, so a
-    provider two collectors both report can show twice until the last one
-    lands. The same rows a finished run would hide are dropped here too.
+    Runs the same pure in-memory scope filtering, hidden-pool removal, credit
+    merging, source selection, and status annotations as a finished run so
+    multi-collector providers do not duplicate and hidden pools do not flash
+    onto ``aiuse watch`` while a slow collector is still pending.
     """
+    raw_collectors = config.get("collectors")
+    collectors_cfg: dict[str, Any] = raw_collectors if isinstance(raw_collectors, dict) else {}
+    raw_analysis = config.get("analysis")
+    analysis_cfg = raw_analysis if isinstance(raw_analysis, dict) else {}
+    try:
+        fresh_threshold = float(analysis_cfg.get("fresh_threshold_seconds") or FRESH_THRESHOLD_SECONDS_DEFAULT)
+    except (TypeError, ValueError):
+        fresh_threshold = FRESH_THRESHOLD_SECONDS_DEFAULT
+    disabled_services = _disabled_services(config)
     progress = Snapshot(
         collected_at=snapshot.collected_at,
         aiuse_version=snapshot.aiuse_version,
-        accounts=list(snapshot.accounts),
+        accounts=copy.deepcopy(snapshot.accounts),
         uninstalled_tools=list(snapshot.uninstalled_tools),
         collector_errors=list(snapshot.collector_errors),
-        disabled_services=dict(_disabled_services(config)),
+        disabled_services=dict(disabled_services),
     )
     _drop_out_of_scope(
-        progress, config, set(_disabled_services(config)) | blocked_providers(config), requested_providers(config)
+        progress, config, set(disabled_services) | blocked_providers(config), requested_providers(config)
     )
+    progress.hidden_pools = _apply_hidden_pools(progress.accounts, config)
+    _merge_grok_extra_credits(progress.accounts)
+    usage_sources = config.get("usage_sources") if isinstance(config.get("usage_sources"), dict) else None
+    progress.accounts, progress.cross_checks = _select_and_cross_check(
+        progress.accounts,
+        cswap_authoritative=_enabled(collectors_cfg, "cswap"),
+        account_aliases=config.get("account_aliases"),
+        usage_sources=usage_sources,
+        fresh_threshold_seconds=fresh_threshold,
+    )
+    _apply_lapsed_accounts(progress.accounts, config)
+    _apply_operator_gates(progress.accounts, config)
+    _apply_client_limit_notes(progress.accounts, config)
     return progress
 
 

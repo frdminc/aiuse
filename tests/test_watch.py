@@ -1428,3 +1428,120 @@ def test_watch_reexecs_when_install_is_upgraded(monkeypatch, tmp_path):
     assert code == 0
     assert len(fakes.regular.starts) == 1
     assert exec_calls == [(str(target_bin), [str(target_bin), "watch", "-i", "60"])]
+
+
+def test_progress_snapshot_deduplicates_sources_merges_grok_and_applies_hidden_pools():
+    """Mid-collection progress frames must not duplicate multi-collector rows or flash hidden pools (aiuse-3rp)."""
+    from aiuse.collectors.runner import _progress_snapshot
+    from aiuse.models import UsageCredits
+
+    now = utcnow()
+    reset = now + timedelta(days=5)
+    raw = Snapshot(
+        collected_at=now,
+        accounts=[
+            AccountUsage(
+                source="cswap",
+                provider="claude",
+                account="user@example.com",
+                billing_kind=BillingKind.SUBSCRIPTION_WINDOW,
+                windows=[QuotaWindow(label="Claude Code weekly", used_percent=70.0, resets_at=reset)],
+            ),
+            AccountUsage(
+                source="codexbar",
+                provider="claude",
+                account="user@example.com",
+                billing_kind=BillingKind.SUBSCRIPTION_WINDOW,
+                windows=[QuotaWindow(label="Claude Code weekly", used_percent=69.0, resets_at=reset)],
+            ),
+            AccountUsage(
+                source="codexbar",
+                provider="grok",
+                account="user@example.com",
+                billing_kind=BillingKind.SUBSCRIPTION_WINDOW,
+                windows=[QuotaWindow(label="Grok weekly", used_percent=2.0, resets_at=reset)],
+            ),
+            AccountUsage(
+                source="paseo",
+                provider="grok",
+                account="user@example.com",
+                billing_kind=BillingKind.SUBSCRIPTION_WINDOW,
+                windows=[QuotaWindow(label="Grok weekly", used_percent=2.0, resets_at=reset)],
+            ),
+            AccountUsage(
+                source="grok_billing",
+                provider="grok",
+                account="user@example.com",
+                billing_kind=BillingKind.SUBSCRIPTION_WINDOW,
+                usage_credits=UsageCredits(remaining=5.0),
+            ),
+            AccountUsage(
+                source="codexbar",
+                provider="cursor",
+                account=None,
+                billing_kind=BillingKind.SUBSCRIPTION_WINDOW,
+                windows=[
+                    QuotaWindow(label="auto", window_id="secondary", used_percent=40.0, resets_at=reset),
+                    QuotaWindow(label="grok-bot", window_id="cursor-grok-bot", used_percent=18.0, resets_at=reset),
+                ],
+            ),
+        ],
+    )
+    config = {
+        "collectors": {"cswap": True, "codexbar": True, "paseo": True},
+        "hidden_pools": {"cursor/grok-bot": "shown on dedicated Grok Bot row"},
+    }
+    progress = _progress_snapshot(raw, config)
+
+    # Raw accumulating snapshot is untouched.
+    assert len(raw.accounts) == 6
+    assert len(raw.accounts[-1].windows) == 2
+
+    # Progress snapshot deduplicates claude & grok, folds grok_billing credits, and drops cursor/grok-bot.
+    claude_rows = [a for a in progress.accounts if a.provider == "claude"]
+    assert len(claude_rows) == 1
+    assert claude_rows[0].source == "cswap"
+
+    grok_rows = [a for a in progress.accounts if a.provider == "grok"]
+    assert len(grok_rows) == 1
+    assert grok_rows[0].usage_credits is not None
+    assert grok_rows[0].usage_credits.remaining == pytest.approx(5.0)
+
+    cursor_rows = [a for a in progress.accounts if a.provider == "cursor"]
+    assert len(cursor_rows) == 1
+    assert [w.label for w in cursor_rows[0].windows] == ["auto"]
+    assert "cursor/grok_bot" in progress.hidden_pools
+
+
+def test_collect_watch_frame_applies_overlays_to_progress_frames(monkeypatch):
+    """Progress frames emitted by collect_watch_frame also receive credit overrides and rate gates."""
+    seen: list[Snapshot] = []
+    override_calls: list[Snapshot] = []
+    gate_calls: list[Snapshot] = []
+
+    def fake_run_collectors(cfg, on_progress=None):
+        partial = _snap()
+        if on_progress is not None:
+            on_progress(partial, ["google_developer"])
+        return _snap()
+
+    monkeypatch.setattr("aiuse.watch.run_collectors", fake_run_collectors)
+    monkeypatch.setattr("aiuse.watch.analyze_use_or_lose", lambda *_a, **_k: [])
+    monkeypatch.setattr("aiuse.watch.maybe_local_runtime_alerts", lambda *_a, **_k: [])
+    monkeypatch.setattr(
+        "aiuse.watch.apply_credit_overrides_to_snapshot",
+        lambda snap, _cfg: (override_calls.append(snap), False)[1],
+    )
+    monkeypatch.setattr(
+        "aiuse.watch.apply_shared_rate_gate_to_snapshot",
+        lambda snap: (gate_calls.append(snap), False)[1],
+    )
+
+    collect_watch_frame(
+        {"collectors": {}},
+        persist=False,
+        on_progress=lambda snap, _pending: seen.append(snap),
+    )
+    assert len(seen) == 1
+    assert seen[0] in override_calls
+    assert seen[0] in gate_calls
