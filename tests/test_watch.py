@@ -1514,10 +1514,10 @@ def test_progress_snapshot_deduplicates_sources_merges_grok_and_applies_hidden_p
 
 
 def test_collect_watch_frame_applies_overlays_to_progress_frames(monkeypatch):
-    """Progress frames emitted by collect_watch_frame also receive credit overrides and rate gates."""
+    """Progress frames emitted by collect_watch_frame apply overlays without persisting rate-gate evidence."""
     seen: list[Snapshot] = []
     override_calls: list[Snapshot] = []
-    gate_calls: list[Snapshot] = []
+    gate_calls: list[tuple[Snapshot, bool]] = []
 
     def fake_run_collectors(cfg, on_progress=None):
         partial = _snap()
@@ -1534,14 +1534,59 @@ def test_collect_watch_frame_applies_overlays_to_progress_frames(monkeypatch):
     )
     monkeypatch.setattr(
         "aiuse.watch.apply_shared_rate_gate_to_snapshot",
-        lambda snap: (gate_calls.append(snap), False)[1],
+        lambda snap, *, record=True: (gate_calls.append((snap, record)), False)[1],
     )
 
-    collect_watch_frame(
+    final_snap, _ = collect_watch_frame(
         {"collectors": {}},
         persist=False,
         on_progress=lambda snap, _pending: seen.append(snap),
     )
     assert len(seen) == 1
     assert seen[0] in override_calls
-    assert seen[0] in gate_calls
+    assert (seen[0], False) in gate_calls
+    assert (final_snap, True) in gate_calls
+
+
+def test_apply_shared_rate_gate_to_snapshot_record_false_does_not_persist(monkeypatch):
+    """Read-only progress gate application must never latch evidence into the durable store."""
+    from aiuse.analysis.selfdescribe import apply_shared_rate_gate_to_snapshot
+
+    now = utcnow()
+    reset = now + timedelta(days=3)
+    recorded: list[tuple] = []
+    monkeypatch.setattr("aiuse.omp_rate_events.omp_has_active_api_key", lambda **_k: False)
+    monkeypatch.setattr("aiuse.rate_gates.active_gate", lambda *_a, **_k: None)
+    monkeypatch.setattr("aiuse.rate_gates.record_evidence", lambda *a, **k: recorded.append((a, k)))
+
+    snap = Snapshot(
+        collected_at=now,
+        accounts=[
+            AccountUsage(
+                source="codexbar",
+                provider="claude",
+                account="u@example.com",
+                billing_kind=BillingKind.SUBSCRIPTION_WINDOW,
+                windows=[
+                    QuotaWindow(
+                        label="Claude Code weekly",
+                        used_percent=100.0,
+                        remaining_percent=0.0,
+                        window_minutes=10080,
+                        resets_at=reset,
+                    )
+                ],
+            ),
+            AccountUsage(
+                source="omp",
+                provider="omp",
+                account="u@example.com",
+                billing_kind=BillingKind.PREPAID_BALANCE,
+                balance_usd=50.0,
+            ),
+        ],
+    )
+    applied = apply_shared_rate_gate_to_snapshot(snap, now=now, record=False)
+    assert applied is True
+    assert recorded == []
+    assert snap.accounts[1].rate_gated_by is not None

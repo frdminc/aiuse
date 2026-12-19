@@ -246,7 +246,7 @@ def collect_watch_frame(
 
         def _report_progress(progress: Snapshot, pending: list[str]) -> None:
             apply_credit_overrides_to_snapshot(progress, config)
-            apply_shared_rate_gate_to_snapshot(progress)
+            apply_shared_rate_gate_to_snapshot(progress, record=False)
             on_progress(progress, pending)
 
         def collect(cfg: dict[str, Any]) -> Snapshot:

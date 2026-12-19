@@ -970,7 +970,7 @@ def _gated_available_at(account: Mapping[str, Any], gate_reset: datetime) -> str
     return (max(gate_reset, own) if own is not None else gate_reset).isoformat()
 
 
-def apply_shared_rate_gate_to_snapshot(snapshot: Snapshot, *, now: datetime | None = None) -> bool:
+def apply_shared_rate_gate_to_snapshot(snapshot: Snapshot, *, now: datetime | None = None, record: bool = True) -> bool:
     """Mirror the dict-world omp rate gate onto ``Snapshot`` model accounts.
 
     Sets ``AccountUsage.rate_gated_by`` and a note on omp accounts so model
@@ -1042,7 +1042,7 @@ def apply_shared_rate_gate_to_snapshot(snapshot: Snapshot, *, now: datetime | No
     )
     if headroom_seen:
         gate_reset = None  # derivation is void: an observed account has headroom
-    if gate_reset is not None:
+    if gate_reset is not None and record:
         record_evidence(
             "omp",
             resets_at=gate_reset,
