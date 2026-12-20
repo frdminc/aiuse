@@ -2813,3 +2813,410 @@ def test_alert_only_row_scope_matches_matrix_pool_scope(provider, window_label, 
     rendered = render_clock_matrix([alert], snapshot=Snapshot(collected_at=now, accounts=[]), color=False, width=140)
     if expected_scope != "—":
         assert expected_scope in rendered
+
+
+# ---------------------------------------------------------------------------
+# Hardening guards: non-finite/bool/overflow values, timezones, config types,
+# and untrusted ANSI / control-character stripping
+# ---------------------------------------------------------------------------
+
+
+def test_colored_bar_guards_nonfinite_bool_negzero_and_width():
+    from typing import Any
+
+    from aiuse.report import _colored_bar
+
+    plain = _Style(False)
+    colored = _Style(True)
+    for bad in (float("nan"), float("inf"), float("-inf"), True, False):
+        bad_val: Any = bad
+        assert _colored_bar(bad_val, plain) == "[????????????]"
+        assert _colored_bar(bad_val, colored) == "\033[2m[????????????]\033[0m"
+    assert _colored_bar(-0.0, plain) == "[------------]"
+    assert _colored_bar(50.0, plain, width=0) == "[======------]"
+    bad_width: Any = True
+    assert _colored_bar(50.0, plain, width=bad_width) == "[======------]"
+    assert _colored_bar(80.0, colored) == "\033[33m[==========--]\033[0m"
+
+
+def test_human_deadline_time_bucket_and_reset_span_guards():
+    from typing import Any
+
+    from aiuse.report import _time_bucket
+
+    for bad in (float("nan"), float("inf"), float("-inf"), True, False, 10**400):
+        bad_val: Any = bad
+        assert _human_deadline(bad_val) == "before the next reset (time unknown)"
+        assert _human_deadline(bad_val, estimated=True) == "before the next reset (time unknown)"
+        assert _time_bucket(bad_val) == "later / unknown reset"
+        assert _format_reset_span(bad_val) is None
+
+    assert _human_deadline(1e308) == "before the next reset (time unknown)"
+    assert _human_deadline(1e308, estimated=True) == "before the next reset (time unknown)"
+    assert _time_bucket(1e308) == "later / unknown reset"
+    assert _format_reset_span(1e308) is None
+
+    assert _human_deadline(-0.0) == "immediately (reset imminent or past)"
+    assert _time_bucket(-0.0) == "within 24 hours"
+    span_zero = _format_reset_span(-0.0)
+    assert span_zero is not None and span_zero.plain() == "now"
+
+
+def test_dollar_and_percent_formatters_guard_invalid_numbers():
+    from typing import Any
+
+    from aiuse.report import (
+        _format_remaining_percent,
+        _format_used_percent,
+        _positive_usd,
+        _usage_credits_lines,
+        _used_percent,
+        _window_use_urgency,
+    )
+
+    for bad in (float("nan"), float("inf"), float("-inf"), True, False, 10**400):
+        bad_val: Any = bad
+        assert _positive_usd(bad_val) is None
+        assert _format_used_percent(bad_val) == "?"
+        assert _format_remaining_percent(bad_val) == "?"
+        rendered = dollar_meter("down", "plan", bad_val, bad_val)
+        assert "nan" not in rendered.lower()
+        assert "inf" not in rendered.lower()
+        assert "$-0.00" not in rendered
+        compact = dollar_meter("up", "PAYG", bad_val, bad_val, compact=True)
+        assert "nan" not in compact.lower()
+        assert "inf" not in compact.lower()
+        assert "$-0.00" not in compact
+
+    assert _positive_usd(-0.0) is None
+    assert dollar_meter("down", "prepaid", -0.0) == "↓ $0.00 prepaid"
+    assert dollar_meter("down", "prepaid", -0.001) == "↓ $0.00 prepaid"
+    assert dollar_meter("down", "prepaid", -0.0, -0.0, compact=True) == "↓$0.00/$0.00 prepaid"
+    assert _format_used_percent(-0.0) == "0%"
+    assert _format_remaining_percent(-0.0) == "0%"
+
+    bad_credits: Any = UsageCredits(
+        used=float("nan"),
+        limit=float("inf"),
+        remaining=-0.001,
+        currency="USD\x1b[31m\x07",
+    )
+    lines = _usage_credits_lines(bad_credits, _Style(False))
+    joined = "\n".join(lines)
+    assert "nan" not in joined.lower()
+    assert "inf" not in joined.lower()
+    assert "$-0.00" not in joined
+    assert "$0.00 USD left" in joined
+    assert "\x1b" not in joined
+    assert "\x07" not in joined
+
+    huge_credits = UsageCredits(used=10**400, limit=10**400, remaining=10**400)
+    huge_joined = "\n".join(_usage_credits_lines(huge_credits, _Style(False)))
+    assert "↑" not in huge_joined
+    assert "↓" not in huge_joined
+
+    nan_win = QuotaWindow(label="Weekly", used_percent=float("nan"), remaining_percent=float("nan"))
+    assert _used_percent(nan_win) is None
+    assert _window_use_urgency(nan_win) == 0.0
+
+
+def test_datetime_helpers_normalize_naive_aware_and_overflow_timezones():
+    from aiuse.report import _account_data_age, _fmt_dt, _matrix_rate_gate_note, _prepaid_expiry_note
+
+    aware_now = datetime(2026, 12, 20, 12, 0, tzinfo=timezone.utc)
+    naive_past = datetime(2026, 12, 20, 11, 0)
+    naive_future = datetime(2026, 12, 22, 12, 0)
+
+    acc_age = AccountUsage(provider="codex", source="codexbar", collected_at=naive_past)
+    assert _account_data_age(acc_age, aware_now) == pytest.approx(3600.0)
+    assert (
+        _account_data_age(AccountUsage(provider="codex", source="codexbar", collected_at=aware_now), naive_past) == 0.0
+    )
+
+    overflow_plus = datetime(1, 1, 1, 0, 0, tzinfo=timezone(timedelta(hours=14)))
+    overflow_minus = datetime(9999, 12, 31, 23, 59, tzinfo=timezone(timedelta(hours=-14)))
+    assert (
+        _account_data_age(AccountUsage(provider="codex", source="codexbar", collected_at=overflow_plus), aware_now)
+        is None
+    )
+    assert _fmt_dt(overflow_plus) == "?"
+    assert _fmt_dt(overflow_minus) == "?"
+    year_one = _fmt_dt(datetime(1, 1, 1, 0, 0, tzinfo=timezone.utc))
+    assert year_one == "?" or "Jan 1" in year_one
+    assert _fmt_dt(naive_past) != "?"
+
+    gated = AccountUsage(
+        provider="omp",
+        source="cswap",
+        balance_usd=10.0,
+        rate_gated_by={"resets_at": "2026-12-22T12:00:00"},
+    )
+    gate_note = _matrix_rate_gate_note(gated, datetime(2026, 12, 20, 12, 0))
+    assert gate_note is not None and gate_note.startswith("rate-gated until ")
+
+    pool = [QuotaWindow(label="Credits", resets_at=naive_future, raw={"credits_remaining": 42})]
+    expiry_note = _prepaid_expiry_note(pool, AccountUsage(provider="codex", source="codexbar"), aware_now)
+    assert expiry_note is not None and "42 credits" in expiry_note and "expires in" in expiry_note
+
+    overflow_pool = [QuotaWindow(label="Credits", resets_at=overflow_minus)]
+    assert _prepaid_expiry_note(overflow_pool, AccountUsage(provider="codex", source="codexbar"), aware_now) is None
+
+
+def test_forecast_fragment_guards_nonfinite_fields():
+    from typing import Any
+
+    from aiuse.report import _forecast_fragment
+
+    exhaust = datetime(2026, 12, 20, 18, 0, tzinfo=timezone.utc)
+    bad_flag: Any = True
+    conserve = UseOrLoseAlert(
+        urgency=Urgency.HIGH,
+        provider="claude",
+        account="a@example.com",
+        window_label="Claude weekly",
+        remaining_percent=float("nan"),
+        days_until_reset=1.0,
+        plan=None,
+        message="slow",
+        source="cswap",
+        score=80.0,
+        kind="conserve",
+        pace=PaceProfile(
+            elapsed_fraction=0.5,
+            used_fraction=0.5,
+            pace_ratio=1.2,
+            projected_used_fraction=1.0,
+            projected_waste_fraction=float("nan"),
+            projected_waste_usd=None,
+            projected_exhaust_at=exhaust,
+            exhaustion_lead_seconds=float("inf"),
+            learned_sample_count=bad_flag,
+        ),
+    )
+    assert _forecast_fragment(conserve, compact=False) == ""
+
+    burn = UseOrLoseAlert(
+        urgency=Urgency.HIGH,
+        provider="claude",
+        account="a@example.com",
+        window_label="Claude weekly",
+        remaining_percent=50.0,
+        days_until_reset=1.0,
+        plan=None,
+        message="use",
+        source="cswap",
+        score=80.0,
+        kind="burn",
+        pace=PaceProfile(
+            elapsed_fraction=0.5,
+            used_fraction=0.5,
+            pace_ratio=0.5,
+            projected_used_fraction=0.5,
+            projected_waste_fraction=float("inf"),
+            projected_waste_usd=None,
+            projected_exhaust_at=None,
+            exhaustion_lead_seconds=1e308,
+            learned_sample_count=bad_flag,
+        ),
+    )
+    assert _forecast_fragment(burn, compact=False) == ""
+
+    lockout_bad_lead = UseOrLoseAlert(
+        urgency=Urgency.HIGH,
+        provider="claude",
+        account="a@example.com",
+        window_label="Claude weekly",
+        remaining_percent=10.0,
+        days_until_reset=1.0,
+        plan=None,
+        message="slow",
+        source="cswap",
+        score=80.0,
+        kind="conserve",
+        pace=PaceProfile(
+            elapsed_fraction=0.5,
+            used_fraction=0.9,
+            pace_ratio=1.8,
+            projected_used_fraction=1.0,
+            projected_waste_fraction=0.0,
+            projected_waste_usd=None,
+            projected_exhaust_at=exhaust,
+            exhaustion_lead_seconds=1e308,
+        ),
+    )
+    frag = _forecast_fragment(lockout_bad_lead, compact=True)
+    assert "~lockout" in frag
+    assert "inf" not in frag.lower()
+    assert "before reset" not in frag
+
+
+def test_terminal_width_guards_invalid_default_and_size(monkeypatch):
+    import os
+    import shutil
+
+    from aiuse.report import terminal_width
+
+    monkeypatch.setattr(shutil, "get_terminal_size", lambda fallback=(80, 24): os.terminal_size(fallback))
+    assert terminal_width(0) == ACTION_PLAN_WIDTH
+    assert terminal_width(-1) == ACTION_PLAN_WIDTH
+    assert terminal_width(True) == ACTION_PLAN_WIDTH
+
+    monkeypatch.setattr(shutil, "get_terminal_size", lambda fallback=(80, 24): os.terminal_size((0, 24)))
+    assert terminal_width(90) == 90
+    monkeypatch.setattr(shutil, "get_terminal_size", lambda fallback=(80, 24): os.terminal_size((-5, 24)))
+    assert terminal_width(90) == 90
+
+
+def test_config_readers_and_render_report_handle_non_mapping_config():
+    from typing import Any
+
+    from aiuse.report import _hide_ceiling_pool_row, _show_total_rows
+
+    acc = AccountUsage(
+        provider="cursor",
+        source="codexbar",
+        windows=[QuotaWindow(label="Auto", used_percent=10.0, remaining_percent=90.0)],
+    )
+    snap = Snapshot(collected_at=utcnow(), accounts=[acc])
+    for bad_cfg in ("not-a-dict", 123, ["a"], {"analysis": "bad"}):
+        cfg_val: Any = bad_cfg
+        assert _show_total_rows(cfg_val) is False
+        assert _hide_ceiling_pool_row(acc, "cursor_total", cfg_val) is True
+        assert isinstance(render_report(snap, [], config=cfg_val, color=False, full=False), str)
+        assert isinstance(render_report(snap, [], config=cfg_val, color=False, full=True), str)
+
+
+def test_untrusted_ansi_and_control_chars_stripped_while_style_colors_preserved():
+    from aiuse.report import _priority_error_line, _render_account, _render_cross_checks
+
+    csi = "\x1b[31m"
+    reset = "\x1b[0m"
+    osc = "\x1b]0;pwned\x07"
+    osc_st = "\x1b]8;;https://evil.example\x1b\\"
+    c1 = "\x9b32m\x9d0;title\x9c"
+    controls = "\x00\x07\x0d\n\x7f\x85"
+    payload = f"{csi}{osc}{osc_st}{c1}BAD{controls}TEXT{reset}"
+
+    bad_acc = AccountUsage(
+        provider="codex",
+        source="codexbar",
+        account=f"u{payload}@x.com",
+        plan=f"Pro{payload}",
+        error=f"boom {payload}",
+        notes=[f"note {payload}"],
+        windows=[QuotaWindow(label=f"Weekly {payload}", used_percent=20.0, remaining_percent=80.0)],
+    )
+
+    err_plain = _priority_error_line(bad_acc, _Style(False))
+    assert "\x1b" not in err_plain
+    assert "pwned" not in err_plain
+    assert "\x7f" not in err_plain
+    assert "\x85" not in err_plain
+    assert "boom BADTEXT" in err_plain
+
+    err_colored = _priority_error_line(bad_acc, _Style(True))
+    assert "\033[31m\033[1merror\033[0m" in err_colored
+    assert "pwned" not in err_colored
+    assert "boom BADTEXT" in err_colored
+
+    acc_plain = "\n".join(_render_account(bad_acc, _Style(False)))
+    assert "\x1b" not in acc_plain
+    assert "pwned" not in acc_plain
+    assert "BADTEXT" in acc_plain
+
+    acc_colored = "\n".join(_render_account(bad_acc, _Style(True)))
+    assert "\033[31m" in acc_colored  # intentional ERROR line styling preserved
+    assert "\033[33m" in acc_colored  # intentional 80% remaining yellow bar preserved
+    assert "pwned" not in acc_colored
+
+    check = CrossCheck(
+        provider="codex",
+        account=f"a{payload}",
+        status="warning",
+        sources=["codexbar", f"src{payload}"],
+        message=f"gap {payload}",
+    )
+    cc_plain = "\n".join(_render_cross_checks([check], _Style(False)))
+    assert "\x1b" not in cc_plain
+    assert "pwned" not in cc_plain
+    assert "gap BADTEXT" in cc_plain
+
+    cc_colored = "\n".join(_render_cross_checks([check], _Style(True)))
+    assert "\033[33mNOTE\033[0m" in cc_colored
+    assert "pwned" not in cc_colored
+
+    snap = Snapshot(
+        collected_at=utcnow(),
+        accounts=[bad_acc],
+        disabled_services={"claude": f"paused {payload}"},
+        hidden_pools={f"pool{payload}": f"noisy {payload}"},
+        collector_errors=[f"collector {payload}"],
+    )
+    report_plain = render_report(snap, [], config={}, color=False, full=True)
+    assert "\x1b" not in report_plain
+    assert "pwned" not in report_plain
+    assert "paused BADTEXT" in report_plain
+    assert "noisy BADTEXT" in report_plain
+    assert "collector BADTEXT" in report_plain
+
+    report_colored = render_report(snap, [], config={}, color=True, full=True)
+    assert "\033[1m## Disabled by operator\033[0m" in report_colored
+    assert "\033[1m## Hidden by operator\033[0m" in report_colored
+    assert "pwned" not in report_colored
+
+
+def test_window_value_usd_guards_invalid_window_minutes():
+    from typing import Any
+
+    from aiuse.report import _window_value_usd
+
+    plans = {"claude": {"monthly_price": 100.0}}
+    for bad in (10**400, float("nan"), float("inf"), True, 0, -1):
+        bad_minutes: Any = bad
+        win = QuotaWindow(label="Weekly", remaining_percent=50.0, window_minutes=bad_minutes)
+        assert _window_value_usd(win, 50.0, "claude", None, plans, {}) is None
+
+    valid_win = QuotaWindow(label="Weekly", remaining_percent=50.0, window_minutes=10080)
+    priced = _window_value_usd(valid_win, 50.0, "claude", None, plans, {})
+    assert priced is not None and priced > 0
+
+
+def test_normalize_utc_handles_typeerror_from_tzinfo():
+    from datetime import tzinfo
+
+    from aiuse.report import _normalize_utc
+
+    class _TypeErrTZ(tzinfo):
+        def utcoffset(self, dt: datetime | None) -> timedelta | None:
+            raise TypeError("bad tz")
+
+        def dst(self, dt: datetime | None) -> timedelta | None:
+            return None
+
+        def tzname(self, dt: datetime | None) -> str | None:
+            return "BAD"
+
+    assert _normalize_utc(datetime(2026, 12, 20, 12, 0, tzinfo=_TypeErrTZ())) is None
+
+
+def test_collected_meta_line_sanitizes_aiuse_version():
+    from aiuse.report import collected_meta_line
+
+    when = datetime(2026, 12, 20, 12, 0, tzinfo=timezone.utc)
+    snap = Snapshot(
+        collected_at=when,
+        accounts=[],
+        aiuse_version="5.11.3\x1b[31m\x1b]0;pwned\x07\x7f\x85",
+    )
+    line = collected_meta_line(snap, 1, 0)
+    assert "\x1b" not in line
+    assert "pwned" not in line
+    assert "\x7f" not in line
+    assert "\x85" not in line
+    assert "Collected by aiuse 5.11.3 at " in line
+
+    only_controls = Snapshot(collected_at=when, accounts=[], aiuse_version="\x1b[31m\x07")
+    fallback = collected_meta_line(only_controls, 1, 0)
+    assert "\x1b" not in fallback
+    assert "\x07" not in fallback
+    assert "Collected by aiuse ? at " in fallback

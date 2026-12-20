@@ -7,8 +7,9 @@ import os
 import re
 import shutil
 import sys
+from collections.abc import Mapping
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Any, TextIO
 
 from aiuse.analysis.history import (
@@ -113,14 +114,121 @@ _SCOPE_SHORT = {
 }
 
 
-def _show_total_rows(config: dict[str, Any] | None) -> bool:
-    analysis = (config or {}).get("analysis")
-    if not isinstance(analysis, dict):
+_MAX_HUMAN_DAYS = 3_652_059.0
+_ANSI_ESCAPE_RE = re.compile(
+    r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?"
+    r"|\x9d[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c)?"
+    r"|\x1b\[[0-?]*[ -/]*[@-~]"
+    r"|\x9b[0-?]*[ -/]*[@-~]"
+)
+_CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+
+
+def _finite_float(value: object) -> float | None:
+    """Return a finite float (normalizing ``-0.0`` to ``0.0``), or ``None``."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        num = float(value)
+    except (OverflowError, RecursionError, TypeError, ValueError):
+        return None
+    if not math.isfinite(num):
+        return None
+    return 0.0 if num == 0.0 else num
+
+
+def _fmt_usd_num(value: float) -> str:
+    """Format a finite dollar value to two decimals without ``-0.00``."""
+    formatted = f"{value:.2f}"
+    return "0.00" if formatted == "-0.00" else formatted
+
+
+def _fmt_pct_num(value: float) -> str:
+    """Format a finite percentage to whole points without ``-0%``."""
+    formatted = f"{value:.0f}%"
+    return "0%" if formatted == "-0%" else formatted
+
+
+def _normalize_utc(dt: datetime | None) -> datetime | None:
+    """Normalize naive datetimes as UTC and convert aware datetimes safely."""
+    if not isinstance(dt, datetime):
+        return None
+    try:
+        if dt.tzinfo is None or dt.tzinfo.utcoffset(dt) is None:
+            return dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+    except (OverflowError, OSError, TypeError, ValueError):
+        return None
+
+
+def _safe_dt_diff_seconds(a: datetime | None, b: datetime | None) -> float | None:
+    """Return ``(a - b).total_seconds()`` after UTC normalization, or ``None``."""
+    left = _normalize_utc(a)
+    right = _normalize_utc(b)
+    if left is None or right is None:
+        return None
+    try:
+        return _finite_float((left - right).total_seconds())
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
+def _safe_dt_le(a: datetime | None, b: datetime | None) -> bool:
+    """Return ``a <= b`` after UTC normalization, failing closed to ``False``."""
+    left = _normalize_utc(a)
+    right = _normalize_utc(b)
+    if left is None or right is None:
+        return False
+    try:
+        return left <= right
+    except (OverflowError, TypeError, ValueError):
+        return False
+
+
+def _safe_days_until_reset(window: QuotaWindow, now: datetime | None = None) -> float | None:
+    """Compute ``window.resets_at - now`` in days safely across naive/aware datetimes."""
+    if window.resets_at is None:
+        return None
+    diff = _safe_dt_diff_seconds(window.resets_at, now if now is not None else utcnow())
+    if diff is None:
+        return None
+    return _finite_float(diff / 86400.0)
+
+
+def _safe_format_clock(
+    dt: datetime | None,
+    *,
+    seconds: bool = False,
+    date: bool = False,
+    weekday: bool = False,
+) -> str:
+    """Format a datetime in local clock form, returning ``"?"`` on invalid/overflow input."""
+    normalized = _normalize_utc(dt)
+    if normalized is None:
+        return "?"
+    try:
+        return format_clock(normalized, seconds=seconds, date=date, weekday=weekday)
+    except (OverflowError, OSError, ValueError):
+        return "?"
+
+
+def _sanitize_untrusted(value: object) -> str:
+    """Strip raw ANSI CSI/OSC escapes and C0/DEL/C1 control chars from untrusted data."""
+    text = str(value) if value is not None else ""
+    text = _ANSI_ESCAPE_RE.sub("", text)
+    return _CONTROL_CHAR_RE.sub("", text)
+
+
+def _show_total_rows(config: Mapping[str, Any] | None) -> bool:
+    if not isinstance(config, Mapping):
+        return False
+    analysis = config.get("analysis")
+    if not isinstance(analysis, Mapping):
         return False
     return bool(analysis.get("show_total_rows", False))
 
 
-def _hide_ceiling_pool_row(account: AccountUsage, pool_id: str, config: dict[str, Any] | None) -> bool:
+def _hide_ceiling_pool_row(account: AccountUsage, pool_id: str, config: Mapping[str, Any] | None) -> bool:
     if _show_total_rows(config) or not pool_id:
         return False
     from aiuse.analysis.ceilings import CEILING_FAMILIES
@@ -138,7 +246,7 @@ def _hide_ceiling_pool_row(account: AccountUsage, pool_id: str, config: dict[str
     return False
 
 
-def _hide_ceiling_window(account: AccountUsage, window: QuotaWindow, config: dict[str, Any] | None) -> bool:
+def _hide_ceiling_window(account: AccountUsage, window: QuotaWindow, config: Mapping[str, Any] | None) -> bool:
     from aiuse.analysis.selfdescribe import pool_family_id
 
     family = pool_family_id(account.provider, window.label, window.window_id)
@@ -160,7 +268,7 @@ def _find_account(snapshot: Snapshot | None, provider: str, account: str | None)
 def _skip_hidden_ceiling_alert(
     snapshot: Snapshot | None,
     alert: UseOrLoseAlert,
-    config: dict[str, Any] | None,
+    config: Mapping[str, Any] | None,
 ) -> bool:
     """True when a ceiling-only alert should not add a matrix/ladder row."""
     account = _find_account(snapshot, alert.provider, alert.account)
@@ -318,11 +426,16 @@ def terminal_width(default: int = ACTION_PLAN_WIDTH) -> int:
     its ``fallback`` argument when stdout is not a tty, which is what we want
     for pipes and CI capture.
     """
+    safe_default = (
+        default if isinstance(default, int) and not isinstance(default, bool) and default > 0 else ACTION_PLAN_WIDTH
+    )
     try:
-        cols = shutil.get_terminal_size(fallback=(default, 24)).columns
-    except (OSError, ValueError):
-        return default
-    # A hostile or unset COLUMNS can report 0; keep a floor the table can use.
+        cols = shutil.get_terminal_size(fallback=(safe_default, 24)).columns
+    except (OSError, ValueError, TypeError, OverflowError):
+        return safe_default
+    # A hostile or unset COLUMNS can report 0 or negative; keep a safe floor.
+    if isinstance(cols, bool) or cols <= 0:
+        return max(40, safe_default)
     return max(40, cols)
 
 
@@ -421,7 +534,7 @@ def render_report(
     snapshot: Snapshot,
     alerts: list[UseOrLoseAlert],
     *,
-    config: dict[str, Any] | None = None,
+    config: Mapping[str, Any] | None = None,
     color: bool | None = None,
     traditional_summary: bool = False,
     full: bool = False,
@@ -444,13 +557,24 @@ def render_report(
     """
     del brief  # Alias of default; retained so callers need not change overnight.
     s = _Style(use_color(force=color))
+    cfg: Mapping[str, Any] = config if isinstance(config, Mapping) else {}
     if not full:
-        width = glance_width if glance_width is not None else terminal_width()
-        return render_clock_matrix(alerts, snapshot=snapshot, config=config, s=s, width=width, ai_note=ai_note)
+        width = (
+            glance_width
+            if isinstance(glance_width, int) and not isinstance(glance_width, bool) and glance_width > 0
+            else terminal_width()
+        )
+        return render_clock_matrix(
+            alerts, snapshot=snapshot, config=dict(cfg) if cfg else None, s=s, width=width, ai_note=ai_note
+        )
 
     lines: list[str] = []
     width = ACTION_PLAN_WIDTH
-    plan_width = glance_width if glance_width is not None else width
+    plan_width = (
+        glance_width
+        if isinstance(glance_width, int) and not isinstance(glance_width, bool) and glance_width > 0
+        else width
+    )
     accounts = _sorted_accounts(snapshot.accounts)
     n_accounts = len(accounts)
     n_actionable = sum(1 for a in alerts if a.urgency not in (Urgency.INFO, Urgency.NONE))
@@ -460,18 +584,22 @@ def render_report(
     lines.append(s.bold(s.cyan(title)))
     meta = collected_meta_line(snapshot, n_accounts, n_actionable)
     lines.append(s.dim(meta))
-    analysis_cfg = (config or {}).get("analysis") or {}
-    if not isinstance(analysis_cfg, dict):
-        analysis_cfg = {}
+    raw_analysis = cfg.get("analysis")
+    analysis_cfg: dict[str, Any] = dict(raw_analysis) if isinstance(raw_analysis, Mapping) else {}
     lines.append(s.bold("=" * width))
 
-    waking_hours = float(analysis_cfg.get("waking_hours_per_day", 16))
+    waking_val = _finite_float(analysis_cfg.get("waking_hours_per_day", 16))
+    waking_hours = waking_val if waking_val is not None and waking_val > 0 else 16.0
     learned_burn_rates: dict[str, tuple[float, int]] = {}
     if should_learn_from_history(analysis_cfg):
-        try:
-            retention = int(analysis_cfg.get("snapshot_retention_days") or 90)
-        except (TypeError, ValueError):
+        raw_retention = analysis_cfg.get("snapshot_retention_days")
+        if isinstance(raw_retention, bool):
             retention = 90
+        else:
+            try:
+                retention = int(raw_retention or 90)
+            except (TypeError, ValueError, OverflowError):
+                retention = 90
         learned_burn_rates = compute_learned_burn_rates(current=snapshot, retention_days=retention)
 
     lines.append("")
@@ -480,29 +608,35 @@ def render_report(
     for hist_line in history_section_lines(snapshot, analysis_cfg=analysis_cfg):
         lines.append(s.dim(hist_line))
 
-    if getattr(snapshot, "disabled_services", None):
+    disabled_services = getattr(snapshot, "disabled_services", None)
+    if isinstance(disabled_services, Mapping) and disabled_services:
         lines.append("")
         lines.append(s.bold("## Disabled by operator"))
         lines.append(s.dim("-" * width))
-        for provider, reason in sorted(snapshot.disabled_services.items()):
+        for provider, reason in sorted(disabled_services.items(), key=lambda item: str(item[0])):
+            safe_provider = _sanitize_untrusted(provider_display_name(provider))
+            safe_reason = _sanitize_untrusted(reason)
             lines.append(
-                f"  {provider_display_name(provider)}: {reason} "
+                f"  {safe_provider}: {safe_reason} "
                 "— off-limits entirely (no quota collected); remove the [disabled_services] entry to re-enable."
             )
 
-    if getattr(snapshot, "hidden_pools", None):
+    hidden_pools = getattr(snapshot, "hidden_pools", None)
+    if isinstance(hidden_pools, Mapping) and hidden_pools:
         lines.append("")
         lines.append(s.bold("## Hidden by operator"))
         lines.append(s.dim("-" * width))
-        for key, reason in sorted(snapshot.hidden_pools.items()):
-            lines.append(f"  {key}: {reason} — display-only; remove the [hidden_pools] entry to show again.")
+        for key, reason in sorted(hidden_pools.items(), key=lambda item: str(item[0])):
+            safe_key = _sanitize_untrusted(key)
+            safe_reason = _sanitize_untrusted(reason)
+            lines.append(f"  {safe_key}: {safe_reason} — display-only; remove the [hidden_pools] entry to show again.")
 
     lines.append("")
     lines.append(s.bold("## Per-provider usage"))
     lines.append(s.dim("-" * width))
     if accounts:
         for acc in accounts:
-            lines.extend(_render_account(acc, s, config=config, learned_burn_rates=learned_burn_rates))
+            lines.extend(_render_account(acc, s, config=cfg, learned_burn_rates=learned_burn_rates))
     else:
         lines.append(s.dim("  (no provider data collected)"))
 
@@ -525,7 +659,7 @@ def render_report(
         lines.append(s.bold(s.red("## Collector errors")))
         lines.append(s.dim("-" * width))
         for err in snapshot.collector_errors:
-            lines.append(s.red(f"  - {err}"))
+            lines.append(s.red(f"  - {_sanitize_untrusted(err)}"))
         lines.append("")
 
     lines.append(s.bold("## Tips"))
@@ -605,10 +739,11 @@ def _account_is_non_expiring_prepaid(account: AccountUsage) -> bool:
     return False
 
 
-def _positive_usd(amount: float | None) -> float | None:
-    if amount is None or amount <= 0 or round(amount, 2) <= 0:
+def _positive_usd(amount: object) -> float | None:
+    value = _finite_float(amount)
+    if value is None or value <= 0 or round(value, 2) <= 0:
         return None
-    return float(amount)
+    return value
 
 
 def _bedrock_meter_usd(account: AccountUsage) -> float | None:
@@ -622,9 +757,9 @@ def _bedrock_meter_usd(account: AccountUsage) -> float | None:
         return None
     uc = account.usage_credits
     if uc is not None and uc.used is not None:
-        return float(uc.used)
+        return _finite_float(uc.used)
     if account.balance_usd is not None:
-        return float(account.balance_usd)
+        return _finite_float(account.balance_usd)
     return None
 
 
@@ -654,7 +789,7 @@ def _account_is_spend_up_payg(account: AccountUsage) -> bool:
     return (
         account.billing_kind == BillingKind.PAYG_API
         and uc is not None
-        and uc.used is not None
+        and _finite_float(uc.used) is not None
         and account.balance_usd is None
     )
 
@@ -663,13 +798,15 @@ def _overage_remaining_usd(account: AccountUsage) -> float | None:
     """Prepaid overage dollars still left. Not a quota percent."""
     uc = account.usage_credits
     if uc is not None and uc.remaining is not None:
-        return float(uc.remaining)
+        return _finite_float(uc.remaining)
     for window in account.windows:
         if (window.window_id or "").casefold() != "on-demand":
             continue
-        if window.refill_capacity is None or window.remaining() is None:
+        cap = _finite_float(window.refill_capacity)
+        rem = _finite_float(window.remaining())
+        if cap is None or rem is None:
             continue
-        return float(window.refill_capacity) * float(window.remaining()) / 100.0
+        return _finite_float(cap * rem / 100.0)
     return None
 
 
@@ -683,8 +820,8 @@ def _overage_kind(account: AccountUsage) -> str:
 def dollar_meter(
     direction: str,
     kind: str,
-    amount: float,
-    total: float | None = None,
+    amount: object,
+    total: object | None = None,
     *,
     compact: bool = False,
 ) -> str:
@@ -696,28 +833,34 @@ def dollar_meter(
     the OTHER column; the spaced form is the ladder, the detail view, and chat.
     """
     arrow = "↓" if direction == "down" else "↑"
+    amt = _finite_float(amount)
+    tot = _finite_float(total)
+    amt_s = f"${_fmt_usd_num(amt)}" if amt is not None else "n/a"
+    tot_s = f"${_fmt_usd_num(tot)}" if tot is not None else None
     if compact:
-        head = f"{arrow}${amount:.2f}"
-        if total is not None:
-            head += f"/${total:.2f}"
+        head = f"{arrow}{amt_s}"
+        if tot_s is not None:
+            head += f"/{tot_s}"
         return f"{head} {kind}"
     if direction == "down" and kind == "plan":
-        if total is not None:
-            return f"↓ ${amount:.2f} left of ${total:.2f} plan"
-        return f"↓ ${amount:.2f} plan"
+        if tot_s is not None:
+            return f"↓ {amt_s} left of {tot_s} plan"
+        return f"↓ {amt_s} plan"
     if direction == "down":
-        if total is not None:
-            return f"↓ ${amount:.2f} left of ${total:.2f} {kind}"
-        return f"↓ ${amount:.2f} {kind}"
-    if total is not None:
-        return f"↑ ${amount:.2f} of ${total:.2f} {kind}"
-    return f"↑ ${amount:.2f} {kind}"
+        if tot_s is not None:
+            return f"↓ {amt_s} left of {tot_s} {kind}"
+        return f"↓ {amt_s} {kind}"
+    if tot_s is not None:
+        return f"↑ {amt_s} of {tot_s} {kind}"
+    return f"↑ {amt_s} {kind}"
 
 
 def _usd_refill_total(account: AccountUsage) -> float | None:
     for window in account.windows:
-        if window.refill_capacity_unit == "usd" and window.refill_capacity:
-            return float(window.refill_capacity)
+        if window.refill_capacity_unit == "usd":
+            cap = _finite_float(window.refill_capacity)
+            if cap is not None and cap > 0:
+                return cap
     return None
 
 
@@ -725,17 +868,23 @@ def _bedrock_as_of(account: AccountUsage) -> str:
     """`` (as of 10/29 9:02pm)`` from the Cost Explorer measurement, else the row time."""
     if canonical_provider(account.provider) != "bedrock":
         return ""
-    raw = account.raw if isinstance(account.raw, dict) else {}
-    usage = raw.get("usage") if isinstance(raw.get("usage"), dict) else {}
-    stamp = (account.bedrock_billing or {}).get("read_at")
+    raw = account.raw if isinstance(account.raw, Mapping) else {}
+    raw_usage = raw.get("usage")
+    usage: Mapping[str, Any] = raw_usage if isinstance(raw_usage, Mapping) else {}
+    billing: Mapping[str, Any] = account.bedrock_billing if isinstance(account.bedrock_billing, Mapping) else {}
+    stamp = billing.get("read_at")
     if stamp is None:
-        stamp = usage.get("bedrockReadAt") if isinstance(usage, dict) else None
+        stamp = usage.get("bedrockReadAt")
     when = parse_dt(stamp) if isinstance(stamp, str) else None
     if when is None:
         when = account.collected_at
-    if when is None:
+    normalized = _normalize_utc(when)
+    if normalized is None:
         return ""
-    return " " + format_as_of(when)
+    try:
+        return " " + format_as_of(normalized)
+    except (OverflowError, OSError, ValueError):
+        return ""
 
 
 def _extra_usage_wallet_fragment(account: AccountUsage) -> str:
@@ -771,12 +920,22 @@ def _credit_expiry_prefix(account: AccountUsage) -> str:
     A grant with no end date gets nothing, so a row that never expires stays as
     it was.
     """
-    when = account.expires_at
+    when = _normalize_utc(account.expires_at)
     if when is None:
         # Only an explicit lapse date: a prepaid wallet's window reset is not one.
         return ""
-    days = (when - utcnow()).total_seconds() / 86400.0
-    left = "expired" if days < 0 else "today" if days < 1 else f"{max(1, round(days))}d left"
+    diff = _safe_dt_diff_seconds(when, utcnow())
+    if diff is None:
+        return ""
+    days = diff / 86400.0
+    if days < 0:
+        left = "expired"
+    elif days < 1:
+        left = "today"
+    elif days > _MAX_HUMAN_DAYS:
+        return ""
+    else:
+        left = f"{max(1, round(days))}d left"
     return f"{left} ({when.date().isoformat()}) · "
 
 
@@ -789,29 +948,36 @@ def _api_inventory_note(account: AccountUsage) -> str:
         if spent is None:
             return "UNKNOWN"
         uc = account.usage_credits
-        limit = float(uc.limit) if uc is not None and uc.limit is not None and uc.limit > 0 else None
-        label = "AWS total" if (account.bedrock_billing or {}).get("scope") == "aws_account" else "PAYG"
+        raw_limit = _finite_float(uc.limit) if uc is not None else None
+        limit = raw_limit if raw_limit is not None and raw_limit > 0 else None
+        billing = account.bedrock_billing if isinstance(account.bedrock_billing, Mapping) else {}
+        label = "AWS total" if billing.get("scope") == "aws_account" else "PAYG"
         return dollar_meter("up", label, spent, limit) + _bedrock_as_of(account)
     if _account_is_spend_up_payg(account):
         uc = account.usage_credits
-        assert uc is not None and uc.used is not None
-        limit = float(uc.limit) if uc.limit is not None else None
-        return dollar_meter("up", "PAYG", float(uc.used), limit)
-    if account.balance_usd is not None:
-        if account.spent_usd is not None:
-            left = dollar_meter("down", "plan", account.balance_usd, _usd_refill_total(account))
-            return f"↑ ${account.spent_usd:.2f} spent · {left}"
+        assert uc is not None
+        used = _finite_float(uc.used)
+        if used is not None:
+            limit = _finite_float(uc.limit)
+            return dollar_meter("up", "PAYG", used, limit)
+    bal = _finite_float(account.balance_usd)
+    if bal is not None:
+        spent_val = _finite_float(account.spent_usd)
+        if spent_val is not None:
+            left = dollar_meter("down", "plan", bal, _usd_refill_total(account))
+            return f"↑ ${_fmt_usd_num(spent_val)} spent · {left}"
         expiry = _credit_expiry_prefix(account)
         if expiry:
             # The end date already says what kind of balance this is; drop
             # "prepaid" so the date and amount fit before the operator notice.
-            return f"{expiry}↓ ${account.balance_usd:.2f}"
-        return dollar_meter("down", "prepaid", account.balance_usd)
-    if account.credits_remaining is not None:
-        return f"↓ {account.credits_remaining:g} credits"
+            return f"{expiry}↓ ${_fmt_usd_num(bal)}"
+        return dollar_meter("down", "prepaid", bal)
+    creds = _finite_float(account.credits_remaining)
+    if creds is not None:
+        return f"↓ {creds:g} credits"
     for window in account.windows:
         if window.reset_description:
-            return window.reset_description
+            return _sanitize_untrusted(window.reset_description)
     return "API"
 
 
@@ -819,7 +985,8 @@ def _account_prepaid_is_depleted(account: AccountUsage) -> bool:
     """Empty band only for prepaid wallets at/under $0 — not for spend-up PAYG."""
     if canonical_provider(account.provider) == "bedrock" or _account_is_spend_up_payg(account):
         return False
-    return account.balance_usd is not None and account.balance_usd <= 0.0
+    bal = _finite_float(account.balance_usd)
+    return bal is not None and bal <= 0.0
 
 
 def _window_use_urgency(window: QuotaWindow) -> float:
@@ -831,14 +998,16 @@ def _window_use_urgency(window: QuotaWindow) -> float:
     alerts, which then had to be hidden by category-local score offsets.
     Unknown reset timing is treated like a soft three-week horizon.
     """
-    rem = max(0.0, min(100.0, float(window.remaining() or 0.0)))
-    days = window.days_until_reset()
+    rem_val = _finite_float(window.remaining())
+    rem = max(0.0, min(100.0, rem_val if rem_val is not None else 0.0))
+    days = _safe_days_until_reset(window)
     if days is None:
         deadline_pressure = 0.25
     else:
-        days_clamped = max(0.0, float(days))
+        days_clamped = max(0.0, days)
         deadline_pressure = 1.0 / (1.0 + days_clamped / 7.0)
-    return rem * deadline_pressure
+    score = rem * deadline_pressure
+    return score if math.isfinite(score) and score != 0.0 else 0.0
 
 
 def _unalerted_window_band(window: QuotaWindow | None) -> int:
@@ -848,7 +1017,7 @@ def _unalerted_window_band(window: QuotaWindow | None) -> int:
     (or a malformed negative value) is empty; positive capacity remains an
     on-pace ``mid`` row unless pace analysis emitted a conserve/burn alert.
     """
-    remaining = window.remaining() if window is not None else None
+    remaining = _finite_float(window.remaining()) if window is not None else None
     if remaining is not None and remaining <= 0.0:
         return _BAND_EMPTY
     return _BAND_MID
@@ -863,7 +1032,7 @@ def _account_use_urgency(account: AccountUsage) -> float:
     window = _pick_representative_window(account.windows)
     if window is not None:
         return _window_use_urgency(window)
-    if account.balance_usd is not None or account.credits_remaining is not None:
+    if _finite_float(account.balance_usd) is not None or _finite_float(account.credits_remaining) is not None:
         return 36.0
     return 40.0
 
@@ -885,7 +1054,7 @@ def _account_queue_priority(
         return (0.0, 0.0, 0.0)
     if band == _BAND_EMPTY:
         representative = window or _pick_representative_window(account.windows)
-        days = representative.days_until_reset() if representative is not None else None
+        days = _safe_days_until_reset(representative, now) if representative is not None else None
         known, sooner = _known_reset_priority(days)
         return (known, sooner, 0.0)
     if band == _BAND_NA:
@@ -894,10 +1063,12 @@ def _account_queue_priority(
         # explicitly non-urgent lane.
         if _account_is_spend_up_payg(account):
             return (0.0, 0.0, 0.0)
-        if account.balance_usd is not None:
-            return (2.0, float(account.balance_usd), 0.0)
-        if account.credits_remaining is not None:
-            return (1.0, float(account.credits_remaining), 0.0)
+        bal = _finite_float(account.balance_usd)
+        if bal is not None:
+            return (2.0, bal, 0.0)
+        creds = _finite_float(account.credits_remaining)
+        if creds is not None:
+            return (1.0, creds, 0.0)
         return (0.0, 0.0, 0.0)
     representative = window or _pick_representative_window(account.windows)
     if representative is None:
@@ -1085,11 +1256,11 @@ def _truncate_account(account: str, limit: int = _ACCOUNT_MAX_WIDTH) -> str:
 
 def _window_value_usd(
     window: QuotaWindow,
-    remaining: float,
+    remaining: object,
     provider: str,
     account: str | None,
-    plans: dict[str, Any],
-    analysis: dict[str, Any],
+    plans: Mapping[str, Any],
+    analysis: Mapping[str, Any],
     *,
     reported_plan: str | None = None,
 ) -> float | None:
@@ -1102,26 +1273,34 @@ def _window_value_usd(
     capacity ordering there is no cheapest-plan fallback: an unpriced provider
     shows no dollars rather than an invented figure.
     """
-    if not window.window_minutes:
+    rem = _finite_float(remaining)
+    raw_window_minutes = window.window_minutes
+    window_minutes = _finite_float(raw_window_minutes)
+    if rem is None or raw_window_minutes is None or window_minutes is None or window_minutes <= 0:
         return None
-    plan_meta = _plan_meta(provider, plans, account, reported_plan=reported_plan)
-    monthly_price = plan_meta.get("monthly_price")
+    plan_meta = _plan_meta(provider, dict(plans), account, reported_plan=reported_plan)
+    monthly_price = _finite_float(plan_meta.get("monthly_price"))
     if monthly_price is None:
         return None
-    return round(
-        _compute_value_at_risk(
-            remaining=remaining,
-            window_minutes=window.window_minutes,
-            monthly_price=float(monthly_price),
-            waking_hours_per_day=float(analysis.get("waking_hours_per_day", _DEFAULT_WAKING_HOURS)),
-            value_multiplier=window_value_multiplier(plan_meta, window.window_minutes),
-        ),
-        2,
+    waking = _finite_float(analysis.get("waking_hours_per_day", _DEFAULT_WAKING_HOURS))
+    if waking is None or waking <= 0:
+        waking = float(_DEFAULT_WAKING_HOURS)
+    val = _compute_value_at_risk(
+        remaining=rem,
+        window_minutes=raw_window_minutes,
+        monthly_price=monthly_price,
+        waking_hours_per_day=waking,
+        value_multiplier=window_value_multiplier(plan_meta, raw_window_minutes),
     )
+    finite_val = _finite_float(val)
+    if finite_val is None:
+        return None
+    rounded = round(finite_val, 2)
+    return 0.0 if rounded == 0.0 else rounded
 
 
 def _format_reset_span(
-    days: float | None,
+    days: object,
     *,
     estimated: bool = False,
     compact: bool = False,
@@ -1133,19 +1312,23 @@ def _format_reset_span(
     only when it is under one minute. ``compact`` keeps the largest unit alone.
     Date-only stamps (``estimated``) render as ``~And`` / ``~Nh``.
     """
-    if days is None:
+    d = _finite_float(days)
+    if d is None or d > _MAX_HUMAN_DAYS:
         return None
-    if days <= 0:
+    if d <= 0:
         return _ResetSpan(head="now")
 
     prefix = "~" if estimated else ""
     if estimated:
-        if days < 1:
-            hours = max(1, int(round(days * 24.0)))
+        if d < 1:
+            hours_val = _finite_float(d * 24.0)
+            hours = max(1, int(round(hours_val))) if hours_val is not None else 1
             return _ResetSpan(prefix=prefix, head=f"{hours}h")
-        return _ResetSpan(prefix=prefix, head=f"{max(1, int(round(days)))}d")
+        return _ResetSpan(prefix=prefix, head=f"{max(1, int(round(d)))}d")
 
-    total_sec = days * 86400.0
+    total_sec = _finite_float(d * 86400.0)
+    if total_sec is None:
+        return None
     if total_sec < 60:
         return _ResetSpan(head=f"{max(1, int(round(total_sec)))}s")
 
@@ -1304,8 +1487,9 @@ def _clock_percent_text(cell: _ClockCell) -> str:
     after the reset span like ``↻`` (``_fold_mark``), so the right-aligned pair is
     the same width in every row and the ``l`` lines up down the column.
     """
-    used_txt = _format_used_percent(cell.used_percent).rstrip("%")
-    left = max(0.0, 100.0 - float(cell.used_percent))
+    used = _finite_float(cell.used_percent)
+    used_txt = _format_used_percent(used).rstrip("%")
+    left = None if used is None else max(0.0, 100.0 - used)
     left_txt = _format_remaining_percent(left).rstrip("%")
     return f"{used_txt}u/{left_txt}l"
 
@@ -1327,10 +1511,13 @@ def _clock_span(cell: _ClockCell, *, compact: bool) -> tuple[_ResetSpan | None, 
     span = _format_reset_span(cell.days_until_reset, estimated=cell.reset_estimated, compact=compact)
     if span is not None:
         return span, False
+    used = _finite_float(cell.used_percent)
     if (
         cell.days_until_reset is None
-        and cell.used_percent <= 0.0
+        and used is not None
+        and used <= 0.0
         and cell.window_minutes
+        and not isinstance(cell.window_minutes, bool)
         and (0 < cell.window_minutes < 1440 or cell.rolling)
     ):
         return _format_reset_span(cell.window_minutes / 1440.0, compact=compact), True
@@ -1341,7 +1528,13 @@ def _row_as_of(row: _MatrixRow) -> str:
     """``10/29 9:02pm`` when this row's reading is past the freshness threshold (yellow, no label)."""
     if not row.stale or row.measured_at is None:
         return ""
-    return format_stamp(row.measured_at)
+    normalized = _normalize_utc(row.measured_at)
+    if normalized is None:
+        return ""
+    try:
+        return format_stamp(normalized)
+    except (OverflowError, OSError, ValueError):
+        return ""
 
 
 def _matrix_needed_width(rows: list[_MatrixRow], layout: _MatrixLayout) -> int:
@@ -1652,9 +1845,12 @@ def render_priority_ladder(
 def _used_percent(window: QuotaWindow) -> float | None:
     """Percentage consumed, preferring the reported figure over the inverse."""
     if window.used_percent is not None:
-        return float(window.used_percent)
-    remaining = window.remaining()
-    return None if remaining is None else max(0.0, 100.0 - float(remaining))
+        return _finite_float(window.used_percent)
+    remaining = _finite_float(window.remaining())
+    if remaining is None:
+        return None
+    inv = 100.0 - remaining
+    return 0.0 if inv == 0.0 else max(0.0, inv)
 
 
 def _account_data_age(account: AccountUsage, now: datetime) -> float | None:
@@ -1664,19 +1860,25 @@ def _account_data_age(account: AccountUsage, now: datetime) -> float | None:
     across a throttle window still carries its original reading's timestamp, so
     this is the number the as-of stamp must key on.
     """
-    if account.collected_at is None:
+    diff = _safe_dt_diff_seconds(now, account.collected_at)
+    if diff is None:
         return None
-    return max(0.0, (now - account.collected_at).total_seconds())
+    return 0.0 if diff <= 0.0 else diff
 
 
 def _matrix_rate_gate_note(account: AccountUsage, now: datetime) -> str | None:
     """One gate explanation for clocked and spend-only accounts alike."""
     gate = account.rate_gated_by
-    if not isinstance(gate, dict) or not gate:
+    if not isinstance(gate, Mapping) or not gate:
         return None
     raw_reset = gate.get("resets_at")
     reset = parse_dt(raw_reset if isinstance(raw_reset, str) else None)
-    until = format_clock(reset, date=reset - now > timedelta(hours=24)) if reset is not None else "reset"
+    reset_utc = _normalize_utc(reset)
+    if reset_utc is not None:
+        diff = _safe_dt_diff_seconds(reset_utc, now)
+        until = _safe_format_clock(reset_utc, date=diff is not None and diff > 86400.0)
+    else:
+        until = "reset"
     dollars = (
         " · " + dollar_meter("down", "plan", account.balance_usd, _usd_refill_total(account))
         if account.balance_usd is not None
@@ -1693,37 +1895,39 @@ def _prepaid_expiry_note(pool: list[QuotaWindow], account: AccountUsage, now: da
     """
     from aiuse.collectors.cswap import _countdown_from_reset
 
+    now_utc = _normalize_utc(now)
     for window in pool:
-        if window.resets_at is None or window.resets_at <= now:
+        reset_utc = _normalize_utc(window.resets_at)
+        if reset_utc is None or now_utc is None or _safe_dt_le(reset_utc, now_utc):
             continue
-        raw_rem = window.raw.get("credits_remaining") if isinstance(window.raw, dict) else None
-        rem = (
-            raw_rem
-            if isinstance(raw_rem, (int, float)) and not isinstance(raw_rem, bool)
-            else account.credits_remaining
-        )
-        shown = "" if rem is None else f"↓ {(0.0 if rem == 0 else rem):g} credits · "
+        raw_rem = window.raw.get("credits_remaining") if isinstance(window.raw, Mapping) else None
+        rem = _finite_float(raw_rem)
+        if rem is None:
+            rem = _finite_float(account.credits_remaining)
+        shown = "" if rem is None else f"↓ {rem:g} credits · "
         mark = "" if window.reset_time_is_precise() else "~"
-        return f"{shown}expires in {mark}{_countdown_from_reset(window.resets_at, now=now)}"
+        try:
+            countdown = _countdown_from_reset(reset_utc, now=now_utc)
+        except (OverflowError, OSError, ValueError):
+            continue
+        return f"{shown}expires in {mark}{countdown}"
     return None
 
 
 def _build_matrix_rows(
     alerts: list[UseOrLoseAlert],
     snapshot: Snapshot | None,
-    config: dict[str, Any] | None,
+    config: Mapping[str, Any] | None,
 ) -> list[_MatrixRow]:
-    cfg = config or {}
+    cfg: Mapping[str, Any] = config if isinstance(config, Mapping) else {}
     raw_plans = cfg.get("plans")
     raw_analysis = cfg.get("analysis")
-    plans: dict[str, Any] = raw_plans if isinstance(raw_plans, dict) else {}
+    plans: dict[str, Any] = dict(raw_plans) if isinstance(raw_plans, Mapping) else {}
     # Ordering needs prices even when no config was passed; the dollar figure does not.
-    pricing = _Pricing.from_config(cfg)
-    analysis: dict[str, Any] = raw_analysis if isinstance(raw_analysis, dict) else {}
-    try:
-        fresh_threshold = float(analysis.get("fresh_threshold_seconds") or 1500.0)
-    except (TypeError, ValueError):
-        fresh_threshold = 1500.0
+    pricing = _Pricing.from_config(dict(cfg))
+    analysis: dict[str, Any] = dict(raw_analysis) if isinstance(raw_analysis, Mapping) else {}
+    fresh_val = _finite_float(analysis.get("fresh_threshold_seconds"))
+    fresh_threshold = fresh_val if fresh_val is not None and fresh_val > 0 else 1500.0
 
     # Collapse alerts onto the pool they describe, keeping the most
     # attention-grabbing band and the use-urgency that goes with it.
@@ -1795,8 +1999,13 @@ def _build_matrix_rows(
                     if model.casefold() == "fable":
                         fable_windows.append(window)
                         continue
-                    meter = "unknown" if used is None else f"{used:.0f}u/{window.remaining():.0f}l"
-                    span = _format_reset_span(window.days_until_reset(now))
+                    rem_val = _finite_float(window.remaining())
+                    meter = (
+                        "unknown"
+                        if used is None or rem_val is None
+                        else f"{_fmt_pct_num(used).rstrip('%')}u/{_fmt_pct_num(rem_val).rstrip('%')}l"
+                    )
+                    span = _format_reset_span(_safe_days_until_reset(window, now))
                     reset = f"/{span.plain()}" if span else ""
                     pace_percent, pace_early = window_pace(window, now)
                     trend = f" ({format_pace(pace_percent, pace_early)} pace)" if pace_percent is not None else ""
@@ -1807,7 +2016,7 @@ def _build_matrix_rows(
                 if account.provider == "cursor":
                     used = _cursor_matrix_used_percent(account, window, used)
                 clock, inferred = infer_window_clock(window, now=now)
-                days = window.days_until_reset(now)
+                days = _safe_days_until_reset(window, now)
                 estimated = not window.reset_time_is_precise()
                 window_minutes = effective_window_minutes(window.label, window.window_minutes)
                 if clock is not None:
@@ -2076,7 +2285,7 @@ def _build_matrix_rows(
                         account=short,
                         account_full=account.account,
                         scope=deferred_scope,
-                        note=(account.error or "no usage data").strip(),
+                        note=(_sanitize_untrusted(account.error).strip() if account.error else "") or "no usage data",
                         measured_at=account.collected_at,
                         stale=(_account_data_age(account, now) or 0.0) > fresh_threshold,
                     )
@@ -2325,7 +2534,7 @@ def _fable_display_row(
         fresh = _ClockCell(
             used_percent=used,
             inferred=inferred,
-            days_until_reset=window.days_until_reset(now),
+            days_until_reset=_safe_days_until_reset(window, now),
             reset_estimated=not window.reset_time_is_precise(),
             window_minutes=effective_window_minutes(window.label, window.window_minutes),
             pace_percent=pace_pct,
@@ -2357,7 +2566,7 @@ def _fable_display_row(
         queue_score = None
     elif share <= 0.0:
         band = _BAND_EMPTY
-        days = windows[0].days_until_reset(now) if windows else None
+        days = _safe_days_until_reset(windows[0], now) if windows else None
         known, sooner = _known_reset_priority(days)
         priority = (known, sooner, 0.0)
         queue_score = 0
@@ -2730,11 +2939,14 @@ def render_clock_matrix_parts(
     return parts
 
 
-def _format_used_percent(used: float) -> str:
+def _format_used_percent(used: object) -> str:
     """Keep a barely-touched window distinct from a genuinely untouched one."""
-    if 0.0 < used < 1.0:
+    val = _finite_float(used)
+    if val is None:
+        return "?"
+    if 0.0 < val < 1.0:
         return ">0%"
-    return f"{used:.0f}%"
+    return _fmt_pct_num(val)
 
 
 def _priority_tag(s: _Style, band: int) -> str:
@@ -2742,9 +2954,14 @@ def _priority_tag(s: _Style, band: int) -> str:
     return getattr(s, color_name)(s.bold(tag))
 
 
-def _format_remaining_percent(remaining: float) -> str:
+def _format_remaining_percent(remaining: object) -> str:
     """Keep a positive fractional remainder distinct from an empty 0%."""
-    return "<1%" if 0.0 < remaining < 1.0 else f"{remaining:.0f}%"
+    val = _finite_float(remaining)
+    if val is None:
+        return "?"
+    if 0.0 < val < 1.0:
+        return "<1%"
+    return _fmt_pct_num(val)
 
 
 def _forecast_fragment(alert: UseOrLoseAlert, *, compact: bool = True) -> str:
@@ -2757,30 +2974,37 @@ def _forecast_fragment(alert: UseOrLoseAlert, *, compact: bool = True) -> str:
         return ""
     parts: list[str] = []
     # Already-empty capacity is not "about to lock out" — skip the forecast.
-    rem = float(alert.remaining_percent)
-    if alert.kind == "conserve" and pace.projected_exhaust_at is not None and rem > 1.0:
-        parts.append(
-            f"~lockout {format_clock(pace.projected_exhaust_at, weekday=True)}"
-            f"{lead_phrase(pace.exhaustion_lead_seconds)}"
-        )
-    if alert.kind == "burn" and pace.projected_waste_fraction is not None:
-        waste_pct = pace.projected_waste_fraction * 100.0
-        if waste_pct >= 5.0:
+    rem = _finite_float(alert.remaining_percent)
+    if alert.kind == "conserve" and pace.projected_exhaust_at is not None and rem is not None and rem > 1.0:
+        clock = _safe_format_clock(pace.projected_exhaust_at, weekday=True)
+        if clock != "?":
+            lead_secs = _finite_float(pace.exhaustion_lead_seconds)
+            lead = ""
+            if lead_secs is not None and 0 < lead_secs <= _MAX_HUMAN_DAYS * 86400.0:
+                try:
+                    lead = lead_phrase(lead_secs)
+                except (OverflowError, ValueError):
+                    lead = ""
+            parts.append(f"~lockout {clock}{lead}")
+    if alert.kind == "burn":
+        waste_frac = _finite_float(pace.projected_waste_fraction)
+        waste_pct = _finite_float(waste_frac * 100.0) if waste_frac is not None else None
+        if waste_pct is not None and waste_pct >= 5.0:
             parts.append(f"~{waste_pct:.0f}%waste")
-    if not compact and pace.learned_sample_count > 0:
-        n = pace.learned_sample_count
-        parts.append(f"hist n={n}")
+    raw_n = pace.learned_sample_count
+    if not compact and isinstance(raw_n, int) and not isinstance(raw_n, bool) and raw_n > 0:
+        parts.append(f"hist n={raw_n}")
     if not parts:
         return ""
     return " · " + " · ".join(parts)
 
 
 def _priority_alert_line(alert: UseOrLoseAlert, s: _Style, band: int) -> str:
-    who = alert.account or "default"
-    name = s.bold(provider_display_name(alert.provider))
+    who = _sanitize_untrusted(alert.account or "default") or "default"
+    name = s.bold(_sanitize_untrusted(provider_display_name(alert.provider)))
+    label = _sanitize_untrusted(alert.window_label)
     if alert.kind == "prepaid":
         # Inventory only — no "use before reset" language for non-expiring tokens.
-        label = alert.window_label
         if label.startswith("$"):
             label = f"↓ {label}"
         body = f"{name} · {who} · {label}"
@@ -2794,27 +3018,28 @@ def _priority_alert_line(alert: UseOrLoseAlert, s: _Style, band: int) -> str:
         if alert.source == "history" and alert.days_until_reset is None
         else _human_deadline(alert.days_until_reset, estimated=alert.deadline_is_estimated)
     )
-    remaining = _format_remaining_percent(alert.remaining_percent).rstrip("%")
-    used = _format_used_percent(max(0.0, 100.0 - float(alert.remaining_percent))).rstrip("%")
+    rem_val = _finite_float(alert.remaining_percent)
+    remaining = _format_remaining_percent(rem_val).rstrip("%")
+    used = _format_used_percent(None if rem_val is None else max(0.0, 100.0 - rem_val)).rstrip("%")
     # Compact labeled pair (matrix-cell notation): ladder lines are
     # width-clamped at 80 cols and the guidance tail must survive the clamp.
     pair = f"{used}u/{remaining}l"
     # Depleted rows already use the empty tag — do not also say "pace" or
     # "~lockout", which imply capacity remains.
     if band == _BAND_EMPTY:
-        body = f"{name} · {who} · {alert.window_label}: {pair} · resets {when}"
+        body = f"{name} · {who} · {label}: {pair} · resets {when}"
         return f"{_priority_tag(s, band)} {body}"
     verb = "pace" if alert.kind == "conserve" else "use"
     # Forecast before the deadline phrase so width-clamp keeps the useful bit.
     forecast = _forecast_fragment(alert, compact=True)
-    body = f"{name} · {who} · {alert.window_label}: {pair}{forecast} · {verb} {when}"
+    body = f"{name} · {who} · {label}: {pair}{forecast} · {verb} {when}"
     return f"{_priority_tag(s, band)} {body}"
 
 
 def _priority_error_line(account: AccountUsage, s: _Style) -> str:
-    who = account.account or "default"
-    detail = (account.error or "no usage data").strip()
-    body = f"{s.bold(provider_display_name(account.provider))} · {who} · {detail}"
+    who = _sanitize_untrusted(account.account or "default") or "default"
+    detail = _sanitize_untrusted(account.error or "no usage data").strip() or "no usage data"
+    body = f"{s.bold(_sanitize_untrusted(provider_display_name(account.provider)))} · {who} · {detail}"
     return f"{_priority_tag(s, _BAND_ERROR)} {body}"
 
 
@@ -2826,8 +3051,8 @@ def _priority_account_line(
     window: QuotaWindow | None = None,
 ) -> str:
     """One mid/ok line for a live account/pool that did not raise a burn/conserve alert."""
-    who = account.account or "default"
-    name = s.bold(provider_display_name(account.provider))
+    who = _sanitize_untrusted(account.account or "default") or "default"
+    name = s.bold(_sanitize_untrusted(provider_display_name(account.provider)))
     # Prepaid remaining vs spend-up PAYG: never fake window % urgency.
     if _account_is_non_expiring_prepaid(account):
         body = f"{name} · {who} · {_api_inventory_note(account)}"
@@ -2841,17 +3066,18 @@ def _priority_account_line(
             and window.reset_description
             and any(marker in window.reset_description.casefold() for marker in ("expired", "not renewed", "lapsed"))
         ):
-            body = f"{name} · {who} · {window.reset_description}"
+            body = f"{name} · {who} · {_sanitize_untrusted(window.reset_description)}"
             return f"{_priority_tag(s, band)} {body}"
-        rem = window.remaining() or 0.0
-        when = _human_deadline(window.days_until_reset(), estimated=not window.reset_time_is_precise())
+        rem = _finite_float(window.remaining())
+        rem_shown = 0.0 if rem is None else rem
+        when = _human_deadline(_safe_days_until_reset(window), estimated=not window.reset_time_is_precise())
         # Empty capacity is not "ok" — only show reset timing.
         status = "resets" if band == _BAND_EMPTY else "ok"
         body = (
-            f"{name} · {who} · {window.label}: {_format_remaining_percent(rem)} left · {status} {when}"
-            f"{_extra_usage_wallet_fragment(account)}"
+            f"{name} · {who} · {_sanitize_untrusted(window.label)}: {_format_remaining_percent(rem_shown)} left "
+            f"· {status} {when}{_extra_usage_wallet_fragment(account)}"
         )
-    elif account.balance_usd is not None or account.credits_remaining is not None:
+    elif _finite_float(account.balance_usd) is not None or _finite_float(account.credits_remaining) is not None:
         body = f"{name} · {who} · {_api_inventory_note(account)}"
     elif account.context_usage is not None:
         body = f"{name} · {who} · {_context_fragment(account)}"
@@ -3216,7 +3442,8 @@ def collected_meta_line(snapshot: Snapshot, n_accounts: int, n_actionable: int) 
     it), so a snapshot replayed from disk shows its own collector, not the
     running build; a record written by 5.1.3 or earlier (no recorded build) reads ``aiuse ?``.
     """
-    meta = f"Collected by aiuse {snapshot.aiuse_version or '?'} at {format_clock(snapshot.collected_at, date=True)}"
+    version = _sanitize_untrusted(snapshot.aiuse_version) or "?"
+    meta = f"Collected by aiuse {version} at {_safe_format_clock(snapshot.collected_at, date=True)}"
     meta += f" · {n_accounts} account{'s' if n_accounts != 1 else ''}"
     if n_actionable:
         meta += f" · {n_actionable} alert{'s' if n_actionable != 1 else ''}"
@@ -3353,26 +3580,36 @@ def _action_buckets(alerts: list[UseOrLoseAlert]) -> dict[str, list[UseOrLoseAle
 
 def _conserve_line(alert: UseOrLoseAlert, s: _Style) -> str:
     icon = URGENCY_ICON.get(alert.urgency, "   ")
-    who = alert.account or "default"
+    who = _sanitize_untrusted(alert.account or "default") or "default"
     when = _human_deadline(alert.days_until_reset, estimated=alert.deadline_is_estimated)
     pace = alert.pace
     lockout = ""
     if pace and pace.projected_exhaust_at:
-        lockout = (
-            f", locked out ~{format_clock(pace.projected_exhaust_at, weekday=True)}"
-            f"{lead_phrase(pace.exhaustion_lead_seconds)}"
-        )
+        clock = _safe_format_clock(pace.projected_exhaust_at, weekday=True)
+        if clock != "?":
+            lead_secs = _finite_float(pace.exhaustion_lead_seconds)
+            lead = ""
+            if lead_secs is not None and 0 < lead_secs <= _MAX_HUMAN_DAYS * 86400.0:
+                try:
+                    lead = lead_phrase(lead_secs)
+                except (OverflowError, ValueError):
+                    lead = ""
+            lockout = f", locked out ~{clock}{lead}"
     waste = ""
-    if pace and pace.projected_waste_fraction is not None and pace.projected_waste_fraction >= 0.05:
-        waste = f", ~{pace.projected_waste_fraction:.0%} unused if pace holds"
+    waste_frac = _finite_float(pace.projected_waste_fraction) if pace else None
+    if waste_frac is not None and waste_frac >= 0.05:
+        waste = f", ~{waste_frac:.0%} unused if pace holds"
     learned = ""
-    if pace and pace.learned_sample_count > 0:
-        learned = f" (history n={pace.learned_sample_count})"
+    raw_n = pace.learned_sample_count if pace else 0
+    if isinstance(raw_n, int) and not isinstance(raw_n, bool) and raw_n > 0:
+        learned = f" (history n={raw_n})"
+    rem_val = _finite_float(alert.remaining_percent)
+    rem_s = _fmt_pct_num(rem_val) if rem_val is not None else "?"
     return (
-        f"  {s.urgency(alert.urgency, icon)} {s.bold(provider_display_name(alert.provider))} · "
-        f"{who} · {alert.window_label}: {alert.remaining_percent:.0f}% left · resets {when}"
+        f"  {s.urgency(alert.urgency, icon)} {s.bold(_sanitize_untrusted(provider_display_name(alert.provider)))} · "
+        f"{who} · {_sanitize_untrusted(alert.window_label)}: {rem_s} left · resets {when}"
         f"{lockout}{waste}{learned}\n"
-        f"      {s.dim(alert.message)}"
+        f"      {s.dim(_sanitize_untrusted(alert.message))}"
     )
 
 
@@ -3450,34 +3687,40 @@ def _summary_alert_line(alert: UseOrLoseAlert, s: _Style) -> str:
     )
 
 
-def _time_bucket(days: float | None) -> str:
-    if days is None:
+def _time_bucket(days: object) -> str:
+    d = _finite_float(days)
+    if d is None:
         return "later / unknown reset"
-    if days <= 1:
+    if d <= 1:
         return "within 24 hours"
-    if days <= 3:
+    if d <= 3:
         return "within 3 days"
-    if days <= 7:
+    if d <= 7:
         return "within 7 days"
-    if days <= 14:
+    if d <= 14:
         return "within 14 days"
     return "later / unknown reset"
 
 
-def _human_deadline(days: float | None, *, estimated: bool = False) -> str:
-    if days is None:
+def _human_deadline(days: object, *, estimated: bool = False) -> str:
+    d = _finite_float(days)
+    if d is None or d > _MAX_HUMAN_DAYS:
         return "before the next reset (time unknown)"
-    if days <= 0:
+    if d <= 0:
         return "immediately (reset imminent or past)"
-    if days < 1:
+    if d < 1:
         # Hours away, estimated or not: a carried 5-hour reset is not "~1 day".
-        hours = max(1, int(round(days * 24)))
+        hours_val = _finite_float(d * 24)
+        hours = max(1, int(round(hours_val))) if hours_val is not None else 1
         return f"within ~{hours}h"
     if estimated:
-        whole_days = max(1, int(days + 0.5))
+        est_val = _finite_float(d + 0.5)
+        if est_val is None:
+            return "before the next reset (time unknown)"
+        whole_days = max(1, int(est_val))
         unit = "day" if whole_days == 1 else "days"
         return f"within ~{whole_days} {unit}"
-    return f"within {days:.1f} days"
+    return f"within {d:.1f} days"
 
 
 def _sorted_accounts(accounts: list[AccountUsage]) -> list[AccountUsage]:
@@ -3495,24 +3738,24 @@ def _render_account(
     acc: AccountUsage,
     s: _Style,
     *,
-    config: dict[str, Any] | None = None,
+    config: Mapping[str, Any] | None = None,
     learned_burn_rates: dict[str, tuple[float, int]] | None = None,
 ) -> list[str]:
     lines: list[str] = []
-    cfg = config or {}
+    cfg: Mapping[str, Any] = config if isinstance(config, Mapping) else {}
     raw_analysis = cfg.get("analysis")
-    analysis: dict[str, Any] = raw_analysis if isinstance(raw_analysis, dict) else {}
+    analysis: dict[str, Any] = dict(raw_analysis) if isinstance(raw_analysis, Mapping) else {}
 
-    head = s.bold(provider_display_name(acc.provider))
+    head = s.bold(_sanitize_untrusted(provider_display_name(acc.provider)))
     if acc.account:
-        head += f" · account={acc.account}"
+        head += f" · account={_sanitize_untrusted(acc.account)}"
     if acc.plan:
-        head += s.dim(f" · plan={acc.plan}")
-    head += s.dim(f" · {_source_description(acc.source)}")
+        head += s.dim(f" · plan={_sanitize_untrusted(acc.plan)}")
+    head += s.dim(f" · {_sanitize_untrusted(_source_description(acc.source))}")
     lines.append(head)
 
     if acc.error:
-        lines.append(s.red(f"  ERROR: {acc.error}"))
+        lines.append(s.red(f"  ERROR: {_sanitize_untrusted(acc.error)}"))
 
     if _account_is_spend_up_payg(acc) or (
         acc.usage_credits is None and (acc.balance_usd is not None or acc.credits_remaining is not None)
@@ -3522,22 +3765,23 @@ def _render_account(
         lines.extend(_usage_credits_lines(acc.usage_credits, s))
 
     for w in acc.windows:
-        if _hide_ceiling_window(acc, w, config):
+        if _hide_ceiling_window(acc, w, cfg):
             continue
         from aiuse.analysis.pace import is_cursor_on_demand_window
 
         if is_cursor_on_demand_window(w, provider=acc.provider):
             continue
-        rem = w.remaining()
-        rem_s = f"{rem:.0f}% left" if rem is not None else "n/a"
-        used_s = f"{w.used_percent:.0f}% used" if w.used_percent is not None else ""
-        days = w.days_until_reset()
+        rem = _finite_float(w.remaining())
+        rem_s = f"{_fmt_pct_num(rem)} left" if rem is not None else "n/a"
+        used_val = _finite_float(w.used_percent)
+        used_s = f"{_fmt_pct_num(used_val)} used" if used_val is not None else ""
+        days = _safe_days_until_reset(w)
         if days is not None:
             reset_s = (
                 f"resets {_human_deadline(days, estimated=not w.reset_time_is_precise())} ({_fmt_dt(w.resets_at)})"
             )
         elif w.reset_description:
-            reset_s = w.reset_description
+            reset_s = _sanitize_untrusted(w.reset_description)
         else:
             reset_s = "reset unknown"
         bar = _colored_bar(rem if rem is not None else 0, s)
@@ -3555,21 +3799,21 @@ def _render_account(
         bind_note = ceiling_binding_note(w, acc.provider, acc.windows)
         from aiuse.analysis.pace import human_window_label
 
-        lines.append(f"  quota: {human_window_label(w.label)}")
+        lines.append(f"  quota: {_sanitize_untrusted(human_window_label(w.label))}")
         lines.append(f"    {bar} {rem_colored} {used_s:10} {s.dim(reset_s)}")
         if bind_note:
-            lines.append(s.dim(f"    ^ {bind_note}"))
+            lines.append(s.dim(f"    ^ {_sanitize_untrusted(bind_note)}"))
 
         if rem is not None and w.window_minutes:
             detail = _consumption_line(w, acc.provider, analysis)
             if detail:
-                lines.append(s.dim(f"    {detail}"))
+                lines.append(s.dim(f"    {_sanitize_untrusted(detail)}"))
 
     if acc.context_usage is not None and acc.windows:
         lines.append(f"  {_context_fragment(acc)}")
 
     for note in acc.notes:
-        lines.append(s.dim(f"  · {note}"))
+        lines.append(s.dim(f"  · {_sanitize_untrusted(note)}"))
     lines.append("")
     return lines
 
@@ -3581,27 +3825,28 @@ def _render_cross_checks(checks: list[CrossCheck], s: _Style) -> list[str]:
         checks,
         key=lambda item: (
             order.get(item.status, 9),
-            item.provider.casefold(),
-            (item.account or "").casefold(),
+            str(item.provider).casefold(),
+            str(item.account or "").casefold(),
         ),
     ):
+        msg = _sanitize_untrusted(check.message)
         # Soft labels: disagreements are expected with poll lag / hydrate / multi-account
         if check.status == "warning":
             status = s.yellow("NOTE")
-            body = s.dim(check.message) if _looks_soft_cross_check(check.message) else check.message
+            body = s.dim(msg) if _looks_soft_cross_check(msg) else msg
         elif check.status == "unavailable":
             status = s.dim("SKIP")
-            body = s.dim(check.message)
+            body = s.dim(msg)
         elif check.status == "consistent":
             status = s.dim("OK")
-            body = s.dim(check.message)
+            body = s.dim(msg)
         else:
-            status = check.status.upper()
-            body = check.message
-        subject = provider_display_name(check.provider)
+            status = _sanitize_untrusted(check.status).upper()
+            body = msg
+        subject = _sanitize_untrusted(provider_display_name(check.provider))
         if check.account:
-            subject += f" · account={check.account}"
-        sources = " vs ".join(check.sources)
+            subject += f" · account={_sanitize_untrusted(check.account)}"
+        sources = " vs ".join(_sanitize_untrusted(src) for src in check.sources)
         lines.append(f"  [{status}] {s.bold(subject)} · {sources}")
         lines.append(f"    {body}")
     return lines
@@ -3626,39 +3871,44 @@ def _looks_soft_cross_check(message: str) -> bool:
     return any(m in lower for m in soft_markers)
 
 
-def _colored_bar(remaining_percent: float, s: _Style, width: int = 12) -> str:
-    remaining_percent = max(0.0, min(100.0, remaining_percent))
-    filled = int(round((remaining_percent / 100.0) * width))
-    body = "=" * filled + "-" * (width - filled)
+def _colored_bar(remaining_percent: object, s: _Style, width: int = 12) -> str:
+    safe_width = width if isinstance(width, int) and not isinstance(width, bool) and width > 0 else 12
+    pct = _finite_float(remaining_percent)
+    if pct is None:
+        return s.dim(f"[{'?' * safe_width}]")
+    pct = max(0.0, min(100.0, pct))
+    filled = max(0, min(safe_width, int(round((pct / 100.0) * safe_width))))
+    body = "=" * filled + "-" * (safe_width - filled)
     bar = f"[{body}]"
-    if remaining_percent >= 70:
+    if pct >= 70:
         return s.yellow(bar)
-    if remaining_percent >= 40:
+    if pct >= 40:
         return s.cyan(bar)
     return s.green(bar)
 
 
 def _fmt_dt(dt: datetime | None) -> str:
-    if not dt:
-        return "?"
-    return format_clock(dt, date=True)
+    return _safe_format_clock(dt, date=True)
 
 
 def _usage_credits_lines(credits: Any, s: _Style) -> list[str]:
     """Pretty-print Claude (or similar) extra-usage wallet beside plan windows."""
-    cur = getattr(credits, "currency", None) or "USD"
+    raw_cur = getattr(credits, "currency", None)
+    cur = _sanitize_untrusted(raw_cur) if raw_cur else "USD"
+    if not cur:
+        cur = "USD"
     lines = [s.bold("  extra $")]
-    used = getattr(credits, "used", None)
-    limit = getattr(credits, "limit", None)
-    remaining = getattr(credits, "remaining", None)
+    used = _finite_float(getattr(credits, "used", None))
+    limit = _finite_float(getattr(credits, "limit", None))
+    remaining = _finite_float(getattr(credits, "remaining", None))
     resets = getattr(credits, "resets_at", None)
 
     if used is not None and limit is not None:
-        lines.append(f"    ↑ ${float(used):.2f} of ${float(limit):.2f} {cur}")
+        lines.append(f"    ↑ ${_fmt_usd_num(used)} of ${_fmt_usd_num(limit)} {cur}")
     elif used is not None:
-        lines.append(f"    ↑ ${float(used):.2f} {cur}")
+        lines.append(f"    ↑ ${_fmt_usd_num(used)} {cur}")
     if remaining is not None:
-        lines.append(f"    ↓ ${float(remaining):.2f} {cur} left")
+        lines.append(f"    ↓ ${_fmt_usd_num(remaining)} {cur} left")
     if resets is not None:
         lines.append(f"    resets: {_fmt_dt(resets)}")
     return lines
@@ -3704,9 +3954,10 @@ def _consumption_line(window: Any, provider: str, analysis: dict[str, Any]) -> s
                 if capacity_unit is None:
                     capacity_unit = window_overrides.get("refill_capacity_unit")
 
-    if capacity and window.window_minutes:
+    cap_val = _finite_float(capacity)
+    if cap_val is not None and cap_val != 0.0 and window.window_minutes:
         unit = capacity_unit or ""
-        parts.append(f"{capacity:.0f}{unit}/cycle")
+        parts.append(f"{cap_val:.0f}{unit}/cycle")
 
     pace_percent, pace_early = window_pace(window, utcnow())
     if pace_percent is not None:
