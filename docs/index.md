@@ -35,6 +35,7 @@ project's guides by the job they help you do; most people only need one or two.
 - [`opencode-zen-balance.md`](opencode-zen-balance.md) — Zen-balance source audit, SecretSpec setup, and Chrome credential refresh.
 - [`openai-credits-expiry.md`](openai-credits-expiry.md) — why the `api-balance` row has no reset (OpenAI credits expire 12 months after purchase, not monthly) and `[credits.codex] expires_at` for a countdown.
 - [`omp-cloud-credits.md`](omp-cloud-credits.md) — Claude cloud-session credits (an expiring dollar grant) reported as the `omp` provider, in the board, `--json` and `--for-chat`.
+- [`retire-omp-provider-id.md`](retire-omp-provider-id.md) — draft migration design for [issue #192](https://github.com/frdminc/aiuse/issues/192): inventory, design forks, and 3-phase plan to retire the legacy `omp` internal provider ID.
 - [`pi-openai-credits.md`](pi-openai-credits.md) — OpenAI API spend and verified grants (`POOL` `openai-api`, legacy `pi` provider), independent of Codex subscription windows (`POOL` `openai`, `SCOPE` `codex`).
 - [`paseo.md`](paseo.md) — Paseo daemon `paseo usage ls` as a second source for claude, codex, copilot, grok, and antigravity.
 - [`source-coverage.md`](source-coverage.md) — which services currently have multiple live client sources and which do not.

@@ -1,0 +1,87 @@
+# Design: Retire legacy `omp` internal provider ID (`#192`)
+
+**Status:** Draft design for [issue #192](https://github.com/frdminc/aiuse/issues/192) (2026-12-20)  
+**Builds on:** [`taxonomy-migration-plan.md`](taxonomy-migration-plan.md) (Phase 2 shipped `vendor`, `pool_id: "anthropic:claude_api"`, `transports: ["pi"]`, and `POOL: claude-api`)
+
+## 1. Context
+
+The `omp` CLI executable is retired in favor of Pi (`pi` + `anthropic/*`), and
+`omp_agent_db` is deprecated and disabled by default. However, `aiuse` still
+emits `"provider": "omp"` (with `pool_family: "claude"` and
+`pool_id: "anthropic:claude_api"`) for the Claude API credits pool
+(`POOL: claude-api`), while `"provider": "pi"` currently represents the OpenAI
+API spend pool (`POOL: openai-api`).
+
+This doc inventories every verified `omp` reference across `aiuse` and its
+downstream `djbclark-ade` consumers, names the four open design forks, and
+proposes a three-phase migration path.
+
+## 2. Verified touchpoint inventory
+
+Counts are from `rg` / `graft grep` against `main` (`86a17f2`, 2026-12-20).
+
+### 2.1 `aiuse` core, collectors, config, and docs
+
+| Path                                   | Hits | What depends on `omp`                                                                                                                                                                                                                                                                                 |
+| -------------------------------------- | ---- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `docs/json-contract.md`                | 59   | Schema examples and field descriptions referencing `provider: "omp"` and `omp/claude`                                                                                                                                                                                                                 |
+| `src/aiuse/analysis/selfdescribe.py`   | 39   | `SEMANTICS`, `_FAMILY_RULES["omp"]`, `OMP_OPENAI_SOURCE`, shared Claude rate gate (`rate_gated_by`), `pool_id_map`                                                                                                                                                                                    |
+| `src/aiuse/collectors/omp_agent_db.py` | 35   | Deprecated/disabled-by-default local `agent.db` / `models.yml` collector                                                                                                                                                                                                                              |
+| `src/aiuse/collectors/codexbar.py`     | 31   | `_omp_from_claudeplatform_row` emitting `provider="omp"`, `omp → claudeplatform` skip logic, cached row org filter                                                                                                                                                                                    |
+| `docs/omp-cloud-credits.md`            | 28   | Feature documentation (already updated in `#191` to describe Pi `anthropic/*` as active transport)                                                                                                                                                                                                    |
+| `src/aiuse/credits_override.py`        | 23   | `OVERRIDE_PROVIDER = "omp"`, `[credits.omp]` expiry/org checks, `set-credits` persistence                                                                                                                                                                                                             |
+| `src/aiuse/models.py`                  | 20   | `PROVIDER_DISPLAY_NAMES["omp"] = "claude-api"`, `PROVIDER_ID_ALIASES` (`claude-api`/`anthropic-api`/`claudeplatform` → `omp`), stale `PROVIDER_CLI_BINARIES["omp"] = "omp"`, `PROVIDER_TRANSPORTS["omp"] = ["pi"]`, `provider_vendor`/`provider_pool_id`, `AccountUsage` `source == "omp_models_yml"` |
+| `src/aiuse/config.py`                  | 18   | `[credits.omp]`, `omp_organization_label`, `pi_anthropic_organization_name`                                                                                                                                                                                                                           |
+| `docs/current-status.md`               | 18   | Status summary wording                                                                                                                                                                                                                                                                                |
+| `src/aiuse/rate_gates.py`              | 14   | Durable rate-gate latch keyed under `omp`                                                                                                                                                                                                                                                             |
+| `src/aiuse/omp_rate_events.py`         | 14   | Passive log ingestion for Anthropic 429 `retry-after` events                                                                                                                                                                                                                                          |
+| `src/aiuse/collectors/runner.py`       | 13   | Collector dispatch and single-provider mapping                                                                                                                                                                                                                                                        |
+| `src/aiuse/seat_pool.py`               | 10   | Role-to-pool mapping and distinct-pool checks                                                                                                                                                                                                                                                         |
+| `src/aiuse/analysis/pace.py`           | 8    | Independent pool keys `omp_claude` and `omp_openai`                                                                                                                                                                                                                                                   |
+| `config/config.example.toml`           | 6    | `[credits.omp]` and `[credits.pi]` examples                                                                                                                                                                                                                                                           |
+| `docs/seat-pools.md`                   | 6    | Seat-pool examples                                                                                                                                                                                                                                                                                    |
+| `docs/taxonomy-migration-plan.md`      | 5    | Prior Schema 1.6 → 2.0 plan                                                                                                                                                                                                                                                                           |
+| `src/aiuse/analysis/history.py`        | 4    | `save_snapshot` `partial_providers` check for `"omp"` and `ingest_omp_log_evidence()`                                                                                                                                                                                                                 |
+| `src/aiuse/report.py`                  | 4    | Matrix formatting / caveats                                                                                                                                                                                                                                                                           |
+| `docs/provider-identity.md`            | 4    | Canonical ID table (`omp` → `claude-api`)                                                                                                                                                                                                                                                             |
+| `src/aiuse/paseo_refusals.py`          | 3    | Pi `anthropic/*` org spend-limit refusal target `("omp", "claude")`                                                                                                                                                                                                                                   |
+| `src/aiuse/usage_sources.py`           | 3    | `[usage_sources]` source listing                                                                                                                                                                                                                                                                      |
+
+### 2.2 `djbclark-ade` downstream consumers
+
+| Path                                                 | What depends on `omp`                                                                                                                                 |
+| ---------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `/home/djbclark/src/djbclark-ade/config/ade.toml`    | `pool = ["omp", "claude"]` binding for Pi Anthropic API; `never_route` / `never_target` entries keeping retired `omp` CLI excluded                    |
+| `/home/djbclark/src/djbclark-ade/bin/route_agent.py` | `("anthropic", "claude_api"): ("omp", "claude")`, legacy `omp_anthropic_ready()` (`~/.omp/agent/agent.db` probe), Pi `anthropic` refusal/pool mapping |
+| `/home/djbclark/src/djbclark-ade/bin/ade-net-resume` | `aliases = {"pi": "openai:openai_api", "omp": "anthropic:claude_api"}` and `pool == "omp"` check                                                      |
+
+`bin/quota_signals.py` has `0` `omp` references.
+
+## 3. Design forks (for operator selection)
+
+1. **Canonical replacement `provider` ID:**
+   - **`claude-api` (recommended):** matches the board `POOL` label, `PROVIDER_DISPLAY_NAMES`, existing `PROVIDER_ID_ALIASES`, and pairs cleanly with `openai-api`.
+   - `anthropic-api`: vendor-named per `taxonomy-migration-plan.md` §4, but diverges from the board's `POOL: claude-api` label.
+   - Freeze `provider` in 1.x and migrate consumers strictly to `pool_id: "anthropic:claude_api"` first without changing the emitted `provider` string yet.
+2. **Scope (`omp` alone vs `omp` + `pi` together in Schema 2.0):**
+   - **Pair `"omp" → "claude-api"` with `"pi" → "openai-api"` in one Schema 2.0 bump (recommended):** eliminates both retired/overloaded TUI names from `provider` at once.
+   - Rename `omp` only and defer `pi` to a separate migration.
+3. **On-disk state and history continuity:**
+   - Keep `"omp"` permanently in `PROVIDER_ID_ALIASES` as a read/config/CLI alias; accept both `[credits.claude-api]` and `[credits.omp]`; read both `omp-claude.json` and `claude-api-claude.json` agent-note files; map history series keys across `omp_claude` so 90-day learned burn rates never split.
+   - Alternative: clean break with a one-shot state migration script (higher risk across multi-host fleets).
+4. **Deprecated modules (`src/aiuse/collectors/omp_agent_db.py`, `src/aiuse/omp_rate_events.py`):**
+   - **Keep disabled-by-default for passive compatibility** through Schema 2.0 (lower risk if any host still carries historical logs/DBs).
+   - Remove both modules outright in Schema 2.0.
+
+## 4. Three-phase cutover plan
+
+1. **Phase A — Non-breaking `aiuse` 1.x prep:**
+   - Fix stale `PROVIDER_CLI_BINARIES["omp"]` (`"omp"` → `"pi"`).
+   - Accept `[credits.claude-api]` alongside `[credits.omp]` and `claude-api` in CLI commands (`set-credits`, `note-exhausted`, `gate`) and state loaders (agent notes, rate gates, credit overrides).
+   - Update stale `omp TUI` wording in `models_hint`, `SEMANTICS`, and docs (retaining explicit `omp` legacy-alias notes).
+2. **Phase B — `djbclark-ade` consumer cutover:**
+   - Update `config/ade.toml` and `bin/route_agent.py` to match by `pool_id == "anthropic:claude_api"` (with `claude-api` / `omp` fallback while fleet hosts upgrade).
+   - Drop the dead `omp_anthropic_ready()` (`~/.omp/agent/agent.db`) readiness probe if confirmed unused on all hosts.
+   - Confirm `bin/ade-net-resume` handles both `claude-api` and `omp`.
+3. **Phase C — `aiuse` Schema 2.0 cutover:**
+   - Emit `"provider": "claude-api"` (and `"openai-api"` if paired per fork #2), bump `SCHEMA_VERSION` to `"2.0"`, keep `omp` input/history aliases for continuity, and verify all snapshots, history series, tests, and live routing consumers.
