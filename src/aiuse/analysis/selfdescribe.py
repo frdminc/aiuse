@@ -18,14 +18,14 @@ snapshot-shaped dicts (no I/O) so live ``--json``, the on-disk cache,
 from __future__ import annotations
 
 import math
-from datetime import datetime, timedelta
+import re
+from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Iterable, Mapping
 
 from aiuse.analysis.ceilings import window_is_ceiling
 from aiuse.analysis.floors import (
     FLOOR_BASES,
     PREPAID_POOL_FAMILIES,
-    finite_number,
     has_pool_family_rule,
     resolve_floor,
 )
@@ -277,6 +277,92 @@ _FAMILY_RULES: dict[str, list[tuple[str, str, str]]] = {
 }
 
 
+_ANSI_RE = re.compile(
+    r"(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]"
+    r"|(?:\x1b\]|\x9d)[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c)"
+    r"|\x1b[@-Z\\-_]"
+)
+_CTRL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+
+
+def _finite_float(value: object) -> float | None:
+    """Return a finite float (rejecting bool and non-numeric values), normalizing -0.0 to 0.0."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        number = float(value)
+    except (OverflowError, RecursionError, TypeError, ValueError):
+        return None
+    if not math.isfinite(number):
+        return None
+    return 0.0 if number == 0.0 else number
+
+
+def _finite_int(value: object) -> int | None:
+    """Return a finite int (rejecting bool, non-finite values, and float-overflowing ints)."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        try:
+            if not math.isfinite(value):
+                return None
+        except (OverflowError, RecursionError):
+            return None
+        return value
+    if isinstance(value, float):
+        try:
+            if not math.isfinite(value) or not value.is_integer():
+                return None
+            return int(value)
+        except (OverflowError, RecursionError, ValueError):
+            return None
+    return None
+
+
+def _normalize_utc(dt: datetime | None) -> datetime | None:
+    """Normalize a datetime to UTC; naive datetimes are treated as UTC."""
+    if not isinstance(dt, datetime):
+        return None
+    try:
+        if dt.tzinfo is None or dt.utcoffset() is None:
+            return dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
+def _parse_dt_safe(value: object) -> datetime | None:
+    """Parse an ISO timestamp string into UTC, returning None on invalid or overflowing values."""
+    if not isinstance(value, str):
+        return None
+    try:
+        return _normalize_utc(parse_dt(value))
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
+def _safe_elapsed_seconds(end: datetime | None, start: datetime | None) -> float | None:
+    """Return finite seconds for (end - start) normalized to UTC, or None on error."""
+    end_utc = _normalize_utc(end)
+    start_utc = _normalize_utc(start)
+    if end_utc is None or start_utc is None:
+        return None
+    try:
+        seconds = (end_utc - start_utc).total_seconds()
+    except (OverflowError, TypeError, ValueError):
+        return None
+    if not math.isfinite(seconds):
+        return None
+    return 0.0 if seconds == 0.0 else seconds
+
+
+def _sanitize_text(value: object) -> str:
+    """Strip ANSI escape sequences and C0/DEL/C1 control characters from display text."""
+    if value is None:
+        return ""
+    return _CTRL_RE.sub("", _ANSI_RE.sub("", str(value)))
+
+
 def pool_family_id(provider: str, label: str, window_id: str | None = None) -> str | None:
     """Single source of truth for a window's pool_family slug."""
     from aiuse.analysis.pace import cursor_pool_family
@@ -293,10 +379,16 @@ def window_remaining(window: Mapping[str, Any]) -> float | None:
     """Effective remaining percent: remaining if given, else 100 - used."""
     rem = window.get("remaining_percent")
     if rem is not None:
-        return float(rem)
+        return _finite_float(rem)
     used = window.get("used_percent")
     if used is not None:
-        return max(0.0, 100.0 - float(used))
+        used_num = _finite_float(used)
+        if used_num is None:
+            return None
+        left = 100.0 - used_num
+        if not math.isfinite(left):
+            return None
+        return max(0.0, left)
     return None
 
 
@@ -311,8 +403,8 @@ def window_depleted(window: Mapping[str, Any]) -> bool:
     rem = window_remaining(window)
     if rem is not None and rem < NEAR_EMPTY_BELOW:
         return True
-    projected = window.get("projected_remaining_percent")
-    return isinstance(projected, (int, float)) and projected < NEAR_EMPTY_BELOW
+    projected = _finite_float(window.get("projected_remaining_percent"))
+    return projected is not None and projected < NEAR_EMPTY_BELOW
 
 
 def window_depleted_by_projection(window: Mapping[str, Any]) -> bool:
@@ -334,29 +426,60 @@ def project_window(window: dict[str, Any], *, read_at: datetime | None, now: dat
     """
     window.pop("projected_remaining_percent", None)
     window.pop("projected_exhausted_at", None)
-    minutes = window.get("window_minutes")
-    resets = parse_dt(window.get("resets_at"))
+    minutes = _finite_float(window.get("window_minutes"))
+    resets = _parse_dt_safe(window.get("resets_at"))
+    read_at_utc = _normalize_utc(read_at)
+    now_utc = _normalize_utc(now)
     rem = window_remaining(window)
     if (
-        read_at is None
+        read_at_utc is None
+        or now_utc is None
         or resets is None
         or rem is None
-        or not isinstance(minutes, (int, float))
-        or isinstance(minutes, bool)
+        or minutes is None
         or not 0 < minutes <= PROJECTION_MAX_WINDOW_MINUTES
         or window.get("state") in ("exhausted", "blocked")
-        or now >= resets
+        or now_utc >= resets
     ):
         return
     used = 100.0 - rem
-    span = float(minutes) * 60.0
-    elapsed = (read_at - (resets - timedelta(seconds=span))).total_seconds()
-    age = (now - read_at).total_seconds()
-    if used <= 0 or elapsed < span * PROJECTION_MIN_ELAPSED_FRACTION or age < PROJECTION_MIN_AGE_SECONDS:
+    span = minutes * 60.0
+    if not math.isfinite(used) or not math.isfinite(span) or span <= 0:
+        return
+    try:
+        window_start = resets - timedelta(seconds=span)
+    except (OverflowError, ValueError):
+        return
+    elapsed = _safe_elapsed_seconds(read_at_utc, window_start)
+    age = _safe_elapsed_seconds(now_utc, read_at_utc)
+    if (
+        elapsed is None
+        or age is None
+        or used <= 0
+        or elapsed < span * PROJECTION_MIN_ELAPSED_FRACTION
+        or age < PROJECTION_MIN_AGE_SECONDS
+    ):
         return
     rate = used / elapsed  # percent per second
-    window["projected_remaining_percent"] = round(max(0.0, rem - rate * age), 1)
-    exhausted_at = read_at + timedelta(seconds=rem / rate)
+    if not math.isfinite(rate) or rate <= 0:
+        return
+    burn = rate * age
+    if not math.isfinite(burn):
+        return
+    projected_rem = rem - burn
+    if not math.isfinite(projected_rem):
+        return
+    rounded = round(max(0.0, projected_rem), 1)
+    window["projected_remaining_percent"] = 0.0 if rounded == 0.0 else rounded
+    if rem <= 0:
+        return
+    try:
+        seconds_left = rem / rate
+        if not math.isfinite(seconds_left):
+            return
+        exhausted_at = read_at_utc + timedelta(seconds=seconds_left)
+    except (OverflowError, ValueError):
+        return
     if exhausted_at < resets:
         window["projected_exhausted_at"] = exhausted_at.isoformat()
 
@@ -480,7 +603,7 @@ def _apply_note_to_window(window: dict[str, Any], note: Mapping[str, Any]) -> bo
     window["state_source"] = "agent-reported"
     reported: dict[str, Any] = {
         "resets_at": note.get("resets_at"),
-        "reason": note.get("reason"),
+        "reason": _sanitize_text(note.get("reason")) if note.get("reason") is not None else None,
     }
     if blocked:
         if note.get("refusal_kind"):
@@ -552,7 +675,8 @@ def _note_family(note: Mapping[str, Any], provider: str, reported: set[str]) -> 
 def _note_matches_account(note: Mapping[str, Any], provider: str, account: Mapping[str, Any]) -> bool:
     if str(note.get("provider") or "") != provider:
         return False
-    windows = account.get("windows") or []
+    raw_windows = account.get("windows")
+    windows = raw_windows if isinstance(raw_windows, (list, tuple)) else ()
     family = _note_family(note, provider, _account_reported_families(account, windows))
     if not family:
         return True
@@ -600,7 +724,7 @@ def enrich_account(
     serves reused payloads up to its query gate interval old, and a burst can
     empty the pool inside that window (2026-11-12 agy incident).
     """
-    now = now or utcnow()
+    now = _normalize_utc(now) or utcnow()
     provider = str(account.get("provider") or "")
     family_hint = (
         "openai_api" if (canonical_provider(provider) == "omp" and account.get("source") == OMP_OPENAI_SOURCE) else None
@@ -611,11 +735,12 @@ def enrich_account(
         account["pool_id"] = provider_pool_id(provider, pool_family=family_hint)
     if not account.get("transports"):
         account["transports"] = provider_transports(provider)
-    windows = [w for w in (account.get("windows") or []) if isinstance(w, dict)]
+    raw_windows = account.get("windows")
+    windows = [w for w in raw_windows if isinstance(w, dict)] if isinstance(raw_windows, (list, tuple)) else []
     for window in windows:
         enrich_window(window, provider=provider)
     uc = account.get("usage_credits")
-    if isinstance(uc, dict) and provider == "cursor":
+    if isinstance(uc, Mapping) and provider == "cursor":
         for window in windows:
             if str(window.get("window_id") or "").casefold() != "on-demand":
                 continue
@@ -629,11 +754,12 @@ def enrich_account(
         _tune_gemini_hints(windows)
 
     reported_families = _account_reported_families(account, windows)
-    for note in notes or []:
+    safe_notes = [n for n in notes if isinstance(n, Mapping)] if isinstance(notes, (list, tuple)) else []
+    for note in safe_notes:
         for window in windows:
             if _note_matches(note, provider, window, reported_families):
                 _apply_note_to_window(window, note)
-    read_at = parse_dt(account.get("collected_at") or collected_at)
+    read_at = _parse_dt_safe(account.get("collected_at") or collected_at)
     for window in windows:
         project_window(window, read_at=read_at, now=now)
 
@@ -653,7 +779,7 @@ def enrich_account(
         applicable = subscription
     states = [str(w.get("state")) for w in applicable]
     blocked_note = next(
-        (n for n in (notes or []) if _is_blocked_note(n) and _note_matches_account(n, provider, account)),
+        (n for n in safe_notes if _is_blocked_note(n) and _note_matches_account(n, provider, account)),
         None,
     )
     if (
@@ -670,7 +796,7 @@ def enrich_account(
     key_pool = account.get("api_key_pool")
     if (
         blocked_note is None
-        and isinstance(key_pool, dict)
+        and isinstance(key_pool, Mapping)
         and account.get("source") in {"omp_agent_db", OMP_OPENAI_SOURCE}
     ):
         # A pool with no measurable balance: the collector's verdict, not window percentages.
@@ -685,20 +811,24 @@ def enrich_account(
         account.pop("refusal_kind", None)
         account.pop("operator_action_required", None)
 
-    numbered = [w for w in applicable if w.get("headroom_percent") is not None]
+    numbered: list[tuple[dict[str, Any], float]] = []
+    for w in applicable:
+        headroom = _finite_float(w.get("headroom_percent"))
+        if headroom is not None:
+            numbered.append((w, headroom))
     if numbered:
-        binding = min(numbered, key=lambda w: float(w["headroom_percent"]))
+        binding, binding_headroom = min(numbered, key=lambda item: item[1])
         account["binding_window"] = str(binding.get("label") or "")
-        account["binding_headroom_percent"] = float(binding["headroom_percent"])
+        account["binding_headroom_percent"] = binding_headroom
     else:
         account["binding_window"] = None
         account["binding_headroom_percent"] = None
 
-    depleted_resets = [parse_dt(w.get("resets_at")) for w in applicable if window_depleted(w)]
+    depleted_resets = [_parse_dt_safe(w.get("resets_at")) for w in applicable if window_depleted(w)]
     reset_times = [t for t in depleted_resets if t is not None]
     if blocked_note is not None:
         account["available_at"] = None
-    elif isinstance(key_pool, dict):
+    elif isinstance(key_pool, Mapping):
         account["available_at"] = key_pool.get("available_at")
     elif len(reset_times) < len(depleted_resets):
         # A depleted window with no parseable reset keeps the pool out for an
@@ -713,13 +843,15 @@ def enrich_account(
     limit = _provider_fresh_limit(provider, threshold_seconds, threshold_by_provider)
     if acct_collected:
         account["collected_at"] = acct_collected
-        dt = parse_dt(acct_collected)
-        if dt:
+        dt = _parse_dt_safe(acct_collected)
+        elapsed = _safe_elapsed_seconds(now, dt) if dt is not None else None
+        if dt is not None and elapsed is not None:
             # A reading timestamped in the future is clock skew, not time travel:
             # clamp so age never goes negative and the entry reads fresh, not
             # pre-fresh (the envelope's freshness() clamps the same way).
-            age = max(0.0, (now - dt).total_seconds())
-            account["age_seconds"] = round(age, 1)
+            age = max(0.0, elapsed)
+            rounded_age = round(age, 1)
+            account["age_seconds"] = 0.0 if rounded_age == 0.0 else rounded_age
             account["fresh"] = age <= limit
             account["stale"] = age > limit
             if account["stale"]:
@@ -767,28 +899,37 @@ def _apply_refresh_gate(
     """
     for key in _REFRESH_GATE_KEYS:
         account.pop(key, None)
-    if not intervals:
+    if not isinstance(intervals, Mapping):
         return
-    try:
-        interval = float(intervals.get(provider.strip().lower(), 0.0))
-    except (TypeError, ValueError):
-        return
-    if math.isnan(interval) or interval <= 0:
+    interval = _finite_float(intervals.get(provider.strip().lower(), 0.0))
+    if interval is None or interval <= 0:
         return
     # inf / 1e20 in query_min_interval would overflow timedelta in every enrichment path.
     from aiuse.config import MAX_QUERY_MIN_INTERVAL
 
-    interval = min(interval, MAX_QUERY_MIN_INTERVAL)
+    max_interval = _finite_float(MAX_QUERY_MIN_INTERVAL)
+    if max_interval is not None and max_interval > 0:
+        interval = min(interval, max_interval)
     try:
-        refreshable_at = next_query_at(provider.strip().lower(), interval) if next_query_at is not None else None
-    except (OSError, OverflowError, ValueError):
-        refreshable_at = None
+        raw_refreshable = next_query_at(provider.strip().lower(), interval) if next_query_at is not None else None
+    except (OSError, OverflowError, TypeError, ValueError):
+        raw_refreshable = None
+    refreshable_at = _normalize_utc(raw_refreshable)
+    read_at_utc = _normalize_utc(read_at)
     if refreshable_at is None:
-        refreshable_at = read_at + timedelta(seconds=interval)
-    remaining = (refreshable_at - now).total_seconds()
+        if read_at_utc is None:
+            return
+        try:
+            refreshable_at = read_at_utc + timedelta(seconds=interval)
+        except (OverflowError, ValueError):
+            return
+    remaining = _safe_elapsed_seconds(refreshable_at, now)
+    if remaining is None:
+        return
     account["refreshable_at"] = refreshable_at.isoformat()
     account["refresh_blocked_by_gate"] = remaining > 0
-    account["gate_remaining_seconds"] = round(max(0.0, remaining), 1)
+    rounded_remaining = round(max(0.0, remaining), 1)
+    account["gate_remaining_seconds"] = 0.0 if rounded_remaining == 0.0 else rounded_remaining
 
 
 def _provider_fresh_limit(
@@ -797,13 +938,15 @@ def _provider_fresh_limit(
     threshold_by_provider: Mapping[str, float] | None,
 ) -> float:
     """This provider's fresh limit: its mapping entry, else the global limit."""
-    if threshold_by_provider:
+    fallback = _finite_float(threshold_seconds)
+    default_limit = fallback if fallback is not None and fallback >= 0.0 else FRESH_THRESHOLD_SECONDS_DEFAULT
+    if isinstance(threshold_by_provider, Mapping):
         key = provider.strip().lower()
-        try:
-            return float(threshold_by_provider.get(key, threshold_seconds))
-        except (TypeError, ValueError):
-            return threshold_seconds
-    return threshold_seconds
+        if key in threshold_by_provider:
+            override = _finite_float(threshold_by_provider.get(key))
+            if override is not None and override >= 0.0:
+                return override
+    return default_limit
 
 
 def _stale_reason(account: Mapping[str, Any], age: float, threshold_seconds: float) -> str:
@@ -812,11 +955,17 @@ def _stale_reason(account: Mapping[str, Any], age: float, threshold_seconds: flo
     Dispatchers that refuse a stale pool quote this, so the refusal names the
     cause (a throttled or backed-off collector) rather than just "no fresh reading".
     """
-    reason = f"reading is {format_lead(age)} old (fresh limit {format_lead(threshold_seconds)})"
-    for note in account.get("notes") or []:
-        text = str(note)
-        if REUSED_QUERY_NOTE_MARKER in text:
-            return f"{reason}; {text}"
+    safe_age = _finite_float(age)
+    safe_limit = _finite_float(threshold_seconds)
+    age_val = max(0.0, safe_age) if safe_age is not None else 0.0
+    limit_val = max(0.0, safe_limit) if safe_limit is not None else FRESH_THRESHOLD_SECONDS_DEFAULT
+    reason = f"reading is {format_lead(age_val)} old (fresh limit {format_lead(limit_val)})"
+    raw_notes = account.get("notes")
+    if isinstance(raw_notes, (list, tuple)):
+        for note in raw_notes:
+            text = _sanitize_text(note)
+            if REUSED_QUERY_NOTE_MARKER in text:
+                return f"{reason}; {text}"
     return reason
 
 
@@ -835,7 +984,10 @@ def _apply_ceiling_caps(provider: str, windows: list[dict[str, Any]]) -> None:
             continue
         from aiuse.models import classify_window_minutes
 
-        ceiling_duration = classify_window_minutes(ceiling.get("window_minutes"))
+        ceiling_minutes = _finite_int(ceiling.get("window_minutes"))
+        ceiling_duration = (
+            classify_window_minutes(ceiling_minutes) if ceiling_minutes is not None and ceiling_minutes > 0 else None
+        )
         for window in windows:
             family = window.get("pool_family")
             if family not in sub_families:
@@ -876,6 +1028,7 @@ def _apply_shared_rate_gate(accounts: list[dict[str, Any]], *, now: datetime) ->
     """
     from aiuse.rate_gates import active_gate, record_evidence
 
+    now_utc = _normalize_utc(now) or utcnow()
     for account in accounts:
         account.pop("rate_gated_by", None)
         notes = account.get("notes")
@@ -887,7 +1040,7 @@ def _apply_shared_rate_gate(accounts: list[dict[str, Any]], *, now: datetime) ->
         return
     from aiuse.omp_rate_events import omp_has_active_api_key
 
-    omp_api_key = omp_has_active_api_key(now=now)
+    omp_api_key = omp_has_active_api_key(now=now_utc)
     gate_reset: datetime | None = None
     gate_label = ""
     gate_account = ""
@@ -897,9 +1050,12 @@ def _apply_shared_rate_gate(accounts: list[dict[str, Any]], *, now: datetime) ->
         for account in accounts:
             if str(account.get("provider") or "") != "claude":
                 continue
+            raw_windows = account.get("windows")
+            if not isinstance(raw_windows, (list, tuple)):
+                continue
             known = [
                 w
-                for w in account.get("windows") or []
+                for w in raw_windows
                 if isinstance(w, dict)
                 and w.get("quota_scope") != "model_sublimit"
                 and str(w.get("state") or "unknown") != "unknown"
@@ -910,12 +1066,13 @@ def _apply_shared_rate_gate(accounts: list[dict[str, Any]], *, now: datetime) ->
             for window in known:
                 if str(window.get("state")) != "exhausted":
                     continue
-                duration = classify_window_minutes(window.get("window_minutes"))
-                reset = parse_dt(window.get("resets_at"))
+                wm = _finite_int(window.get("window_minutes"))
+                duration = classify_window_minutes(wm) if wm is not None and wm > 0 else None
+                reset = _parse_dt_safe(window.get("resets_at"))
                 if (
                     duration in ("weekly", "monthly")
                     and reset is not None
-                    and reset > now
+                    and reset > now_utc
                     and (worst is None or reset > worst[1])
                 ):
                     worst = (window, reset)
@@ -928,7 +1085,7 @@ def _apply_shared_rate_gate(accounts: list[dict[str, Any]], *, now: datetime) ->
                 gate_reset = worst[1]
                 gate_label = str(worst[0].get("label") or "weekly window")
                 gate_account = str(account.get("account") or "")
-                gate_observed = parse_dt(account.get("collected_at")) or now
+                gate_observed = _parse_dt_safe(account.get("collected_at")) or now_utc
     evidence_text = (
         "every observed Claude account's shared multi-day window is exhausted; "
         "Anthropic 429 retry-after matched this reset (2026-10-21)"
@@ -939,15 +1096,15 @@ def _apply_shared_rate_gate(accounts: list[dict[str, Any]], *, now: datetime) ->
         record_evidence(
             "omp",
             resets_at=gate_reset,
-            observed_at=gate_observed or now,
+            observed_at=gate_observed or now_utc,
             source="claude-shared-window",
             event_id=f"claude-shared-window:{gate_label}:{gate_reset.isoformat()}",
             note=gate_label,
-            now=now,
+            now=now_utc,
         )
-    latch = active_gate("omp", now=now)
+    latch = active_gate("omp", now=now_utc)
     if latch is not None:
-        latch_reset = parse_dt(latch.get("resets_at"))
+        latch_reset = _parse_dt_safe(latch.get("resets_at"))
         if latch_reset is not None and (gate_reset is None or latch_reset > gate_reset):
             gate_reset = latch_reset
             gate_label = "shared Claude window (latched)"
@@ -959,7 +1116,12 @@ def _apply_shared_rate_gate(accounts: list[dict[str, Any]], *, now: datetime) ->
     if gate_reset is None:
         return
     reset_iso = gate_reset.isoformat()
-    until = format_clock(gate_reset, date=gate_reset - now > timedelta(hours=24))
+    elapsed = _safe_elapsed_seconds(gate_reset, now_utc)
+    try:
+        until = format_clock(gate_reset, date=elapsed is not None and elapsed > 86400.0)
+    except (OverflowError, OSError, ValueError):
+        until = reset_iso
+    safe_gate_label = _sanitize_text(gate_label)
     for account in gate_targets:
         account["rate_gated_by"] = {
             "provider": "claude",
@@ -970,9 +1132,11 @@ def _apply_shared_rate_gate(accounts: list[dict[str, Any]], *, now: datetime) ->
         }
         account["usable_now"] = False
         account["available_at"] = _gated_available_at(account, gate_reset)
-        account.setdefault("notes", []).insert(
+        if not isinstance(account.get("notes"), list):
+            account["notes"] = []
+        account["notes"].insert(
             0,
-            f"{_GATE_NOTE_PREFIX}: the shared Claude account window ({gate_label}) is exhausted until {until} — "
+            f"{_GATE_NOTE_PREFIX}: the shared Claude account window ({safe_gate_label}) is exhausted until {until} — "
             "omp spends through the same Claude API account, so credits cannot be used before it resets.",
         )
 
@@ -986,10 +1150,9 @@ def _throttle_lookup(config: Mapping[str, Any] | None) -> Callable[[str, float],
     collectors = config.get("collectors") if isinstance(config, Mapping) else None
     codexbar = collectors.get("codexbar") if isinstance(collectors, Mapping) else None
     if isinstance(codexbar, Mapping) and "timeout_backoff" in codexbar:
-        try:
-            base = max(0.0, float(codexbar["timeout_backoff"]))
-        except (TypeError, ValueError):
-            pass
+        parsed = _finite_float(codexbar["timeout_backoff"])
+        if parsed is not None:
+            base = max(0.0, parsed)
 
     def lookup(provider: str, min_interval: float) -> datetime | None:
         return next_query_at(provider, min_interval=min_interval, timeout_backoff=base)
@@ -1036,15 +1199,23 @@ def _gated_available_at(account: Mapping[str, Any], gate_reset: datetime) -> str
     ``enrich_account`` from its depleted windows), the same maximum the routing
     entry takes. A depleted own window with no reset time leaves it unknown.
     """
-    own_windows = [
-        w
-        for w in account.get("windows") or []
-        if isinstance(w, dict) and w.get("quota_scope") != "model_sublimit" and w.get("pool_family") != "on_demand"
-    ]
-    if any(window_depleted(w) and parse_dt(w.get("resets_at")) is None for w in own_windows):
+    raw_windows = account.get("windows")
+    own_windows = (
+        [
+            w
+            for w in raw_windows
+            if isinstance(w, dict) and w.get("quota_scope") != "model_sublimit" and w.get("pool_family") != "on_demand"
+        ]
+        if isinstance(raw_windows, (list, tuple))
+        else []
+    )
+    if any(window_depleted(w) and _parse_dt_safe(w.get("resets_at")) is None for w in own_windows):
         return None
-    own = parse_dt(account.get("available_at"))
-    return (max(gate_reset, own) if own is not None else gate_reset).isoformat()
+    gate_utc = _normalize_utc(gate_reset)
+    if gate_utc is None:
+        return None
+    own = _parse_dt_safe(account.get("available_at"))
+    return (max(gate_utc, own) if own is not None else gate_utc).isoformat()
 
 
 def apply_shared_rate_gate_to_snapshot(snapshot: Snapshot, *, now: datetime | None = None, record: bool = True) -> bool:
@@ -1057,7 +1228,7 @@ def apply_shared_rate_gate_to_snapshot(snapshot: Snapshot, *, now: datetime | No
     """
     from aiuse.rate_gates import active_gate, record_evidence
 
-    now = now or utcnow()
+    now = _normalize_utc(now) or utcnow()
     omp_rows = [a for a in snapshot.accounts if a.provider == "omp"]
     gate_targets = [a for a in omp_rows if a.source != OMP_OPENAI_SOURCE]
     for account in snapshot.accounts:
@@ -1083,19 +1254,23 @@ def apply_shared_rate_gate_to_snapshot(snapshot: Snapshot, *, now: datetime | No
                 w
                 for w in account.windows
                 if claude_model_scope(w.label) is None
-                and (w.remaining_percent is not None or w.used_percent is not None)
+                and (_finite_float(w.remaining_percent) is not None or _finite_float(w.used_percent) is not None)
             ]
             if not known:
                 continue
             worst: tuple[QuotaWindow, datetime] | None = None
             for window in known:
-                remaining = window.remaining_percent
-                if remaining is None and window.used_percent is not None:
-                    remaining = max(0.0, 100.0 - window.used_percent)
+                remaining = _finite_float(window.remaining_percent)
+                if remaining is None:
+                    used = _finite_float(window.used_percent)
+                    if used is not None:
+                        left = 100.0 - used
+                        remaining = max(0.0, left) if math.isfinite(left) else None
                 if remaining is None or remaining > EXHAUSTED_BELOW:
                     continue
-                duration = classify_window_minutes(window.window_minutes)
-                reset = window.resets_at
+                wm = _finite_int(window.window_minutes)
+                duration = classify_window_minutes(wm) if wm is not None and wm > 0 else None
+                reset = _normalize_utc(window.resets_at)
                 if (
                     duration in ("weekly", "monthly")
                     and reset is not None
@@ -1112,7 +1287,7 @@ def apply_shared_rate_gate_to_snapshot(snapshot: Snapshot, *, now: datetime | No
                 gate_reset = worst[1]
                 gate_label = worst[0].label or "weekly window"
                 gate_account = account.account or ""
-                gate_observed = account.collected_at or now
+                gate_observed = _normalize_utc(account.collected_at) or now
     evidence_text = (
         "every observed Claude account's shared multi-day window is exhausted; "
         "Anthropic 429 retry-after matched this reset (2026-10-21)"
@@ -1131,7 +1306,7 @@ def apply_shared_rate_gate_to_snapshot(snapshot: Snapshot, *, now: datetime | No
         )
     latch = active_gate("omp", now=now)
     if latch is not None:
-        latch_reset = parse_dt(latch.get("resets_at"))
+        latch_reset = _parse_dt_safe(latch.get("resets_at"))
         if latch_reset is not None and (gate_reset is None or latch_reset > gate_reset):
             gate_reset = latch_reset
             gate_label = "shared Claude window (latched)"
@@ -1143,7 +1318,12 @@ def apply_shared_rate_gate_to_snapshot(snapshot: Snapshot, *, now: datetime | No
     if gate_reset is None:
         return False
     reset_iso = gate_reset.isoformat()
-    until = format_clock(gate_reset, date=gate_reset - now > timedelta(hours=24))
+    elapsed = _safe_elapsed_seconds(gate_reset, now)
+    try:
+        until = format_clock(gate_reset, date=elapsed is not None and elapsed > 86400.0)
+    except (OverflowError, OSError, ValueError):
+        until = reset_iso
+    safe_gate_label = _sanitize_text(gate_label)
     for account in gate_targets:
         account.rate_gated_by = {
             "provider": "claude",
@@ -1154,7 +1334,7 @@ def apply_shared_rate_gate_to_snapshot(snapshot: Snapshot, *, now: datetime | No
         }
         account.notes.insert(
             0,
-            f"{_GATE_NOTE_PREFIX}: the shared Claude account window ({gate_label}) is exhausted until {until} — "
+            f"{_GATE_NOTE_PREFIX}: the shared Claude account window ({safe_gate_label}) is exhausted until {until} — "
             "omp spends through the same Claude API account, so credits cannot be used before it resets.",
         )
     return True
@@ -1200,38 +1380,49 @@ def enrich_snapshot(
     stay routable. Production ``--json`` / ``--available`` / serve enable this;
     unit tests leave it off (or pass a temp ``acp_log_dir``) so they stay hermetic.
     """
-    now = now or utcnow()
-    if threshold_by_provider is None and isinstance(config, Mapping):
-        analysis_cfg = config.get("analysis")
-        if isinstance(analysis_cfg, Mapping):
-            threshold_by_provider = analysis_cfg.get("fresh_threshold_seconds_by_provider")
+    now = _normalize_utc(now) or utcnow()
+    safe_config = config if isinstance(config, Mapping) else None
+    analysis_cfg_map = (
+        safe_config.get("analysis")
+        if safe_config is not None and isinstance(safe_config.get("analysis"), Mapping)
+        else None
+    )
+    if threshold_by_provider is None and analysis_cfg_map is not None:
+        raw_thresholds = analysis_cfg_map.get("fresh_threshold_seconds_by_provider")
+        if isinstance(raw_thresholds, Mapping):
+            threshold_by_provider = raw_thresholds
     if query_interval_by_provider is None:
         from aiuse.collectors.throttle import min_intervals
 
         # The very table the throttle enforces, so the refresh-gate fields can never
         # disagree with the real gate (an invalid value falls back to the default).
-        query_interval_by_provider = min_intervals(config)
-    throttle_next_query = _throttle_lookup(config)
-    if credit_overrides is not None or any(
-        isinstance(a, dict) and a.get("provider") in ("omp", "pi") for a in snap.get("accounts") or []
+        query_interval_by_provider = min_intervals(safe_config)
+    throttle_next_query = _throttle_lookup(safe_config)
+    raw_accounts = snap.get("accounts")
+    account_seq = raw_accounts if isinstance(raw_accounts, (list, tuple)) else []
+    safe_overrides = credit_overrides if isinstance(credit_overrides, Mapping) else None
+    if isinstance(raw_accounts, (list, tuple)) and (
+        safe_overrides is not None
+        or any(isinstance(a, dict) and a.get("provider") in ("omp", "pi") for a in account_seq)
     ):
         from aiuse.credits_override import apply_credit_overrides
 
-        apply_credit_overrides(snap, credit_overrides, now=now, config=config)
-    accounts = [a for a in (snap.get("accounts") or []) if isinstance(a, dict)]
-    apply_operator_gates_dict(snap, config)
+        apply_credit_overrides(snap, safe_overrides, now=now, config=safe_config)
+    raw_accounts = snap.get("accounts")
+    accounts = [a for a in (raw_accounts if isinstance(raw_accounts, (list, tuple)) else []) if isinstance(a, dict)]
+    apply_operator_gates_dict(snap, safe_config)
     collected = snap.get("collected_at")
     plans_cfg = (
-        config.get("plans") if isinstance(config, Mapping) and isinstance(config.get("plans"), Mapping) else None
+        safe_config.get("plans") if safe_config is not None and isinstance(safe_config.get("plans"), Mapping) else None
     )
-    analysis_cfg_map = (
-        config.get("analysis") if isinstance(config, Mapping) and isinstance(config.get("analysis"), Mapping) else None
-    )
-    waking_hours = float(analysis_cfg_map.get("waking_hours_per_day", 16.0)) if analysis_cfg_map else 16.0
+    raw_waking = analysis_cfg_map.get("waking_hours_per_day", 16.0) if analysis_cfg_map is not None else 16.0
+    waking_parsed = _finite_float(raw_waking)
+    waking_hours = waking_parsed if waking_parsed is not None and waking_parsed > 0.0 else 16.0
     if plans_cfg is not None:
         from aiuse.config import plan_monthly_price
     _apply_argon_evidence(snap, accounts, collected, now=now, record=record_argon_evidence)
-    floors_cfg = config.get("floors") if isinstance(config, Mapping) else None
+    raw_floors = safe_config.get("floors") if safe_config is not None else None
+    floors_cfg = raw_floors if isinstance(raw_floors, Mapping) else None
     for account in accounts:
         account.pop("measurement_frozen", None)
         if plans_cfg is not None:
@@ -1242,8 +1433,9 @@ def enrich_snapshot(
                 now=now,
                 reported_plan=account.get("plan"),
             )
-            if price is not None:
-                account["monthly_price"] = price
+            price_safe = _finite_float(price)
+            if price_safe is not None:
+                account["monthly_price"] = price_safe
                 account["_waking_hours_per_day"] = waking_hours
             else:
                 account.pop("monthly_price", None)
@@ -1265,39 +1457,46 @@ def enrich_snapshot(
             next_query_at=throttle_next_query,
         )
         _apply_family_floors(account, floors_cfg)
-        if client_limits is not None:
+        if isinstance(client_limits, Mapping):
             limits = client_limits.get(str(account.get("provider") or ""))
-            if limits:
-                account["client_limits"] = [dict(entry) for entry in limits]
-                cli_limited = any(
-                    isinstance(entry, Mapping) and entry.get("client") == "cli" and entry.get("state") == "limited"
-                    for entry in limits
-                )
-                if cli_limited:
-                    account["transport_status"] = {
-                        "cli": {"usable": False, "state": "limited"},
-                        "acp": {
-                            "usable": bool(account.get("usable_now")),
-                            "state": "ok" if account.get("usable_now") else "exhausted",
-                        },
-                    }
+            if isinstance(limits, (list, tuple)) and limits:
+                limit_entries = [dict(entry) for entry in limits if isinstance(entry, Mapping)]
+                if limit_entries:
+                    account["client_limits"] = limit_entries
+                    cli_limited = any(
+                        entry.get("client") == "cli" and entry.get("state") == "limited" for entry in limit_entries
+                    )
+                    if cli_limited:
+                        account["transport_status"] = {
+                            "cli": {"usable": False, "state": "limited"},
+                            "acp": {
+                                "usable": bool(account.get("usable_now")),
+                                "state": "ok" if account.get("usable_now") else "exhausted",
+                            },
+                        }
+                else:
+                    account.pop("client_limits", None)
+                    account.pop("transport_status", None)
             else:
                 account.pop("client_limits", None)
                 account.pop("transport_status", None)
     _apply_shared_rate_gate(accounts, now=now)
-    pace_now = parse_dt(collected) or now
+    pace_now = _parse_dt_safe(collected) or now
     for account in accounts:
         quota_windows = []
-        for window in account.get("windows") or []:
+        raw_windows = account.get("windows")
+        for window in raw_windows if isinstance(raw_windows, (list, tuple)) else ():
             if not isinstance(window, dict):
                 continue
+            wm = _finite_int(window.get("window_minutes"))
+            wid = window.get("window_id")
             quota = QuotaWindow(
                 label=str(window.get("label") or ""),
-                used_percent=window.get("used_percent"),
-                remaining_percent=window.get("remaining_percent"),
-                resets_at=parse_dt(window.get("resets_at")),
-                window_minutes=window.get("window_minutes"),
-                window_id=window.get("window_id"),
+                used_percent=_finite_float(window.get("used_percent")),
+                remaining_percent=_finite_float(window.get("remaining_percent")),
+                resets_at=_parse_dt_safe(window.get("resets_at")),
+                window_minutes=wm if wm is not None and wm > 0 else None,
+                window_id=wid if isinstance(wid, str) else None,
             )
             quota_windows.append(quota)
             pct, early = window_pace(quota, pace_now)
@@ -1317,7 +1516,8 @@ def enrich_snapshot(
     if check_frozen:
         from aiuse.analysis.frozen_quota import DEFAULT_MIN_FROZEN_SECONDS, apply_frozen_measurements
 
-        frozen_s = DEFAULT_MIN_FROZEN_SECONDS if min_frozen_seconds is None else float(min_frozen_seconds)
+        frozen_parsed = _finite_float(min_frozen_seconds)
+        frozen_s = frozen_parsed if frozen_parsed is not None and frozen_parsed >= 0.0 else DEFAULT_MIN_FROZEN_SECONDS
         apply_frozen_measurements(
             snap,
             now=now,
@@ -1325,7 +1525,7 @@ def enrich_snapshot(
             min_frozen_seconds=frozen_s,
             log_dir=acp_log_dir,
         )
-    refresh_routing_policy(snap, config, now=now)
+    refresh_routing_policy(snap, safe_config, now=now)
     for account in accounts:
         account.pop("_waking_hours_per_day", None)
         account.pop("_argon_proven_absent", None)
@@ -1334,13 +1534,13 @@ def enrich_snapshot(
     # can rely on it being present (empty = nothing disabled).
     snap.setdefault("disabled_services", {})
     snap.setdefault("hidden_pools", {})
-    if notes:
+    if isinstance(notes, (list, tuple)) and notes:
         snap["agent_notes"] = [
             {
                 "provider": n.get("provider"),
                 "pool_family": n.get("pool_family"),
                 "resets_at": n.get("resets_at"),
-                "reason": n.get("reason"),
+                "reason": _sanitize_text(n.get("reason")) if n.get("reason") is not None else None,
                 "source": "agent-reported",
                 **({"state": n["state"]} if n.get("state") else {}),
                 **({"refusal_kind": n["refusal_kind"]} if n.get("refusal_kind") else {}),
@@ -1348,6 +1548,7 @@ def enrich_snapshot(
                 **({"usable_now": n["usable_now"]} if "usable_now" in n else {}),
             }
             for n in notes
+            if isinstance(n, Mapping)
         ]
     return snap
 
@@ -1359,12 +1560,18 @@ def freshness(
     threshold_seconds: float = FRESH_THRESHOLD_SECONDS_DEFAULT,
 ) -> dict[str, Any]:
     """Read-time age/fresh pair for a snapshot's collected_at."""
-    now = now or utcnow()
-    dt = parse_dt(collected_at)
+    now_utc = _normalize_utc(now) or utcnow()
+    dt = _parse_dt_safe(collected_at)
     if dt is None:
         return {"age_seconds": None, "fresh": False}
-    age = max(0.0, (now - dt).total_seconds())
-    return {"age_seconds": round(age, 1), "fresh": age <= threshold_seconds}
+    elapsed = _safe_elapsed_seconds(now_utc, dt)
+    if elapsed is None:
+        return {"age_seconds": None, "fresh": False}
+    age = max(0.0, elapsed)
+    limit = _finite_float(threshold_seconds)
+    safe_limit = limit if limit is not None and limit >= 0.0 else FRESH_THRESHOLD_SECONDS_DEFAULT
+    rounded = round(age, 1)
+    return {"age_seconds": 0.0 if rounded == 0.0 else rounded, "fresh": age <= safe_limit}
 
 
 def stale_pool_summaries(entries: list[Mapping[str, Any]]) -> list[dict[str, Any]]:
@@ -1385,7 +1592,7 @@ def stale_pool_summaries(entries: list[Mapping[str, Any]]) -> list[dict[str, Any
             "age_seconds": entry.get("age_seconds"),
         }
         if entry.get("stale_reason"):
-            summary["stale_reason"] = entry["stale_reason"]
+            summary["stale_reason"] = _sanitize_text(entry["stale_reason"])
         for key in _REFRESH_GATE_KEYS:
             if key in entry:
                 summary[key] = entry[key]
@@ -1422,11 +1629,12 @@ _BURN_SLIDE_DAYS = 10.0
 
 def _account_expiry(account: Mapping[str, Any]) -> datetime | None:
     """When an expiring dollar grant lapses: ``expires_at``, else the usd window's reset."""
-    expiry = parse_dt(account.get("expires_at"))
+    expiry = _parse_dt_safe(account.get("expires_at"))
     if expiry is None:
-        for window in account.get("windows") or []:
+        raw_windows = account.get("windows")
+        for window in raw_windows if isinstance(raw_windows, (list, tuple)) else ():
             if isinstance(window, dict) and window.get("refill_capacity_unit") == "usd":
-                expiry = parse_dt(window.get("resets_at"))
+                expiry = _parse_dt_safe(window.get("resets_at"))
                 break
     return expiry
 
@@ -1437,15 +1645,17 @@ def refresh_routing_policy(
     """Refresh spend policy independently of the underlying quota sample."""
     from aiuse.config import operator_gated_pool_families
 
-    now = now or utcnow()
-    accounts = [a for a in snap.get("accounts") or [] if isinstance(a, dict)]
-    gates = operator_gated_pool_families(config)
+    safe_config = config if isinstance(config, Mapping) else None
+    now = _normalize_utc(now) or utcnow()
+    raw_accounts = snap.get("accounts")
+    accounts = [a for a in (raw_accounts if isinstance(raw_accounts, (list, tuple)) else []) if isinstance(a, dict)]
+    gates = operator_gated_pool_families(safe_config)
     for account in accounts:
         account.pop("operator_gated_pool_families", None)
         families = gates.get(canonical_provider(str(account.get("provider") or "")))
         if families:
             account["operator_gated_pool_families"] = sorted(families)
-    apply_monthly_budgets(accounts, config, now=now)
+    apply_monthly_budgets(accounts, safe_config, now=now)
     snap["summary_lines"] = summary_lines(pool_entries(snap, now=now))
 
 
@@ -1454,22 +1664,29 @@ def burn_before_reset(
 ) -> dict[str, Any] | None:
     """The nudge for an expiring grant with most of it unspent (see SEMANTICS)."""
     expiry = _account_expiry(account)
-    if expiry is None or headroom_percent is None or account.get("balance_usd") is None:
+    headroom = _finite_float(headroom_percent)
+    left = _finite_float(account.get("balance_usd"))
+    if expiry is None or headroom is None or left is None:
         return None
-    days = (expiry - now).total_seconds() / 86400.0
+    days_seconds = _safe_elapsed_seconds(expiry, now)
+    if days_seconds is None:
+        return None
+    days = days_seconds / 86400.0
+    if not math.isfinite(days) or not 0 < days <= BURN_BEFORE_RESET_DAYS:
+        return None
     bar = BURN_BEFORE_RESET_MIN_LEFT_PERCENT * min(1.0, days / _BURN_SLIDE_DAYS)
-    if not 0 < days <= BURN_BEFORE_RESET_DAYS or headroom_percent <= bar:
+    if headroom <= bar:
         return None
     days_text = f"{days:.1f}d" if days < 1 else f"{days:.0f}d"
-    left = float(account["balance_usd"])
-    provider = str(account.get("provider") or "?")
+    provider = _sanitize_text(account.get("provider") or "?") or "?"
+    rounded_days = round(days, 1)
     return {
         "expires_at": expiry.isoformat(),
-        "days_left": round(days, 1),
-        "remaining_percent": headroom_percent,
+        "days_left": 0.0 if rounded_days == 0.0 else rounded_days,
+        "remaining_percent": headroom,
         "remaining_usd": left,
         "suggestion": (
-            f"{provider}: ↓ ${left:.2f} ({headroom_percent:.0f}% of the grant) expires in {days_text} "
+            f"{provider}: ↓ ${left:.2f} ({headroom:.0f}% of the grant) expires in {days_text} "
             f"({expiry.date().isoformat()}); use it before it lapses"
         ),
     }
@@ -1509,13 +1726,13 @@ def _unavailable_detail(
     depleted = [w for w in windows + ceiling if window_depleted(w)]
     dated: list[tuple[datetime, str]] = []
     for window in depleted:
-        reset = parse_dt(window.get("resets_at"))
+        reset = _parse_dt_safe(window.get("resets_at"))
         if reset is not None:
-            dated.append((reset, str(window.get("label") or "")))
+            dated.append((reset, _sanitize_text(window.get("label") or "")))
     if gate:
-        gate_reset = parse_dt(gate.get("resets_at"))
+        gate_reset = _parse_dt_safe(gate.get("resets_at"))
         if gate_reset is not None:
-            dated.append((gate_reset, str(gate.get("window_label") or "shared Claude window")))
+            dated.append((gate_reset, _sanitize_text(gate.get("window_label") or "shared Claude window")))
     if gate:
         reason = "rate_gated"
     elif is_blocked or any(w.get("state") in ("exhausted", "blocked") for w in depleted):
@@ -1524,21 +1741,23 @@ def _unavailable_detail(
         reason = "projected_empty"
     elif depleted:
         reason = "near_empty"
-    elif isinstance(key_pool, dict) and not key_pool.get("usable") and parse_dt(key_pool.get("available_at")):
+    elif isinstance(key_pool, Mapping) and not key_pool.get("usable") and _parse_dt_safe(key_pool.get("available_at")):
         reason = "rate_gated"
     else:
         reason = "no_reading"
-    undated = [w for w in depleted if parse_dt(w.get("resets_at")) is None]
+    undated = [w for w in depleted if _parse_dt_safe(w.get("resets_at")) is None]
     if undated:
         # A depleted window with no reset time decides when the pool is back
         # (never): available_at is null and this is the window to blame.
-        binding_window: str | None = str(min(undated, key=lambda w: window_remaining(w) or 0.0).get("label") or "")
+        binding_window: str | None = _sanitize_text(
+            min(undated, key=lambda w: window_remaining(w) or 0.0).get("label") or ""
+        )
     elif dated:
         binding_window = max(dated, key=lambda item: item[0])[1]
     elif depleted:
-        binding_window = str(min(depleted, key=lambda w: window_remaining(w) or 0.0).get("label") or "")
+        binding_window = _sanitize_text(min(depleted, key=lambda w: window_remaining(w) or 0.0).get("label") or "")
     else:
-        binding_window = binding_label
+        binding_window = _sanitize_text(binding_label) if binding_label is not None else None
     if is_blocked:
         recovery = "operator"
     elif available_known:
@@ -1559,10 +1778,11 @@ def _apply_family_floors(account: dict[str, Any], floors_cfg: Mapping[str, Any] 
     """
     account.pop("floor_by_pool_family", None)
     provider = str(account.get("provider") or "")
+    raw_windows = account.get("windows")
     families = sorted(
         {
             str(w["pool_family"])
-            for w in account.get("windows") or []
+            for w in (raw_windows if isinstance(raw_windows, (list, tuple)) else ())
             if isinstance(w, Mapping) and w.get("pool_family") and w.get("pool_family") != "default"
         }
     )
@@ -1587,22 +1807,24 @@ def pool_entries(
     ``{reason, binding_window, recovery}`` from ``_unavailable_detail``, for the entries whose
     ``usable_now`` is false (see ``unavailable_pools``).
     """
-    now = now or utcnow()
+    now = _normalize_utc(now) or utcnow()
     pools: list[dict[str, Any]] = []
-    for account in snap.get("accounts") or []:
+    raw_accounts = snap.get("accounts")
+    for account in raw_accounts if isinstance(raw_accounts, (list, tuple)) else ():
         if not isinstance(account, dict):
             continue
         provider = str(account.get("provider") or "")
         by_family: dict[str, list[dict[str, Any]]] = {}
         hints: dict[str, str] = {}
         first_entry = len(pools)
-        for window in account.get("windows") or []:
+        raw_windows = account.get("windows")
+        for window in raw_windows if isinstance(raw_windows, (list, tuple)) else ():
             if not isinstance(window, dict) or window.get("quota_scope") == "informational":
                 continue
             family = str(window.get("pool_family") or "default")
             by_family.setdefault(family, []).append(window)
             if window.get("models_hint"):
-                hints[family] = str(window["models_hint"])
+                hints[family] = _sanitize_text(window["models_hint"])
         # A named account with a collector error still needs an unavailable
         # entry when its collector could not return any quota windows.
         if not by_family and (
@@ -1613,7 +1835,7 @@ def pool_entries(
             if family == "on_demand":
                 continue
             budget = pool_budget(account, family, now)
-            budget_remaining = budget.get("budget_remaining_usd")
+            budget_remaining = _finite_float(budget.get("budget_remaining_usd"))
             budget_blocked = bool(budget) and (budget_remaining is None or budget_remaining <= 0)
             model_sublimit = provider == "claude" and family != "default"
             family_has_data = any(str(w.get("state") or "unknown") != "unknown" for w in windows)
@@ -1630,14 +1852,14 @@ def pool_entries(
                 else []
             )
             states = [str(w.get("state") or "unknown") for w in windows + ceiling]
-            numbered = [w for w in windows if w.get("headroom_percent") is not None]
             # Antigravity's families are independent budgets: a frozen reading in one
             # (Argon) must not zero its siblings, so judge each by its own windows.
             # The account flag stays for account-level consumers and unsplit accounts.
             frozen = any(w.get("measurement_frozen") for w in windows) or (
                 not _independent_families(provider, by_family) and bool(account.get("measurement_frozen"))
             )
-            gate = account.get("rate_gated_by")
+            raw_gate = account.get("rate_gated_by")
+            gate = raw_gate if isinstance(raw_gate, Mapping) else None
             key_pool = account.get("api_key_pool")
             is_blocked = account.get("state") == "blocked" or any(s == "blocked" for s in states)
             if (
@@ -1649,106 +1871,171 @@ def pool_entries(
                 or gate
             ):
                 usable: bool | None = False
-            elif isinstance(key_pool, dict):
+            elif isinstance(key_pool, Mapping):
                 usable = bool(key_pool.get("usable"))
             elif family_has_data and any(str(w.get("state") or "unknown") != "unknown" for w in shared):
                 usable = True
             else:
                 usable = False
-            depleted_resets = [parse_dt(w.get("resets_at")) for w in windows if window_depleted(w)]
+            depleted_resets = [_parse_dt_safe(w.get("resets_at")) for w in windows if window_depleted(w)]
             resets = [t for t in depleted_resets if t is not None]
             # A depleted window (own or ceiling) with no parseable reset: unknown.
             undated_depleted = len(resets) < len(depleted_resets) or any(
-                window_depleted(w) and parse_dt(w.get("resets_at")) is None for w in ceiling
+                window_depleted(w) and _parse_dt_safe(w.get("resets_at")) is None for w in ceiling
             )
-            ceiling_resets = [parse_dt(w.get("resets_at")) for w in ceiling if w.get("resets_at")]
-            ceiling_resets = [t for t in ceiling_resets if t is not None]
+            ceiling_resets = [t for w in ceiling if (t := _parse_dt_safe(w.get("resets_at"))) is not None]
             # The pool is usable again only when EVERY depleted window (its own, the
             # Cursor monthly ceiling's, the omp shared-Claude gate's) has reset: the
             # latest reset binds (2026-11-21: OpenCode Go read the weekly 11-23 reset
             # while the monthly window stayed out until 11-27).
-            gate_reset = parse_dt(gate.get("resets_at")) if gate else None
+            gate_reset = _parse_dt_safe(gate.get("resets_at")) if gate else None
             pending = resets + ceiling_resets + ([gate_reset] if gate_reset is not None else [])
             if budget_blocked or is_blocked or undated_depleted:
                 pool_available: datetime | None = None
             elif pending:
                 pool_available = max(pending)
-            elif isinstance(key_pool, dict) and not key_pool.get("usable"):
-                pool_available = parse_dt(key_pool.get("available_at"))
+            elif isinstance(key_pool, Mapping) and not key_pool.get("usable"):
+                pool_available = _parse_dt_safe(key_pool.get("available_at"))
             else:
                 pool_available = None
 
-            def effective_headroom(window: Mapping[str, Any]) -> float:
-                headroom = window.get("effective_left_percent")
+            def effective_headroom(window: Mapping[str, Any]) -> float | None:
+                raw_headroom = window.get("effective_left_percent")
+                if raw_headroom is None:
+                    raw_headroom = window.get("headroom_percent")
+                headroom = _finite_float(raw_headroom)
                 if headroom is None:
-                    headroom = window.get("headroom_percent")
-                share = float(window.get("max_share_of_parent_percent", 100.0)) / 100.0
-                if headroom is None:
-                    return 0.0
-                return float(headroom) * share
+                    return None
+                raw_share = window.get("max_share_of_parent_percent")
+                if raw_share is None:
+                    share_pct = 100.0
+                else:
+                    parsed_share = _finite_float(raw_share)
+                    if parsed_share is None or parsed_share < 0.0:
+                        return None
+                    share_pct = parsed_share
+                result = headroom * (share_pct / 100.0)
+                if not math.isfinite(result):
+                    return None
+                return 0.0 if result == 0.0 else result
 
-            binding = min(numbered, key=effective_headroom) if numbered else None
+            numbered_items: list[tuple[dict[str, Any], float]] = []
+            for w in windows:
+                eff = effective_headroom(w)
+                if _finite_float(w.get("headroom_percent")) is not None and eff is not None:
+                    numbered_items.append((w, eff))
+            numbered = [w for w, _ in numbered_items]
+            if numbered_items:
+                binding, headroom_percent = min(numbered_items, key=lambda item: item[1])
+            else:
+                binding, headroom_percent = None, None
             nudge = (
-                burn_before_reset(account, effective_headroom(binding), now=now)
-                if binding is not None and not frozen and not gate and account.get("spent_usd") is not None
+                burn_before_reset(account, headroom_percent, now=now)
+                if binding is not None
+                and headroom_percent is not None
+                and not frozen
+                and not gate
+                and account.get("spent_usd") is not None
                 else None
             )
             grant_expiry = _account_expiry(account) if account.get("spent_usd") is not None else None
             monthly_price = account.get("monthly_price")
             headroom_usd: float | None = None
-            price_value = finite_number(monthly_price)
+            price_value = _finite_float(monthly_price)
+            binding_minutes = _finite_int(binding.get("window_minutes")) if binding is not None else None
+            waking_parsed = _finite_float(account.get("_waking_hours_per_day", 16.0))
+            waking_hours = waking_parsed if waking_parsed is not None and waking_parsed > 0.0 else 16.0
             if (
                 price_value is not None
+                and price_value >= 0.0
                 and binding is not None
-                and isinstance(binding.get("window_minutes"), int)
-                and binding["window_minutes"] > 0
+                and headroom_percent is not None
+                and binding_minutes is not None
+                and binding_minutes > 0
             ):
                 from aiuse.analysis.use_or_lose import _compute_value_at_risk
 
-                headroom_usd = round(
-                    _compute_value_at_risk(
-                        remaining=effective_headroom(binding),
-                        window_minutes=int(binding["window_minutes"]),
-                        monthly_price=price_value,
-                        waking_hours_per_day=float(account.get("_waking_hours_per_day", 16.0)),
-                    ),
-                    2,
+                raw_usd = _compute_value_at_risk(
+                    remaining=headroom_percent,
+                    window_minutes=binding_minutes,
+                    monthly_price=price_value,
+                    waking_hours_per_day=waking_hours,
                 )
-            headroom_percent = effective_headroom(binding) if binding else None
+                safe_usd = _finite_float(raw_usd)
+                if safe_usd is not None:
+                    rounded_usd = round(safe_usd, 2)
+                    headroom_usd = 0.0 if rounded_usd == 0.0 else rounded_usd
             # The measured headroom stays the headline; the projection says how
             # much is likely left now (the lowest window, measured or projected).
-            projected = [w for w in numbered if isinstance(w.get("projected_remaining_percent"), (int, float))]
+            projected_values: dict[int, float] = {}
+            projected_windows: list[dict[str, Any]] = []
+            for w in numbered:
+                proj = _finite_float(w.get("projected_remaining_percent"))
+                if proj is None:
+                    continue
+                raw_share = w.get("max_share_of_parent_percent")
+                if raw_share is None:
+                    share_pct = 100.0
+                else:
+                    parsed_share = _finite_float(raw_share)
+                    if parsed_share is None or parsed_share < 0.0:
+                        continue
+                    share_pct = parsed_share
+                scaled = proj * (share_pct / 100.0)
+                if not math.isfinite(scaled):
+                    continue
+                projected_values[id(w)] = 0.0 if scaled == 0.0 else scaled
+                projected_windows.append(w)
             projected_headroom: float | None = None
             projected_exhausted_at: str | None = None
-            if projected:
+            if projected_windows:
                 share_of = [
-                    min(
-                        effective_headroom(w),
-                        float(w["projected_remaining_percent"])
-                        * float(w.get("max_share_of_parent_percent", 100.0))
-                        / 100.0,
-                    )
-                    if w in projected
-                    else effective_headroom(w)
-                    for w in numbered
+                    min(eff, projected_values[id(w)]) if id(w) in projected_values else eff for w, eff in numbered_items
                 ]
-                projected_headroom = round(min(share_of), 1)
-                times = [str(w["projected_exhausted_at"]) for w in projected if w.get("projected_exhausted_at")]
-                projected_exhausted_at = min(times, key=lambda t: parse_dt(t) or now) if times else None
-            floor_percent = account.get("floor_percent")
+                if share_of:
+                    rounded_proj = round(min(share_of), 1)
+                    projected_headroom = 0.0 if rounded_proj == 0.0 else rounded_proj
+                times = [
+                    (str(w["projected_exhausted_at"]), dt)
+                    for w in projected_windows
+                    if (dt := _parse_dt_safe(w.get("projected_exhausted_at"))) is not None
+                ]
+                projected_exhausted_at = min(times, key=lambda item: item[1])[0] if times else None
+            raw_floor = _finite_float(account.get("floor_percent"))
             floor_basis = account.get("floor_basis")
-            if not isinstance(floor_percent, (int, float)) or floor_basis not in FLOOR_BASES:
+            if raw_floor is None or floor_basis not in FLOOR_BASES:
                 floor_percent, floor_basis = resolve_floor(None, provider, monthly_price)
+            else:
+                floor_percent = raw_floor
             family_floors = account.get("floor_by_pool_family")
             own = family_floors.get(family) if isinstance(family_floors, Mapping) else None
-            if (
-                isinstance(own, Mapping)
-                and isinstance(own.get("floor_percent"), (int, float))
-                and own.get("floor_basis") in FLOOR_BASES
-            ):
-                floor_percent, floor_basis = own["floor_percent"], own["floor_basis"]
+            own_floor = _finite_float(own.get("floor_percent")) if isinstance(own, Mapping) else None
+            if isinstance(own, Mapping) and own_floor is not None and own.get("floor_basis") in FLOOR_BASES:
+                floor_percent, floor_basis = own_floor, own["floor_basis"]
             elif has_pool_family_rule(None, family):
                 floor_percent, floor_basis = resolve_floor(None, provider, monthly_price, family)
+            headroom_above_floor: float | None = None
+            if headroom_percent is not None:
+                diff = headroom_percent - floor_percent
+                if math.isfinite(diff):
+                    rounded_diff = round(diff, 6)
+                    headroom_above_floor = 0.0 if rounded_diff == 0.0 else rounded_diff
+            proj_above_floor: float | None = None
+            if projected_headroom is not None:
+                proj_diff = projected_headroom - floor_percent
+                if math.isfinite(proj_diff):
+                    rounded_proj_diff = round(proj_diff, 1)
+                    proj_above_floor = 0.0 if rounded_proj_diff == 0.0 else rounded_proj_diff
+            raw_transports = account.get("transports")
+            transports = (
+                list(raw_transports)
+                if isinstance(raw_transports, (list, tuple)) and raw_transports
+                else provider_transports(provider)
+            )
+            gated_fams = account.get("operator_gated_pool_families")
+            is_operator_gated = bool(account.get("requires_operator_approval")) or (
+                isinstance(gated_fams, (list, tuple, set, frozenset)) and family in gated_fams
+            )
             if details is not None and budget_blocked and not is_blocked:
                 details.append(
                     {
@@ -1762,7 +2049,7 @@ def pool_entries(
                     _unavailable_detail(
                         windows=windows,
                         ceiling=ceiling,
-                        gate=gate if isinstance(gate, Mapping) else None,
+                        gate=gate,
                         key_pool=key_pool,
                         is_blocked=is_blocked,
                         binding_label=str(binding.get("label") or "") if binding else None,
@@ -1790,7 +2077,7 @@ def pool_entries(
                             else "pool"
                         )
                     ),
-                    "transports": list(account.get("transports") or provider_transports(provider)),
+                    "transports": transports,
                     "cli_binary": account.get("cli_binary"),
                     "usable_now": usable,
                     "binding_window": "monthly budget"
@@ -1799,13 +2086,15 @@ def pool_entries(
                     "headroom_percent": headroom_percent,
                     "floor_percent": floor_percent,
                     "floor_basis": floor_basis,
-                    "headroom_above_floor_percent": (
-                        round(headroom_percent - floor_percent, 6) if headroom_percent is not None else None
-                    ),
+                    "headroom_above_floor_percent": headroom_above_floor,
                     **(
                         {
                             "projected_headroom_percent": projected_headroom,
-                            "projected_headroom_above_floor_percent": round(projected_headroom - floor_percent, 1),
+                            **(
+                                {"projected_headroom_above_floor_percent": proj_above_floor}
+                                if proj_above_floor is not None
+                                else {}
+                            ),
                         }
                         if projected_headroom is not None
                         else {}
@@ -1824,7 +2113,7 @@ def pool_entries(
                     **({"rate_gated_by": dict(gate)} if gate else {}),
                     **(
                         {"api_key_pool": {k: v for k, v in key_pool.items() if k != "available_at"}}
-                        if isinstance(key_pool, dict)
+                        if isinstance(key_pool, Mapping)
                         else {}
                     ),
                     "models_hint": hints.get(family),
@@ -1835,13 +2124,12 @@ def pool_entries(
                     ),
                     **(
                         {"requires_operator_approval": True, "ai_notice": OPERATOR_APPROVAL_NOTICE}
-                        if account.get("requires_operator_approval")
-                        or family in (account.get("operator_gated_pool_families") or [])
+                        if is_operator_gated
                         else {}
                     ),
                     **(
                         {"source": account["source"]}
-                        if account.get("observed_at") or isinstance(key_pool, dict)
+                        if account.get("observed_at") or isinstance(key_pool, Mapping)
                         else {}
                     ),
                     **({"observed_at": account["observed_at"]} if account.get("observed_at") else {}),
@@ -1903,14 +2191,17 @@ def _sibling_item(
     binding = min(numbered, key=lambda w: window_remaining(w) or 0.0) if numbered else windows[0]
     states = [str(w.get("state") or "unknown") for w in windows]
     state = "exhausted" if "exhausted" in states else str(binding.get("state") or "unknown")
-    resets = [parse_dt(w.get("resets_at")) for w in windows if w.get("state") == "exhausted" and w.get("resets_at")]
-    resets = [t for t in resets if t is not None]
+    resets = [
+        t for w in windows if w.get("state") == "exhausted" and (t := _parse_dt_safe(w.get("resets_at"))) is not None
+    ]
     if entry is not None:
         usable = bool(entry.get("usable_now"))
         headroom = entry.get("headroom_percent")
         available_at = entry.get("available_at")
+        entry_windows = entry.get("windows")
         frozen = bool(entry.get("measurement_frozen")) or any(
-            w.get("measurement_frozen") for w in entry.get("windows") or []
+            isinstance(w, Mapping) and w.get("measurement_frozen")
+            for w in (entry_windows if isinstance(entry_windows, (list, tuple)) else ())
         )
         reason = (
             "reading frozen"
@@ -1954,7 +2245,8 @@ def _attach_sibling_pools(account: Mapping[str, Any], entries: list[dict[str, An
     Only the five known Cursor families are named, so no upstream text is echoed.
     """
     by_family: dict[str, list[dict[str, Any]]] = {}
-    for window in account.get("windows") or []:
+    raw_windows = account.get("windows")
+    for window in raw_windows if isinstance(raw_windows, (list, tuple)) else ():
         if isinstance(window, dict):
             family = str(window.get("pool_family") or "default")
             if family in _CURSOR_POOL_KIND:
@@ -2081,33 +2373,40 @@ def _vendor_splits(provider: str) -> bool:
 
 
 def _fmt_pct(value: float | None) -> str:
-    if value is None:
+    number = _finite_float(value)
+    if number is None:
         return "?"
-    if 0.0 < value < 1.0:
+    if 0.0 < number < 1.0:
         return "<1"
-    return f"{value:.0f}"
+    return f"{number:.0f}"
 
 
 def _reset_fragment(resets_at: Any, verb: str = "resets") -> str:
-    dt = parse_dt(resets_at)
+    dt = _parse_dt_safe(resets_at)
     if dt is None:
         return ""
+    elapsed = _safe_elapsed_seconds(dt, utcnow())
+    show_date = elapsed is not None and elapsed > 86400.0
     # Local 12-hour time, the same form the watch board uses.
-    return f", {verb} {format_clock(dt, date=dt - utcnow() > timedelta(hours=24))}"
+    try:
+        clock = format_clock(dt, date=show_date)
+    except (OverflowError, OSError, ValueError):
+        clock = dt.isoformat()
+    return f", {_sanitize_text(verb)} {clock}"
 
 
 def _grant_fragment(pool: Mapping[str, Any], window: Mapping[str, Any]) -> str:
     """``, ↑ $0.73 spent · ↓ $249.27 left of $250.00 plan`` (omp only)."""
-    spent = pool.get("spent_usd")
+    spent = _finite_float(pool.get("spent_usd"))
     if spent is None:
         return ""
-    text = f", ↑ ${float(spent):.2f} spent"
-    left = pool.get("balance_usd")
+    text = f", ↑ ${spent:.2f} spent"
+    left = _finite_float(pool.get("balance_usd"))
     if left is not None:
-        text += f" · ↓ ${float(left):.2f} left"
-        cap = window.get("refill_capacity")
-        if cap and window.get("refill_capacity_unit") == "usd":
-            text += f" of ${float(cap):.2f} plan"
+        text += f" · ↓ ${left:.2f} left"
+        cap = _finite_float(window.get("refill_capacity"))
+        if cap is not None and cap > 0.0 and window.get("refill_capacity_unit") == "usd":
+            text += f" of ${cap:.2f} plan"
         else:
             text += " plan"
     return text
@@ -2115,50 +2414,56 @@ def _grant_fragment(pool: Mapping[str, Any], window: Mapping[str, Any]) -> str:
 
 def _sublimit_cap_fragment(window: Mapping[str, Any]) -> str:
     """Cap note for model_sublimit rows (Claude Fable vs Cursor ceiling breakdown)."""
-    cap = window.get("max_share_of_parent_percent")
+    cap = _finite_float(window.get("max_share_of_parent_percent"))
     if cap is not None:
         return f" [cap <={cap:g}% of shared weekly]"
     parent = window.get("shared_pool_family")
     if parent == "total":
         duration = window.get("ceiling_duration_kind")
         if duration:
-            return f" [cap within {parent} ({duration})]"
+            return f" [cap within {parent} ({_sanitize_text(duration)})]"
         return f" [cap within {parent}]"
     return " [cap within shared weekly]"
 
 
 def summary_line(pool: Mapping[str, Any]) -> str:
     """`codex 5-hour: EXHAUSTED (100% used / 0% left, resets 15:42); weekly … -> NOT usable now`"""
-    provider = str(pool.get("provider") or "?")
+    provider = _sanitize_text(pool.get("provider") or "?") or "?"
     family = pool.get("pool_family")
-    lead = f"{provider} {family}" if family else provider
+    family_text = _sanitize_text(family) if family else ""
+    lead = f"{provider} {family_text}" if family_text else provider
     # The command you actually type, when it is not the provider id: `cursor`
     # opens the editor (the agent is cursor-agent), antigravity is `agy`.
     binary = pool.get("cli_binary")
-    if binary and str(binary) != provider:
-        lead += f" [{binary}]"
+    binary_text = _sanitize_text(binary) if binary else ""
+    if binary_text and binary_text != provider:
+        lead += f" [{binary_text}]"
     # A rate-gated grant is not spendable. Leaving the credits window as "ok"
     # made the line read as available before the "NOT usable now" suffix
     # (2026-10-22). The JSON window state stays "ok": the dollars are not
     # exhausted. Only this human line changes.
     rate_gated = isinstance(pool.get("rate_gated_by"), Mapping)
     segments: list[str] = []
-    for window in pool.get("windows") or []:
-        label = str(window.get("label") or "?")
-        state = str(window.get("state") or "unknown")
-        used = window.get("used_percent")
-        left = window.get("headroom_percent")
-        if window.get("headroom_percent") is None and window.get("used_percent") is None:
+    raw_windows = pool.get("windows")
+    windows = [w for w in raw_windows if isinstance(w, Mapping)] if isinstance(raw_windows, (list, tuple)) else []
+    for window in windows:
+        label = _sanitize_text(window.get("label") or "?") or "?"
+        state = _sanitize_text(window.get("state") or "unknown") or "unknown"
+        used = _finite_float(window.get("used_percent"))
+        left = _finite_float(window.get("headroom_percent"))
+        if left is None and used is None:
             segments.append(f"{label}: UNKNOWN (no data)")
             continue
         if used is None and left is not None:
-            used = max(0.0, 100.0 - float(left))
+            used_calc = 100.0 - left
+            used = max(0.0, used_calc) if math.isfinite(used_calc) else None
         if left is None and used is not None:
-            left = max(0.0, 100.0 - float(used))
+            left_calc = 100.0 - used
+            left = max(0.0, left_calc) if math.isfinite(left_calc) else None
         word = {"exhausted": "EXHAUSTED", "tight": "TIGHT", "ok": "ok", "unknown": "UNKNOWN"}.get(state, state)
         if rate_gated and word == "ok":
             word = "GATED"
-        pace = window.get("pace_percent")
+        pace = _finite_int(window.get("pace_percent"))
         pace_early = bool(window.get("pace_early"))
         pace_text = f", pace {format_pace(pace, pace_early)}" if pace is not None else ""
         grant = _grant_fragment(pool, window)
@@ -2170,37 +2475,43 @@ def summary_line(pool: Mapping[str, Any]) -> str:
             seg += " [agent-reported]"
         segments.append(seg)
     line = f"{lead}: " + "; ".join(segments)
-    for limit in pool.get("client_limits") or []:
-        if isinstance(limit, dict) and limit.get("state") == "limited":
-            client = limit.get("cli_binary") or limit.get("client") or "client"
+    raw_limits = pool.get("client_limits")
+    for limit in raw_limits if isinstance(raw_limits, (list, tuple)) else ():
+        if isinstance(limit, Mapping) and limit.get("state") == "limited":
+            client = _sanitize_text(limit.get("cli_binary") or limit.get("client") or "client") or "client"
+            attempts = _sanitize_text(limit.get("failed_attempts", "?")) or "?"
             if limit.get("kind") == "capacity":
-                line += f" [{client} model capacity error x{limit.get('failed_attempts', '?')}"
+                line += f" [{client} model capacity error x{attempts}"
             else:
-                line += f" [{client} {limit.get('client') or 'client'} rate-limited: 429 x{limit.get('failed_attempts', '?')}"
-            when = parse_dt(limit.get("last_limited_at"))
-            if when is not None:
-                line += f", last {max(0, int((utcnow() - when).total_seconds() // 60))}m ago"
+                client_kind = _sanitize_text(limit.get("client") or "client") or "client"
+                line += f" [{client} {client_kind} rate-limited: 429 x{attempts}"
+            when = _parse_dt_safe(limit.get("last_limited_at"))
+            elapsed = _safe_elapsed_seconds(utcnow(), when)
+            if elapsed is not None:
+                line += f", last {max(0, int(elapsed // 60))}m ago"
             line += "; native provider requires fresh quota and client checks]"
     if pool.get("usable_now") is False:
         line += " -> NOT usable now"
-    elif all(str(w.get("state")) == "unknown" for w in pool.get("windows") or []):
+    elif all(str(w.get("state")) == "unknown" for w in windows):
         line += " -> unknown"
     gate = pool.get("rate_gated_by")
     if isinstance(gate, Mapping):
-        gate_dt = parse_dt(gate.get("resets_at"))
+        gate_dt = _parse_dt_safe(gate.get("resets_at"))
         until = _reset_fragment(gate.get("resets_at"), "unlocks") if gate_dt is not None else ""
-        line += (
-            f" [rate-gated: {gate.get('window_label') or 'shared Claude window'} exhausted{until or ''};"
-            " credits cannot be spent before it resets]"
-        )
+        gate_label = _sanitize_text(gate.get("window_label") or "shared Claude window") or "shared Claude window"
+        line += f" [rate-gated: {gate_label} exhausted{until or ''}; credits cannot be spent before it resets]"
     if pool.get("stale"):
-        when = parse_dt(pool.get("collected_at") if isinstance(pool.get("collected_at"), str) else None)
+        when = _parse_dt_safe(pool.get("collected_at"))
         if when is not None:
-            line += " " + format_as_of(when)
+            try:
+                as_of = format_as_of(when)
+            except (OverflowError, OSError, ValueError):
+                as_of = f"(as of {when.isoformat()})"
+            line += " " + as_of
         if pool.get("stale_reason"):
-            line += f" [stale: {pool['stale_reason']}]"
-    if pool.get("budget_usd") is not None:
-        remaining = pool.get("budget_remaining_usd")
+            line += f" [stale: {_sanitize_text(pool['stale_reason'])}]"
+    if _finite_float(pool.get("budget_usd")) is not None:
+        remaining = _finite_float(pool.get("budget_remaining_usd"))
         line += (
             " [monthly budget: spend unknown]"
             if remaining is None
@@ -2218,7 +2529,7 @@ def summary_lines(pools: Iterable[Mapping[str, Any]]) -> list[str]:
 def available_pools(snap: Mapping[str, Any]) -> list[dict[str, Any]]:
     """Only usable_now pools, most headroom first — what `--available` prints."""
     pools = [p for p in pool_entries(snap) if p.get("usable_now")]
-    pools.sort(key=lambda p: (-(p.get("headroom_percent") or 0.0), str(p.get("provider"))))
+    pools.sort(key=lambda p: (-(_finite_float(p.get("headroom_percent")) or 0.0), str(p.get("provider") or "")))
     return pools
 
 
@@ -2255,14 +2566,21 @@ def unavailable_pools(
     items: list[dict[str, Any]] = []
     for entry in kept:
         detail = detail_by_entry[id(entry)]
+        binding_window = detail["binding_window"]
+        gate = entry.get("rate_gated_by")
+        safe_gate: dict[str, Any] | None = None
+        if isinstance(gate, Mapping):
+            safe_gate = dict(gate)
+            if safe_gate.get("window_label") is not None:
+                safe_gate["window_label"] = _sanitize_text(safe_gate["window_label"])
         items.append(
             {
                 "provider": entry.get("provider"),
                 "account": entry.get("account"),
                 "pool_family": entry.get("pool_family"),
                 **({"pool_id": entry["pool_id"]} if entry.get("pool_id") else {}),
-                "reason": detail["reason"],
-                "binding_window": detail["binding_window"],
+                "reason": _sanitize_text(detail["reason"]),
+                "binding_window": _sanitize_text(binding_window) if binding_window is not None else None,
                 "available_at": entry.get("available_at"),
                 "recovery": detail["recovery"],
                 "headroom_percent": entry.get("headroom_percent"),
@@ -2276,15 +2594,21 @@ def unavailable_pools(
                     for key in (*BUDGET_FIELDS, "requires_operator_approval", "ai_notice")
                     if key in entry
                 },
-                **({"rate_gated_by": entry["rate_gated_by"]} if entry.get("rate_gated_by") else {}),
+                **({"rate_gated_by": safe_gate} if safe_gate else {}),
             }
         )
 
     def _order(item: Mapping[str, Any]) -> tuple[Any, ...]:
-        when = parse_dt(item.get("available_at"))
+        when = _parse_dt_safe(item.get("available_at"))
+        ts = 0.0
+        if when is not None:
+            try:
+                ts = when.timestamp()
+            except (OverflowError, OSError, ValueError):
+                when = None
         return (
             when is None,
-            when.timestamp() if when is not None else 0.0,
+            ts if math.isfinite(ts) else 0.0,
             str(item.get("provider") or ""),
             str(item.get("account") or ""),
             str(item.get("pool_family") or ""),
@@ -2306,12 +2630,14 @@ def apply_exclusions(
     alone, so the full report still shows the windows.
     """
     rules: list[tuple[str, str | None, str]] = []
-    for key, value in (exclusions or {}).items():
-        provider, family = parse_pool_rule_key(str(key))
-        if not provider:
-            continue
-        reason = value.strip() if isinstance(value, str) and value.strip() else "excluded by operator"
-        rules.append((provider, family, reason))
+    if isinstance(exclusions, Mapping):
+        for key, value in exclusions.items():
+            provider, family = parse_pool_rule_key(str(key))
+            if not provider:
+                continue
+            cleaned = _sanitize_text(value).strip() if isinstance(value, str) else ""
+            reason = cleaned if cleaned else "excluded by operator"
+            rules.append((provider, family, reason))
     kept: list[dict[str, Any]] = []
     excluded: list[dict[str, Any]] = []
     for pool in pools:
@@ -2358,9 +2684,12 @@ def apply_operator_gates_dict(snap: dict[str, Any], config: Mapping[str, Any] | 
     """Apply config-declared operator gates onto account dicts without clearing recorded gates."""
     if not isinstance(config, Mapping):
         return
+    raw_accounts = snap.get("accounts")
+    if not isinstance(raw_accounts, (list, tuple)):
+        return
     from aiuse.config import provider_requires_operator_approval
 
-    for account in snap.get("accounts") or []:
+    for account in raw_accounts:
         if not isinstance(account, dict):
             continue
         if account.get("requires_operator_approval"):
@@ -2374,38 +2703,45 @@ def apply_operator_gates_dict(snap: dict[str, Any], config: Mapping[str, Any] | 
             account["ai_notice"] = OPERATOR_APPROVAL_NOTICE
 
 
-def apply_hidden_pools_dict(snap: dict[str, Any], config: dict[str, Any]) -> dict[str, str]:
+def apply_hidden_pools_dict(snap: dict[str, Any], config: Mapping[str, Any] | None) -> dict[str, str]:
     """Drop hidden windows from a snapshot dict; return applied hidden_pools map."""
-    rules = hidden_pool_rules(config)
+    if not isinstance(config, Mapping):
+        return {}
+    rules = hidden_pool_rules(config if isinstance(config, dict) else dict(config))
     if not rules:
         return {}
+    raw_accounts = snap.get("accounts")
+    if not isinstance(raw_accounts, (list, tuple)):
+        return {}
     hidden: dict[str, str] = {}
-    accounts = snap.get("accounts") or []
     kept_accounts: list[dict[str, Any]] = []
-    for account in accounts:
+    for account in raw_accounts:
         if not isinstance(account, dict):
             continue
         provider = str(account.get("provider") or "")
-        windows = [w for w in (account.get("windows") or []) if isinstance(w, dict)]
+        raw_windows = account.get("windows")
+        windows = [w for w in raw_windows if isinstance(w, dict)] if isinstance(raw_windows, (list, tuple)) else []
         kept_windows: list[dict[str, Any]] = []
         for window in windows:
+            raw_wid = window.get("window_id")
+            wid = raw_wid if isinstance(raw_wid, str) else None
             reason = _window_hidden_by_rules(
                 provider,
                 str(window.get("label") or ""),
-                window.get("window_id"),
+                wid,
                 rules,
             )
             if reason:
-                family = pool_family_id(provider, str(window.get("label") or ""), window.get("window_id"))
+                family = pool_family_id(provider, str(window.get("label") or ""), wid)
                 key = f"{provider}/{family}" if family else provider
-                hidden[key] = reason
+                hidden[key] = _sanitize_text(reason)
             else:
                 kept_windows.append(window)
         # A row that arrived with no windows is a status or error line
         # (SIPB). Drop only accounts whose windows were all hidden.
         if windows and not kept_windows and not account.get("balance_usd") and not account.get("credits_remaining"):
             uc = account.get("usage_credits")
-            if not (isinstance(uc, dict) and uc.get("used") is not None):
+            if not (isinstance(uc, Mapping) and uc.get("used") is not None):
                 continue
         account = dict(account)
         account["windows"] = kept_windows
@@ -2427,7 +2763,8 @@ def filter_ceiling_pools(
     for pool in pools:
         provider = str(pool.get("provider") or "")
         family = pool.get("pool_family")
-        windows = pool.get("windows") or []
+        raw_windows = pool.get("windows")
+        windows = raw_windows if isinstance(raw_windows, (list, tuple)) else ()
         if window_is_ceiling(provider, family) and len(windows) == 1:
             continue
         kept.append(pool)

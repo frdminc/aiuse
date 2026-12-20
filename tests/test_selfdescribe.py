@@ -646,3 +646,390 @@ def test_reset_times_are_local_twelve_hour():
     assert _reset_fragment(soon.isoformat()) == f", resets {format_clock(soon)}"
     assert _reset_fragment(later.isoformat()) == f", resets {format_clock(later, date=True)}"
     assert _reset_fragment(soon.isoformat()).endswith(("am", "pm"))
+
+
+# ── hardening: non-finite numbers, datetimes, shapes, ANSI/control chars ────
+
+
+def test_nonfinite_and_bool_numeric_guards():
+    import math
+    from datetime import datetime, timezone
+    from typing import Any
+
+    from aiuse.analysis.selfdescribe import (
+        _fmt_pct,
+        _grant_fragment,
+        burn_before_reset,
+        freshness,
+        project_window,
+        summary_line,
+        window_depleted,
+        window_remaining,
+    )
+
+    bad_values: list[Any] = [True, False, float("nan"), float("inf"), float("-inf"), 10**400, -(10**400), "50"]
+    for bad in bad_values:
+        assert window_remaining({"remaining_percent": bad}) is None
+        assert window_remaining({"used_percent": bad}) is None
+        assert window_remaining({"remaining_percent": bad, "used_percent": 30.0}) is None
+        assert window_depleted({"projected_remaining_percent": bad}) is False
+        assert _fmt_pct(bad) == "?"
+        assert _grant_fragment({"spent_usd": bad, "balance_usd": 10.0}, {}) == ""
+
+    assert math.copysign(1.0, window_remaining({"remaining_percent": -0.0}) or 0.0) == 1.0
+    assert math.copysign(1.0, window_remaining({"used_percent": 100.0}) or 0.0) == 1.0
+    assert _fmt_pct(-0.0) == "0"
+    assert (
+        _grant_fragment(
+            {"spent_usd": -0.0, "balance_usd": -0.0}, {"refill_capacity": True, "refill_capacity_unit": "usd"}
+        )
+        == ", ↑ $0.00 spent · ↓ $0.00 left plan"
+    )
+
+    now = datetime(2026, 12, 19, 13, 10, tzinfo=timezone.utc)
+    read_at = datetime(2026, 12, 19, 12, 59, tzinfo=timezone.utc)
+    resets = (read_at + timedelta(hours=4)).isoformat()
+    for bad in bad_values:
+        win = {
+            "label": "5h",
+            "used_percent": 40.0,
+            "remaining_percent": 60.0,
+            "window_minutes": bad,
+            "resets_at": resets,
+        }
+        project_window(win, read_at=read_at, now=now)
+        assert "projected_remaining_percent" not in win
+        win2 = {"label": "5h", "remaining_percent": bad, "window_minutes": 300, "resets_at": resets}
+        project_window(win2, read_at=read_at, now=now)
+        assert "projected_remaining_percent" not in win2
+        assert freshness(read_at.isoformat(), now=now, threshold_seconds=bad) == {
+            "age_seconds": 660.0,
+            "fresh": True,
+        }
+        acct = {"provider": "omp", "expires_at": (now + timedelta(days=5)).isoformat(), "balance_usd": bad}
+        assert burn_before_reset(acct, 80.0, now=now) is None
+        acct_ok = {"provider": "omp", "expires_at": (now + timedelta(days=5)).isoformat(), "balance_usd": 50.0}
+        assert burn_before_reset(acct_ok, bad, now=now) is None
+
+    # Huge finite float product / -0.0 in burn_before_reset and summary_line
+    win_neg_zero = {"label": "5h", "used_percent": -0.0, "headroom_percent": -0.0, "state": "ok"}
+    line = summary_line({"provider": "codex", "windows": [win_neg_zero], "spent_usd": -0.0, "balance_usd": -0.0})
+    assert "0% used / 0% left" in line
+    assert "-0" not in line
+    assert "$-0.00" not in line
+    bad_line = summary_line(
+        {
+            "provider": "codex",
+            "windows": [
+                {
+                    "label": "W",
+                    "used_percent": float("nan"),
+                    "headroom_percent": True,
+                    "pace_percent": 12.5,
+                    "state": "ok",
+                }
+            ],
+            "budget_usd": True,
+            "budget_remaining_usd": float("inf"),
+        }
+    )
+    assert "W: UNKNOWN (no data)" in bad_line
+    assert "monthly budget" not in bad_line
+
+    burn = burn_before_reset(
+        {"provider": "omp", "expires_at": (now + timedelta(days=5)).isoformat(), "balance_usd": -0.0},
+        80.0,
+        now=now,
+    )
+    assert burn is not None
+    assert math.copysign(1.0, burn["remaining_usd"]) == 1.0
+    assert "$-0.00" not in burn["suggestion"]
+
+
+def test_naive_and_overflow_datetimes():
+    from datetime import datetime, timedelta, timezone, tzinfo
+
+    from aiuse.analysis.selfdescribe import (
+        _apply_refresh_gate,
+        enrich_account,
+        freshness,
+        project_window,
+        summary_line,
+    )
+
+    class _OverflowTZ(tzinfo):
+        def utcoffset(self, dt: datetime | None) -> timedelta:
+            return timedelta(days=500000)
+
+        def dst(self, dt: datetime | None) -> timedelta:
+            return timedelta(0)
+
+        def tzname(self, dt: datetime | None) -> str:
+            return "OVF"
+
+    naive_read = datetime(2026, 12, 19, 12, 59, 4)
+    aware_now = datetime(2026, 12, 19, 13, 10, 4, tzinfo=timezone.utc)
+    resets = datetime(2026, 12, 19, 17, 41, 44, tzinfo=timezone.utc).isoformat()
+    win = {
+        "label": "OpenCode Go 5-hour",
+        "used_percent": 47.0,
+        "remaining_percent": 53.0,
+        "window_minutes": 300,
+        "resets_at": resets,
+    }
+    project_window(win, read_at=naive_read, now=aware_now)
+    assert win["projected_remaining_percent"] == 23.2
+
+    overflow_dt = datetime(9999, 12, 31, 23, 59, 59, tzinfo=_OverflowTZ())
+    project_window(win, read_at=overflow_dt, now=aware_now)
+    assert "projected_remaining_percent" not in win
+
+    acct = {
+        "provider": "antigravity",
+        "collected_at": "2026-12-19T12:00:00",
+        "windows": [{"label": "Gemini 5-hour", "used_percent": 10.0, "remaining_percent": 90.0}],
+    }
+    enrich_account(acct, now=aware_now)
+    assert acct["age_seconds"] == 4204.0
+    assert acct["stale"] is True
+
+    acct_overflow = {
+        "provider": "antigravity",
+        "collected_at": "0001-01-01T00:00:00+14:00",
+        "windows": [{"label": "Gemini 5-hour", "used_percent": 10.0, "remaining_percent": 90.0}],
+    }
+    enrich_account(acct_overflow, now=aware_now)
+    assert acct_overflow["age_seconds"] is None
+    assert acct_overflow["fresh"] is False
+
+    # _apply_refresh_gate with naive datetimes and overflowing next_query_at / extreme read_at
+    gate_acct: dict = {"provider": "antigravity"}
+    _apply_refresh_gate(
+        gate_acct,
+        "antigravity",
+        datetime(2026, 12, 19, 12, 0, 0),
+        aware_now,
+        {"antigravity": 900.0},
+        next_query_at=lambda _p, _i: overflow_dt,
+    )
+    assert gate_acct["refresh_blocked_by_gate"] is False
+
+    extreme_acct: dict = {"provider": "antigravity"}
+    _apply_refresh_gate(
+        extreme_acct,
+        "antigravity",
+        datetime(9999, 12, 31, 23, 59, 0, tzinfo=timezone.utc),
+        aware_now,
+        {"antigravity": 900.0},
+    )
+    assert "refreshable_at" not in extreme_acct
+
+    assert freshness("2026-12-19T13:05:04", now=aware_now) == {"age_seconds": 300.0, "fresh": True}
+    assert freshness("0001-01-01T00:00:00+14:00", now=aware_now) == {"age_seconds": None, "fresh": False}
+
+    line = summary_line(
+        {
+            "provider": "antigravity",
+            "stale": True,
+            "collected_at": "9999-12-31T23:59:59+00:00",
+            "windows": [
+                {
+                    "label": "Gemini",
+                    "used_percent": 10.0,
+                    "headroom_percent": 90.0,
+                    "state": "ok",
+                    "resets_at": "0001-01-01T00:00:00+14:00",
+                }
+            ],
+            "client_limits": [
+                {
+                    "client": "cli",
+                    "state": "limited",
+                    "failed_attempts": 2,
+                    "last_limited_at": "2026-12-19T13:00:00",
+                }
+            ],
+        }
+    )
+    assert "last " in line and "m ago" in line
+
+
+def test_nan_min_poisoning_guarded_in_enrich_account_and_pool_entries():
+    from aiuse.analysis.selfdescribe import enrich_account, pool_entries
+
+    acct = {
+        "provider": "codex",
+        "collected_at": utcnow().isoformat(),
+        "windows": [
+            {"label": "Bad NaN", "remaining_percent": float("nan")},
+            {"label": "Good", "remaining_percent": 42.0, "used_percent": 58.0},
+        ],
+    }
+    enrich_account(acct)
+    assert acct["binding_window"] == "Good"
+    assert acct["binding_headroom_percent"] == 42.0
+
+    snap = {
+        "accounts": [
+            {
+                "provider": "claude",
+                "windows": [
+                    {
+                        "label": "NaN first",
+                        "pool_family": "default",
+                        "state": "ok",
+                        "headroom_percent": float("nan"),
+                        "used_percent": 10.0,
+                    },
+                    {
+                        "label": "Bad share",
+                        "pool_family": "default",
+                        "state": "ok",
+                        "headroom_percent": 80.0,
+                        "max_share_of_parent_percent": float("nan"),
+                    },
+                    {
+                        "label": "Valid",
+                        "pool_family": "default",
+                        "state": "ok",
+                        "headroom_percent": 35.0,
+                        "projected_remaining_percent": float("nan"),
+                    },
+                ],
+            }
+        ]
+    }
+    (entry,) = pool_entries(snap)
+    assert entry["binding_window"] == "Valid"
+    assert entry["headroom_percent"] == 35.0
+    assert "projected_headroom_percent" not in entry
+
+
+def test_non_mapping_config_and_sub_sections_do_not_crash():
+    from datetime import datetime, timezone
+    from typing import Any
+
+    from aiuse.analysis.selfdescribe import (
+        FRESH_THRESHOLD_SECONDS_DEFAULT,
+        _apply_refresh_gate,
+        _provider_fresh_limit,
+        apply_hidden_pools_dict,
+        apply_operator_gates_dict,
+        enrich_snapshot,
+        filter_ceiling_pools,
+    )
+
+    now = datetime(2026, 12, 19, 13, 0, tzinfo=timezone.utc)
+    bad_configs: list[Any] = [
+        "bad",
+        ["list"],
+        123,
+        {"analysis": "bad"},
+        {"analysis": {"fresh_threshold_seconds_by_provider": ["bad"], "waking_hours_per_day": True}},
+        {"floors": "bad", "plans": 42, "collectors": ["bad"]},
+    ]
+    for cfg in bad_configs:
+        snap = {
+            "collected_at": now.isoformat(),
+            "accounts": [
+                {
+                    "provider": "codex",
+                    "windows": [{"label": "5h", "used_percent": 10.0, "remaining_percent": 90.0}],
+                }
+            ],
+        }
+        enriched = enrich_snapshot(snap, now=now, config=cfg, min_frozen_seconds=float("nan"))
+        assert enriched["accounts"][0]["usable_now"] is True
+        apply_operator_gates_dict(snap, cfg)
+        assert apply_hidden_pools_dict(snap, cfg) == {}
+
+    gate_acct: dict[str, Any] = {"provider": "antigravity"}
+    not_a_mapping: Any = "not-a-mapping"
+    _apply_refresh_gate(gate_acct, "antigravity", now, now, not_a_mapping)
+    assert "refreshable_at" not in gate_acct
+    bad_intervals: list[Any] = [True, False, float("nan"), float("inf"), 10**400, -1]
+    for bad_interval in bad_intervals:
+        _apply_refresh_gate(gate_acct, "antigravity", now, now, {"antigravity": bad_interval})
+        assert "refreshable_at" not in gate_acct
+
+    bad_bool: Any = True
+    bad_huge: Any = 10**400
+    assert _provider_fresh_limit("codex", 120.0, not_a_mapping) == 120.0
+    assert _provider_fresh_limit("codex", bad_bool, {"codex": float("nan")}) == FRESH_THRESHOLD_SECONDS_DEFAULT
+    assert _provider_fresh_limit("codex", 120.0, {"codex": float("inf")}) == 120.0
+    assert _provider_fresh_limit("codex", 120.0, {"codex": bad_huge}) == 120.0
+
+    # Non-sequence accounts / windows sub-fields
+    bad_snap: dict = {"accounts": "not-a-list"}
+    apply_operator_gates_dict(bad_snap, {"operator_gated": {"codex": True}})
+    assert apply_hidden_pools_dict(bad_snap, {"hidden_pools": {"codex": "hide"}}) == {}
+
+    kept = filter_ceiling_pools(
+        [{"provider": "cursor", "pool_family": "total", "windows": "not-a-list"}],
+        show_total_rows=False,
+    )
+    assert len(kept) == 1
+
+
+def test_summary_line_and_unavailable_strip_ansi_and_control_chars():
+    from aiuse.analysis.selfdescribe import summary_line, unavailable_pools
+
+    line = summary_line(
+        {
+            "provider": "\x1b[31mcodex\x1b[0m",
+            "pool_family": "def\x00ault\x7f",
+            "cli_binary": "\x1b]0;evil\x07codex-cli\r\n",
+            "stale": True,
+            "stale_reason": "old\x1b[2J\x9b31m note\x85\x9f",
+            "rate_gated_by": {"window_label": "\x1b[1mWeekly\x1b[0m\x00"},
+            "windows": [
+                {
+                    "label": "\x1b[32m5-hour\x1b[0m\x1b]8;;https://example.com\x1b\\x\x07\x7f",
+                    "state": "ok",
+                    "used_percent": 10.0,
+                    "headroom_percent": 90.0,
+                }
+            ],
+            "client_limits": [
+                {
+                    "client": "\x1b[33mcli\x1b[0m",
+                    "state": "limited",
+                    "failed_attempts": "3\r\n",
+                }
+            ],
+        }
+    )
+    assert "\x1b" not in line
+    assert "\x00" not in line
+    assert "\x07" not in line
+    assert "\r" not in line
+    assert "\n" not in line
+    assert "\x7f" not in line
+    assert "\x85" not in line
+    assert "\x9b" not in line
+    assert "\x9f" not in line
+    assert "codex default [codex-cli]: 5-hourx: GATED" in line
+    assert "[stale: old note]" in line
+    assert "[rate-gated: Weekly exhausted" in line
+    assert "[cli cli rate-limited: 429 x3;" in line
+
+    snap = {
+        "accounts": [
+            {
+                "provider": "codex",
+                "usable_now": False,
+                "windows": [
+                    {
+                        "label": "\x1b[31mExhausted\x1b[0m\x00\x9f",
+                        "state": "exhausted",
+                        "used_percent": 100.0,
+                        "headroom_percent": 0.0,
+                    }
+                ],
+                "rate_gated_by": {"window_label": "\x1b[31mGate\x1b[0m\x7f"},
+            }
+        ]
+    }
+    (item,) = unavailable_pools(snap)
+    assert item["binding_window"] == "Exhausted"
+    assert item["rate_gated_by"]["window_label"] == "Gate"
