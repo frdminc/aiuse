@@ -24,8 +24,11 @@ pool note.
 
 from __future__ import annotations
 
+import errno
 import json
+import os
 import re
+import stat
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -38,6 +41,14 @@ from aiuse.quota_refusals import nominal_pool_family_for_acp_model
 # staleness of the *evidence*, not the flip.
 DEFAULT_LOOKBACK_HOURS = 24.0
 _MAX_FILES = 200
+_MAX_AGENT_FILE_BYTES = 4 * 1024 * 1024
+_MAX_TEXT_SCAN_CHARS = 65_536
+_MAX_HORIZON_SECONDS = 365 * 86400
+_MAX_WALK_DEPTH = 6
+_MAX_SCANNED_FILES = 2000
+_O_NOFOLLOW: int = getattr(os, "O_NOFOLLOW", 0)
+_O_NONBLOCK: int = getattr(os, "O_NONBLOCK", 0)
+_O_CLOEXEC: int = getattr(os, "O_CLOEXEC", 0)
 # Multi-day reset threshold, same rationale as quota_refusals._MIN_RESET_HORIZON:
 # shorter resets are burst/5h windows that client_limits surfaces without
 # flipping the pool. The observed refusals are 141h (Gemini Argon weekly) and
@@ -57,7 +68,7 @@ _UNKNOWN_RESET_FALLBACK = timedelta(hours=24)
 # aiuse reads from CodexBar as 22:14Z (2026-11-12 evidence).
 ZAI_RESET_OFFSET = timedelta(hours=8)
 _ZAI_USAGE_LIMIT = re.compile(
-    r"usage limit reached for (?P<span>5 hour|5-hour|weekly).*?"
+    r"usage limit reached for (?P<span>5 hour|5-hour|weekly).{0,500}?"
     r"reset at (?P<stamp>\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})",
     re.IGNORECASE | re.DOTALL,
 )
@@ -80,7 +91,104 @@ _THROTTLE_MARKERS = (
 )
 _RESETS_IN = re.compile(r"resets in\s+((?:\d+\s*[dhms])+)", re.IGNORECASE)
 _UNIT = re.compile(r"(\d+)\s*([dhms])", re.IGNORECASE)
-_UNIT_SECONDS = {"d": 86400.0, "h": 3600.0, "m": 60.0, "s": 1.0}
+_UNIT_SECONDS = {"d": 86400, "h": 3600, "m": 60, "s": 1}
+
+
+def _has_control_chars(text: str) -> bool:
+    return any(ord(c) < 32 or 0x7F <= ord(c) <= 0x9F for c in text)
+
+
+def _sanitize_text(text: str, max_len: int = 500) -> str:
+    cleaned: list[str] = []
+    for ch in text:
+        if ch in "\r\n\t":
+            cleaned.append(" ")
+        elif ord(ch) < 32 or 0x7F <= ord(ch) <= 0x9F:
+            continue
+        else:
+            cleaned.append(ch)
+        if len(cleaned) >= max_len:
+            break
+    return "".join(cleaned)[:max_len]
+
+
+def _as_utc(dt: datetime | None) -> datetime:
+    if dt is None:
+        return utcnow()
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _safe_add_delta(dt: datetime, delta: timedelta) -> datetime | None:
+    try:
+        return dt + delta
+    except OverflowError:
+        return None
+
+
+def _safe_sub_delta(dt: datetime, delta: timedelta) -> datetime | None:
+    try:
+        return dt - delta
+    except OverflowError:
+        return None
+
+
+def _safe_local_hm(dt: datetime) -> str:
+    try:
+        return dt.astimezone().strftime("%H:%M")
+    except (OverflowError, OSError, ValueError):
+        return dt.strftime("%H:%M UTC")
+
+
+def _safe_local_iso(dt: datetime) -> str:
+    try:
+        return dt.astimezone().isoformat()
+    except (OverflowError, OSError, ValueError):
+        return _as_utc(dt).isoformat()
+
+
+def _coerce_path_str(raw: str) -> Path | None:
+    if not raw.strip() or _has_control_chars(raw):
+        return None
+    stripped_left = raw.lstrip()
+    if stripped_left.startswith("~") and raw != stripped_left:
+        return None
+    if raw == "~" or raw.startswith(("~/", "~\\")):
+        if not os.environ.get("HOME", "").strip():
+            return None
+    try:
+        path = Path(raw).expanduser()
+    except (RuntimeError, ValueError, OSError):
+        return None
+    expanded = str(path)
+    if expanded.startswith("~") or _has_control_chars(expanded):
+        return None
+    return path
+
+
+def _resolve_agents_dir(agents_dir: Any) -> Path | None:
+    if agents_dir is None:
+        try:
+            raw_root = paseo_agents_dir()
+        except (RuntimeError, ValueError, OSError):
+            return None
+        try:
+            raw_str: Any = os.fspath(raw_root)
+        except (TypeError, ValueError):
+            return None
+        if not isinstance(raw_str, str):
+            return None
+        return _coerce_path_str(raw_str)
+    if isinstance(agents_dir, (bool, bytes, bytearray)):
+        return None
+    try:
+        raw: Any = os.fspath(agents_dir)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(raw, str):
+        return None
+    return _coerce_path_str(raw)
 
 
 def refusal_target(provider: str, model: str | None) -> tuple[str, str | None]:
@@ -108,17 +216,28 @@ def refusal_target(provider: str, model: str | None) -> tuple[str, str | None]:
 
 def paseo_agents_dir() -> Path:
     """The Paseo daemon's per-agent state files (read-only for this module)."""
+    if "HOME" in os.environ and not os.environ["HOME"].strip():
+        raise RuntimeError("Could not determine home directory")
     return Path.home() / ".paseo" / "agents"
 
 
 def parse_resets_in_horizon(text: str) -> timedelta | None:
     """``Resets in 141h25m15s.`` -> the duration; None when the text has none."""
-    match = _RESETS_IN.search(text)
+    if not isinstance(text, str) or not text:
+        return None
+    match = _RESETS_IN.search(text[:_MAX_TEXT_SCAN_CHARS])
     if match is None:
         return None
-    total = 0.0
+    total = 0
     for unit in _UNIT.finditer(match.group(1)):
-        total += float(unit.group(1)) * _UNIT_SECONDS[unit.group(2).lower()]
+        digits = unit.group(1).lstrip("0") or "0"
+        if len(digits) > 12:
+            return None
+        total += int(digits) * _UNIT_SECONDS[unit.group(2).lower()]
+        if total > _MAX_HORIZON_SECONDS:
+            return None
+    if total <= 0 or total > _MAX_HORIZON_SECONDS:
+        return None
     return timedelta(seconds=total)
 
 
@@ -130,32 +249,117 @@ def parse_zai_usage_limit(text: str) -> tuple[str, datetime] | None:
     stamp carries no timezone and is z.ai local time (UTC+8); unlike code 1302
     this is QUOTA, not a rate limit.
     """
-    match = _ZAI_USAGE_LIMIT.search(text)
+    if not isinstance(text, str) or not text:
+        return None
+    match = _ZAI_USAGE_LIMIT.search(text[:_MAX_TEXT_SCAN_CHARS])
     if match is None:
         return None
     try:
         naive = datetime.strptime(match.group("stamp"), "%Y-%m-%d %H:%M:%S")
-    except ValueError:
+        reset = naive.replace(tzinfo=timezone.utc) - ZAI_RESET_OFFSET
+    except (ValueError, OverflowError):
         return None
     span = match.group("span").casefold()
     family = "weekly" if "week" in span else "5h"
-    return family, naive.replace(tzinfo=timezone.utc) - ZAI_RESET_OFFSET
+    return family, reset
 
 
-def _recent_files(root: Path, since: datetime, limit: int) -> list[Path]:
-    # The daemon nests state files one level deep: agents/<cwd-slug>/<uuid>.json.
+def _unique_json_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    obj: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError("duplicate JSON key")
+        obj[key] = value
+    return obj
+
+
+def _reject_nonfinite(token: str) -> Any:
+    raise ValueError(f"non-finite JSON constant: {token}")
+
+
+def _read_json_regular(path: Path) -> tuple[str, dict[str, Any] | None]:
+    """Read a bounded regular JSON object file without following symlinks."""
+    flags = os.O_RDONLY | _O_NOFOLLOW | _O_NONBLOCK | _O_CLOEXEC
     try:
-        paths = [path for path in root.rglob("*.json") if path.is_file()]
+        fd = os.open(path, flags)
+    except FileNotFoundError:
+        return "missing", None
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            return "symlink", None
+        return "error", None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > _MAX_AGENT_FILE_BYTES:
+            return "error", None
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            remaining = _MAX_AGENT_FILE_BYTES + 1 - total
+            chunk = os.read(fd, min(65_536, remaining))
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > _MAX_AGENT_FILE_BYTES:
+                return "error", None
+            chunks.append(chunk)
     except OSError:
-        return []
-    recent: list[tuple[float, Path]] = []
-    for path in paths:
+        return "error", None
+    finally:
         try:
-            mtime = path.stat().st_mtime
+            os.close(fd)
+        except OSError:
+            pass
+    try:
+        doc = json.loads(
+            b"".join(chunks).decode("utf-8"),
+            object_pairs_hook=_unique_json_pairs,
+            parse_constant=_reject_nonfinite,
+        )
+    except (UnicodeDecodeError, ValueError, TypeError, RecursionError):
+        return "error", None
+    if not isinstance(doc, dict):
+        return "error", None
+    return "ok", doc
+
+
+def _recent_files(root: Path, since: datetime, limit: int = _MAX_FILES) -> list[Path]:
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
+        return []
+    try:
+        cutoff = _as_utc(since).timestamp()
+    except (OverflowError, OSError, ValueError):
+        return []
+    # The daemon nests state files one level deep: agents/<cwd-slug>/<uuid>.json.
+    recent: list[tuple[float, Path]] = []
+    scanned = 0
+    stack: list[tuple[Path, int]] = [(root, 0)]
+    while stack and scanned < _MAX_SCANNED_FILES:
+        current, depth = stack.pop()
+        try:
+            with os.scandir(current) as it:
+                for entry in it:
+                    scanned += 1
+                    if scanned > _MAX_SCANNED_FILES:
+                        break
+                    try:
+                        if entry.is_symlink():
+                            continue
+                        if entry.is_dir(follow_symlinks=False):
+                            if depth < _MAX_WALK_DEPTH:
+                                stack.append((Path(entry.path), depth + 1))
+                            continue
+                        if not entry.name.lower().endswith(".json"):
+                            continue
+                        if not entry.is_file(follow_symlinks=False):
+                            continue
+                        mtime = entry.stat(follow_symlinks=False).st_mtime
+                    except OSError:
+                        continue
+                    if mtime >= cutoff:
+                        recent.append((mtime, Path(entry.path)))
         except OSError:
             continue
-        if mtime >= since.timestamp():
-            recent.append((mtime, path))
     recent.sort(reverse=True)
     return [path for _mtime, path in recent[:limit]]
 
@@ -174,13 +378,19 @@ def _iter_error_docs(
     ``lastStatus`` has moved on (a Pi agent that hit the Antigravity capacity
     error reads ``closed``, never ``error``: 2026-11-19 and 2026-11-21 files).
     """
+    if not isinstance(lookback, timedelta) or lookback <= timedelta(0):
+        return []
+    try:
+        now_utc = _as_utc(now)
+    except (OverflowError, OSError, ValueError):
+        return []
+    since = _safe_sub_delta(now_utc, lookback)
+    if since is None:
+        return []
     docs: list[tuple[Path, dict[str, Any]]] = []
-    for path in _recent_files(agents_dir, now - lookback, limit):
-        try:
-            doc = json.loads(path.read_text(encoding="utf-8"))
-        except (json.JSONDecodeError, OSError, UnicodeDecodeError):
-            continue
-        if not isinstance(doc, dict):
+    for path in _recent_files(agents_dir, since, limit):
+        status, doc = _read_json_regular(path)
+        if status != "ok" or doc is None:
             continue
         if not any_status and str(doc.get("lastStatus") or "") != "error":
             continue
@@ -207,7 +417,16 @@ def _model_of(doc: dict[str, Any]) -> str | None:
 
 
 def _event_time(doc: dict[str, Any]) -> datetime | None:
-    return parse_dt(doc.get("updatedAt") or doc.get("lastActivityAt"))
+    try:
+        raw = parse_dt(doc.get("updatedAt") or doc.get("lastActivityAt"))
+    except (OverflowError, OSError, ValueError):
+        return None
+    if raw is None:
+        return None
+    try:
+        return _as_utc(raw)
+    except (OverflowError, OSError, ValueError):
+        return None
 
 
 def scan_paseo_quota_refusals(
@@ -221,26 +440,39 @@ def scan_paseo_quota_refusals(
     Shaped like :func:`aiuse.quota_refusals.scan_acp_quota_refusals` so
     ``load_active_notes`` can persist both into the same exhaustion-note store.
     """
-    now = now or utcnow()
-    root = Path(agents_dir).expanduser() if agents_dir else paseo_agents_dir()
-    if not root.is_dir() or lookback.total_seconds() <= 0:
+    try:
+        now_utc = _as_utc(now)
+    except (OverflowError, OSError, ValueError):
+        return []
+    root = _resolve_agents_dir(agents_dir)
+    if root is None or not isinstance(lookback, timedelta) or lookback <= timedelta(0):
+        return []
+    try:
+        if not root.is_dir():
+            return []
+    except OSError:
         return []
     found: dict[tuple[str, str | None], tuple[datetime, dict[str, Any]]] = {}
-    for path, doc in _iter_error_docs(root, lookback=lookback, now=now):
-        text = str(doc.get("lastError") or "")
+    for path, doc in _iter_error_docs(root, lookback=lookback, now=now_utc):
+        text = str(doc.get("lastError") or "")[:_MAX_TEXT_SCAN_CHARS]
         low = text.casefold()
+        safe_name = _sanitize_text(path.name, max_len=128)
+        safe_evidence = _sanitize_text(str(path), max_len=4096)
         if not any(marker in low for marker in _EXHAUSTED_MARKERS) and _SPEND_LIMIT_MARKER not in low:
             zai_limit = parse_zai_usage_limit(text)
             if zai_limit is None:
                 continue
             span_family, resets_at = zai_limit
-            if resets_at <= now:
+            if resets_at <= now_utc:
                 continue  # already reset; a fresh collector reading wins
             # Pi is a transport: pi + zai/glm-* must exhaust zai's 5h window,
             # not a residual pi pool (review F1, 2026-11-12).
             provider, _mapped = refusal_target(_provider_of(doc) or "zai", _model_of(doc))
+            provider = _sanitize_text(provider, max_len=64)
+            if not provider:
+                continue
             family = span_family
-            event = _event_time(doc) or now
+            event = _event_time(doc) or now_utc
             key = (provider, family)
             if key in found and found[key][0] >= event:
                 continue
@@ -251,13 +483,13 @@ def scan_paseo_quota_refusals(
                     "provider": provider,
                     "pool_family": family,
                     "resets_at": resets_at.isoformat(),
-                    "reason": (
-                        f"paseo agent error ({path.name}): z.ai usage limit reached "
+                    "reason": _sanitize_text(
+                        f"paseo agent error ({safe_name}): z.ai usage limit reached "
                         f"({family} pool, code 1308); resets {resets_at.isoformat()}"
                     ),
-                    "created_at": now.isoformat(),
+                    "created_at": now_utc.isoformat(),
                     "source": "agent-reported",
-                    "evidence": str(path),
+                    "evidence": safe_evidence,
                 },
             )
             continue
@@ -267,14 +499,22 @@ def scan_paseo_quota_refusals(
         if not provider:
             continue
         mapped_provider, mapped_family = refusal_target(provider, _model_of(doc))
+        mapped_provider = _sanitize_text(mapped_provider, max_len=64)
+        if not mapped_provider:
+            continue
+        if mapped_family is not None:
+            mapped_family = _sanitize_text(mapped_family, max_len=64) or None
         if _SPEND_LIMIT_MARKER in low:
             # OpenAI platform enforced spend limit: no reset in the text — the
             # block stands until the operator raises the limit. Flip the
             # openai_api pool (never codex) with a bounded fallback reset.
-            event = _event_time(doc) or now
-            resets_at = now + _UNKNOWN_RESET_FALLBACK
-            reason = (
-                f"paseo agent error ({path.name}): enforced spend limit reached "
+            event = _event_time(doc) or now_utc
+            resets_at_maybe = _safe_add_delta(now_utc, _UNKNOWN_RESET_FALLBACK)
+            if resets_at_maybe is None:
+                continue
+            resets_at = resets_at_maybe
+            reason = _sanitize_text(
+                f"paseo agent error ({safe_name}): enforced spend limit reached "
                 "(metered OpenAI API platform; reset unknown until the operator raises the limit; "
                 "note expires after 24h)"
             )
@@ -282,13 +522,15 @@ def scan_paseo_quota_refusals(
             delta = parse_resets_in_horizon(text)
             if delta is None or delta < _MIN_RESET_HORIZON:
                 continue
-            event = _event_time(doc)
-            if event is None:
+            event_maybe = _event_time(doc)
+            if event_maybe is None:
                 continue
-            resets_at = event + delta
-            if resets_at <= now:
+            event = event_maybe
+            resets_at_maybe = _safe_add_delta(event, delta)
+            if resets_at_maybe is None or resets_at_maybe <= now_utc:
                 continue  # already reset; a fresh collector reading wins anyway
-            reason = f"paseo agent error ({path.name}): {text[:160]}"
+            resets_at = resets_at_maybe
+            reason = _sanitize_text(f"paseo agent error ({safe_name}): {_sanitize_text(text, max_len=160)}")
         mapped_key = (mapped_provider, mapped_family)
         if mapped_key in found and found[mapped_key][0] >= event:
             continue
@@ -298,11 +540,11 @@ def scan_paseo_quota_refusals(
                 "schema_version": "1.0",
                 "provider": mapped_provider,
                 "pool_family": mapped_family,
-                "resets_at": resets_at.astimezone().isoformat(),
+                "resets_at": _safe_local_iso(resets_at),
                 "reason": reason,
-                "created_at": now.isoformat(),
+                "created_at": now_utc.isoformat(),
                 "source": "agent-reported",
-                "evidence": str(path),
+                "evidence": safe_evidence,
             },
         )
     ordered = sorted(found.values(), key=lambda pair: pair[0], reverse=True)
@@ -338,52 +580,69 @@ def scan_antigravity_capacity(
     ages out after the cooldown. A real quota refusal (``Individual quota
     reached``, ``QUOTA_EXHAUSTED``) is the refusal scan's job and is skipped.
     """
-    now = now or utcnow()
-    root = Path(agents_dir).expanduser() if agents_dir else paseo_agents_dir()
-    if not root.is_dir() or cooldown.total_seconds() <= 0:
+    try:
+        now_utc = _as_utc(now)
+    except (OverflowError, OSError, ValueError):
         return None
-    best: tuple[datetime, Path, dict[str, Any]] | None = None
+    root = _resolve_agents_dir(agents_dir)
+    if root is None or not isinstance(cooldown, timedelta) or cooldown <= timedelta(0):
+        return None
+    try:
+        if not root.is_dir():
+            return None
+    except OSError:
+        return None
+    cutoff = _safe_sub_delta(now_utc, cooldown)
+    if cutoff is None:
+        return None
+    best: tuple[datetime, datetime, Path, dict[str, Any]] | None = None
     failed = 0
     models: dict[str, None] = {}
-    for path, doc in _iter_error_docs(root, lookback=cooldown, now=now, any_status=True):
-        text = str(doc.get("lastError") or "")
+    for path, doc in _iter_error_docs(root, lookback=cooldown, now=now_utc, any_status=True):
+        text = str(doc.get("lastError") or "")[:_MAX_TEXT_SCAN_CHARS]
         low = text.casefold()
         if _CAPACITY_MARKER not in low or not any(ctx in low for ctx in _CAPACITY_CONTEXT):
             continue
         if any(marker in low for marker in _EXHAUSTED_MARKERS):
             continue
         event = _event_time(doc)
-        if event is None or event < now - cooldown:
+        if event is None or event < cutoff:
+            continue
+        cooldown_until = _safe_add_delta(event, cooldown)
+        if cooldown_until is None:
             continue
         failed += 1
         named = _ERROR_MODEL.search(text)
-        model = named["model"] if named else _model_of(doc)
-        if model:
-            models[model.removeprefix("antigravity/")] = None
+        raw_model = named["model"] if named else _model_of(doc)
+        if raw_model:
+            clean_model = _sanitize_text(raw_model.removeprefix("antigravity/"), max_len=128)
+            if clean_model:
+                models[clean_model] = None
         if best is None or event > best[0]:
-            best = (event, path, doc)
+            best = (event, cooldown_until, path, doc)
     if best is None:
         return None
-    event, path, doc = best
-    cooldown_until = event + cooldown
-    minutes_ago = max(0, int((now - event).total_seconds() // 60))
-    model_text = ", ".join(models) if models else "an antigravity model"
+    event, cooldown_until, path, doc = best
+    minutes_ago = max(0, int((now_utc - event).total_seconds() // 60))
+    model_text = _sanitize_text(", ".join(models), max_len=160) if models else "an antigravity model"
+    last_limited_iso = _safe_local_iso(event)
+    cooldown_iso = _safe_local_iso(cooldown_until)
     return {
         "client": "paseo-agent",
         "kind": "capacity",
         "state": "limited",
         "source": "paseo-agent-error",
         "provider_hint": "antigravity",
-        "last_limited_at": event.astimezone().isoformat(),
-        "cooldown_until": cooldown_until.astimezone().isoformat(),
+        "last_limited_at": last_limited_iso,
+        "cooldown_until": cooldown_iso,
         "cooldown_minutes": round(cooldown.total_seconds() / 60, 1),
         "failed_attempts": failed,
         "models": list(models),
-        "error": str(doc.get("lastError"))[:240],
-        "evidence": str(path),
-        "message": (
+        "error": _sanitize_text(str(doc.get("lastError") or ""), max_len=240),
+        "evidence": _sanitize_text(str(path), max_len=4096),
+        "message": _sanitize_text(
             f"a paseo agent got Antigravity's 'Resource has been exhausted' capacity error on {model_text} "
-            f"{minutes_ago}m ago (limited until {cooldown_until.astimezone().isoformat()}); the service said "
+            f"{minutes_ago}m ago (limited until {cooldown_iso}); the service said "
             "this is not necessarily an account quota wall: the pool's quota numbers and usable_now are untouched; "
             "retry a different model or wait for the cooldown"
         ),
@@ -400,19 +659,47 @@ def paseo_note_evidence_gone(evidence: str) -> bool:
     Non-Paseo evidence paths (acp logs) are never "gone" here: their notes
     expire by reset only.
     """
-    try:
-        path = Path(evidence).expanduser()
-    except (OSError, ValueError):
+    raw_evidence: Any = evidence
+    if not isinstance(raw_evidence, str):
         return False
-    if paseo_agents_dir() not in path.parents and paseo_agents_dir() != path.parent:
+    raw_path = _coerce_path_str(raw_evidence)
+    if raw_path is None:
         return False
     try:
-        doc = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError, json.JSONDecodeError, UnicodeDecodeError):
-        return True  # evidence deleted or unreadable: the refusal no longer stands
-    if not isinstance(doc, dict) or str(doc.get("lastStatus") or "") != "error":
+        agents_dir = paseo_agents_dir()
+        root = agents_dir.resolve(strict=False)
+        resolved = raw_path.resolve(strict=False)
+    except (RuntimeError, OSError, ValueError):
+        return False
+    if raw_path == agents_dir or raw_path == root or resolved == root:
+        return False
+    if not resolved.is_relative_to(root):
+        return False
+    base: Path | None = None
+    rel: Path | None = None
+    for candidate in (agents_dir, root):
+        if raw_path.is_relative_to(candidate):
+            base = candidate
+            rel = raw_path.relative_to(candidate)
+            break
+    if base is None or rel is None or rel == Path(".") or ".." in rel.parts:
+        return False
+    current = base
+    for part in rel.parts:
+        current = current / part
+        try:
+            if current.is_symlink():
+                return False
+        except OSError:
+            return False
+    status, doc = _read_json_regular(raw_path)
+    if status == "missing":
+        return True  # evidence deleted: the refusal no longer stands
+    if status != "ok" or doc is None:
+        return False  # symlink/corrupt/unreadable/oversized: keep note intact
+    if str(doc.get("lastStatus") or "") != "error":
         return True
-    text = str(doc.get("lastError") or "").casefold()
+    text = str(doc.get("lastError") or "")[:_MAX_TEXT_SCAN_CHARS].casefold()
     if not text:
         return True
     # 1308 is quota ("usage limit reached ... reset at"), not the 1302
@@ -438,44 +725,60 @@ def scan_paseo_throttle(
     in minutes, so the entry ages out of the cooldown window exactly like the
     agy CLI lockout ages out of its lookback — and never flips the pool.
     """
-    now = now or utcnow()
-    root = Path(agents_dir).expanduser() if agents_dir else paseo_agents_dir()
-    if not root.is_dir() or cooldown.total_seconds() <= 0:
+    try:
+        now_utc = _as_utc(now)
+    except (OverflowError, OSError, ValueError):
         return None
-    best: tuple[datetime, Path, dict[str, Any]] | None = None
-    for path, doc in _iter_error_docs(root, lookback=cooldown, now=now):
-        text = str(doc.get("lastError") or "")
+    root = _resolve_agents_dir(agents_dir)
+    if root is None or not isinstance(cooldown, timedelta) or cooldown <= timedelta(0):
+        return None
+    try:
+        if not root.is_dir():
+            return None
+    except OSError:
+        return None
+    cutoff = _safe_sub_delta(now_utc, cooldown)
+    if cutoff is None:
+        return None
+    best: tuple[datetime, datetime, Path, dict[str, Any]] | None = None
+    for path, doc in _iter_error_docs(root, lookback=cooldown, now=now_utc):
+        text = str(doc.get("lastError") or "")[:_MAX_TEXT_SCAN_CHARS]
         low = text.casefold()
         if not any(marker in low for marker in _THROTTLE_MARKERS):
             continue
         if any(marker in low for marker in _EXHAUSTED_MARKERS):
             continue  # an exhaustion is the refusal scan's job, not a cooldown
         event = _event_time(doc)
-        if event is None or event < now - cooldown:
+        if event is None or event < cutoff:
+            continue
+        cooldown_until = _safe_add_delta(event, cooldown)
+        if cooldown_until is None:
             continue
         if best is None or event > best[0]:
-            best = (event, path, doc)
+            best = (event, cooldown_until, path, doc)
     if best is None:
         return None
-    event, path, doc = best
-    provider = _provider_of(doc) or "pi"
-    model = _model_of(doc)
-    cooldown_until = event + cooldown
+    event, cooldown_until, path, doc = best
+    provider = _sanitize_text(_provider_of(doc) or "pi", max_len=64) or "pi"
+    raw_model = _model_of(doc)
+    model = _sanitize_text(raw_model, max_len=128) if raw_model else None
     label = f"{provider}" + (f"/{model}" if model else "")
-    minutes_ago = max(0, int((now - event).total_seconds() // 60))
+    minutes_ago = max(0, int((now_utc - event).total_seconds() // 60))
+    last_limited_iso = _safe_local_iso(event)
+    cooldown_iso = _safe_local_iso(cooldown_until)
     return {
         "client": "paseo-agent",
         "state": "limited",
         "source": "paseo-agent-error",
         "provider_hint": provider,
-        "last_limited_at": event.astimezone().isoformat(),
-        "cooldown_until": cooldown_until.astimezone().isoformat(),
+        "last_limited_at": last_limited_iso,
+        "cooldown_until": cooldown_iso,
         "cooldown_minutes": round(cooldown.total_seconds() / 60, 1),
-        "error": str(doc.get("lastError"))[:240],
-        "evidence": str(path),
-        "message": (
+        "error": _sanitize_text(str(doc.get("lastError") or ""), max_len=240),
+        "evidence": _sanitize_text(str(path), max_len=4096),
+        "message": _sanitize_text(
             f"a paseo agent on {label} got a 429 rate limit {minutes_ago}m ago "
-            f"(limited until {cooldown_until.astimezone().isoformat()}); a short rate limit, "
+            f"(limited until {cooldown_iso}); a short rate limit, "
             "not quota exhaustion — the pool's quota numbers and usable_now are untouched; "
             "retry after fresh quota and client-availability checks, or wait for the cooldown"
         ),

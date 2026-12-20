@@ -10,7 +10,10 @@ aiuse still reported 36%/31% left; a Pi z.ai agent saw a short 429
 from __future__ import annotations
 
 import json
-from datetime import timedelta
+import os
+import time
+from datetime import datetime, timedelta, timezone
+from typing import Any
 
 import aiuse.paseo_refusals as paseo_refusals
 from aiuse import agent_notes, cli
@@ -18,7 +21,12 @@ from aiuse.agent_notes import load_active_notes
 from aiuse.client_limits import load_client_limits
 from aiuse.models import parse_dt, utcnow
 from aiuse.paseo_refusals import (
+    _MAX_AGENT_FILE_BYTES,
+    _MAX_WALK_DEPTH,
+    _recent_files,
     parse_resets_in_horizon,
+    parse_zai_usage_limit,
+    scan_antigravity_capacity,
     scan_paseo_quota_refusals,
     scan_paseo_throttle,
 )
@@ -463,3 +471,362 @@ def test_load_client_limits_surfaces_the_antigravity_capacity_error():
     # Quota-based fields stay untouched: the entry never carries usable_now.
     assert all("usable_now" not in entry for entry in entries)
     assert "pi" not in limits
+
+
+# ── hardening: bounds, I/O, paths, timezones, and control chars ─────────────
+
+
+def test_parse_resets_in_horizon_bounds_and_invalid_inputs():
+    non_str: Any = 123
+    assert parse_resets_in_horizon(non_str) is None
+    assert parse_resets_in_horizon("") is None
+    assert parse_resets_in_horizon("Resets in 0s.") is None
+    assert parse_resets_in_horizon("Resets in 366d.") is None
+    assert parse_resets_in_horizon("Resets in 99999999999999d.") is None
+    assert parse_resets_in_horizon("Resets in " + "9" * 5000 + "d.") is None
+    assert parse_resets_in_horizon("Resets in 365d.") == timedelta(days=365)
+
+
+def test_parse_zai_usage_limit_underflow_backtracking_and_non_str():
+    non_str: Any = b"Usage limit reached for 5 hour."
+    assert parse_zai_usage_limit(non_str) is None
+    assert parse_zai_usage_limit("") is None
+    underflow = "Usage limit reached for 5 hour. Your limit will reset at 0001-01-01 00:00:00"
+    assert parse_zai_usage_limit(underflow) is None
+    # Multi-MB pathological input must stay bounded and return quickly.
+    huge = "Usage limit reached for 5 hour. " * 100_000
+    start = time.monotonic()
+    assert parse_zai_usage_limit(huge) is None
+    assert time.monotonic() - start < 1.0
+
+
+def test_recent_files_skips_symlinks_caps_depth_and_guards_limit_and_tz(tmp_path):
+    root = tmp_path / "agents"
+    root.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    outside_file = outside / "ext.json"
+    outside_file.write_text("{}")
+
+    proj = root / "proj"
+    proj.mkdir()
+    real_file = proj / "ok.json"
+    real_file.write_text("{}")
+    os.symlink(outside_file, proj / "link.json")
+    os.symlink(outside, root / "linkdir")
+
+    # Depth == _MAX_WALK_DEPTH is included; _MAX_WALK_DEPTH + 1 is skipped.
+    deep_ok = root
+    for i in range(_MAX_WALK_DEPTH):
+        deep_ok = deep_ok / f"d{i}"
+    deep_ok.mkdir(parents=True)
+    ok_depth_file = deep_ok / "at_cap.json"
+    ok_depth_file.write_text("{}")
+
+    too_deep = deep_ok / "extra"
+    too_deep.mkdir()
+    (too_deep / "beyond_cap.json").write_text("{}")
+
+    naive_since = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(hours=1)
+    found = _recent_files(root, naive_since, limit=20)
+    assert real_file in found
+    assert ok_depth_file in found
+    assert proj / "link.json" not in found
+    assert (root / "linkdir" / "ext.json") not in found
+    assert (too_deep / "beyond_cap.json") not in found
+
+    for bad_limit in (True, False, 0, -5):
+        assert _recent_files(root, naive_since, limit=bad_limit) == []
+
+
+def test_scans_ignore_symlink_fifo_oversized_deep_json_and_bad_utf8(tmp_path):
+    now = utcnow()
+    proj = paseo_refusals.paseo_agents_dir() / "proj"
+    proj.mkdir(parents=True, exist_ok=True)
+    doc = _agent("antigravity", "claude-sonnet-5-5-medium", AGY_GPT, now=now)
+
+    # Symlinked JSON pointing outside root.
+    outside = tmp_path / "ext.json"
+    outside.write_text(json.dumps(doc))
+    os.symlink(outside, proj / "sym.json")
+
+    # FIFO must not block or be read.
+    if hasattr(os, "mkfifo"):
+        os.mkfifo(proj / "pipe.json")
+
+    # Oversized JSON (> _MAX_AGENT_FILE_BYTES).
+    (proj / "big.json").write_text(json.dumps({**doc, "pad": "x" * (_MAX_AGENT_FILE_BYTES + 10)}))
+
+    # Deeply nested JSON triggering RecursionError.
+    nested = '{"a":' + "[" * 2000 + "]" * 2000 + "}"
+    (proj / "nested.json").write_text(nested)
+
+    # Invalid UTF-8 bytes.
+    (proj / "badutf8.json").write_bytes(b"\xff\xfe\x00not-utf8")
+
+    assert scan_paseo_quota_refusals(now=now) == []
+    assert scan_antigravity_capacity(now=now) is None
+    assert scan_paseo_throttle(now=now) is None
+
+
+def test_scans_guard_home_tilde_and_invalid_agents_dir(monkeypatch):
+    now = utcnow()
+    bad_bytes: Any = b"agent.json"
+    bad_bool: Any = True
+
+    class _BadFspath:
+        def __fspath__(self) -> str:
+            raise ValueError("bad path")
+
+    bad_obj: Any = _BadFspath()
+
+    for bad_dir in (bad_bytes, bad_bool, bad_obj, "", "   ", " ~/agents", "~nonexistent_user_xyz/agents"):
+        assert scan_paseo_quota_refusals(agents_dir=bad_dir, now=now) == []
+        assert scan_antigravity_capacity(agents_dir=bad_dir, now=now) is None
+        assert scan_paseo_throttle(agents_dir=bad_dir, now=now) is None
+
+    for empty_home in ("", "   "):
+        monkeypatch.setenv("HOME", empty_home)
+        assert paseo_refusals._coerce_path_str("~/agents") is None
+        assert paseo_refusals._coerce_path_str("~") is None
+        assert scan_paseo_quota_refusals(agents_dir="~/agents", now=now) == []
+        assert scan_antigravity_capacity(agents_dir="~/agents", now=now) is None
+        assert scan_paseo_throttle(agents_dir="~/agents", now=now) is None
+
+    monkeypatch.delenv("HOME", raising=False)
+    assert scan_paseo_quota_refusals(agents_dir="~/agents", now=now) == []
+    assert scan_antigravity_capacity(agents_dir="~/agents", now=now) is None
+    assert scan_paseo_throttle(agents_dir="~/agents", now=now) is None
+
+    def _raise_home() -> Any:
+        raise RuntimeError("Could not determine home directory")
+
+    monkeypatch.setattr(paseo_refusals, "paseo_agents_dir", _raise_home)
+    assert scan_paseo_quota_refusals(now=now) == []
+    assert scan_antigravity_capacity(now=now) is None
+    assert scan_paseo_throttle(now=now) is None
+
+
+def test_scans_handle_naive_now_timedelta_max_and_extreme_event_timestamps():
+    now = utcnow()
+    naive_now = now.replace(tzinfo=None)
+    _write_agent("proj", "ref-ok", _agent("antigravity", "claude-sonnet-5-5-medium", AGY_GPT, now=now))
+    _write_agent("proj", "cap-ok", _agent("pi", "antigravity/claude-sonnet-5-5", AGY_CAPACITY, now=now))
+    _write_agent("proj", "throttle-ok", _agent("pi", "zai/glm-5.3-flash", ZAI_429, now=now))
+
+    # Extreme timestamps that overflow delta addition or astimezone conversion.
+    for name, stamp in (
+        ("max-ref", "9999-12-31T23:59:59+00:00"),
+        ("tz-overflow", "9999-12-31T23:59:59-14:00"),
+    ):
+        _write_agent(
+            "proj",
+            name,
+            {
+                "provider": "antigravity",
+                "lastStatus": "error",
+                "lastError": AGY_GPT,
+                "updatedAt": stamp,
+                "runtimeInfo": {"provider": "antigravity", "model": "gemini-4-argon-high"},
+            },
+        )
+        _write_agent(
+            "proj",
+            f"{name}-cap",
+            {
+                "provider": "pi",
+                "lastStatus": "error",
+                "lastError": AGY_CAPACITY,
+                "updatedAt": stamp,
+                "runtimeInfo": {"provider": "pi", "model": "antigravity/gemini-3.8-flash"},
+            },
+        )
+        _write_agent(
+            "proj",
+            f"{name}-throttle",
+            {
+                "provider": "pi",
+                "lastStatus": "error",
+                "lastError": ZAI_429,
+                "updatedAt": stamp,
+                "runtimeInfo": {"provider": "pi", "model": "zai/glm-5.3-flash"},
+            },
+        )
+
+    assert len(scan_paseo_quota_refusals(now=naive_now)) == 1
+    cap = scan_antigravity_capacity(now=naive_now)
+    assert cap is not None and cap["failed_attempts"] == 1
+    throttle = scan_paseo_throttle(now=naive_now)
+    assert throttle is not None
+
+    assert scan_paseo_quota_refusals(lookback=timedelta.max, now=now) == []
+    assert scan_antigravity_capacity(cooldown=timedelta.max, now=now) is None
+    assert scan_paseo_throttle(cooldown=timedelta.max, now=now) is None
+    assert scan_paseo_quota_refusals(lookback=timedelta(0), now=now) == []
+    assert scan_antigravity_capacity(cooldown=timedelta(0), now=now) is None
+    assert scan_paseo_throttle(cooldown=timedelta(0), now=now) is None
+
+
+def test_paseo_note_evidence_gone_guards_traversal_symlinks_home_and_corrupt(tmp_path, monkeypatch):
+    root = paseo_refusals.paseo_agents_dir()
+    proj = root / "proj"
+    proj.mkdir(parents=True, exist_ok=True)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    outside_file = outside / "secret.json"
+    outside_file.write_text(json.dumps({"lastStatus": "idle"}))
+
+    non_str_values: list[Any] = [None, 123, b"agent.json"]
+    for bad in non_str_values:
+        assert paseo_refusals.paseo_note_evidence_gone(bad) is False
+
+    # Missing file inside root still counts as gone.
+    assert paseo_refusals.paseo_note_evidence_gone(str(proj / "deleted.json")) is True
+
+    # Directory itself is not a gone file.
+    assert paseo_refusals.paseo_note_evidence_gone(str(root)) is False
+    assert paseo_refusals.paseo_note_evidence_gone(str(proj)) is False
+
+    # Path traversal outside root is refused.
+    assert paseo_refusals.paseo_note_evidence_gone(str(root / ".." / "outside" / "secret.json")) is False
+
+    # Symlinked evidence file and symlinked parent escaping root are refused.
+    sym_file = proj / "sym.json"
+    os.symlink(outside_file, sym_file)
+    assert paseo_refusals.paseo_note_evidence_gone(str(sym_file)) is False
+
+    sym_dir = root / "symdir"
+    os.symlink(outside, sym_dir)
+    assert paseo_refusals.paseo_note_evidence_gone(str(sym_dir / "secret.json")) is False
+
+    # Symlinked parent pointing inside root is also refused.
+    sym_in = root / "symin"
+    os.symlink(proj, sym_in)
+    assert paseo_refusals.paseo_note_evidence_gone(str(sym_in / "deleted.json")) is False
+
+    # Corrupt, oversized, non-UTF-8, and FIFO files must keep the note intact.
+    corrupt = proj / "corrupt.json"
+    corrupt.write_text("{broken")
+    assert paseo_refusals.paseo_note_evidence_gone(str(corrupt)) is False
+
+    oversized = proj / "oversized.json"
+    oversized.write_text(json.dumps({"lastStatus": "idle", "pad": "x" * (_MAX_AGENT_FILE_BYTES + 10)}))
+    assert paseo_refusals.paseo_note_evidence_gone(str(oversized)) is False
+
+    bad_utf8 = proj / "badutf8.json"
+    bad_utf8.write_bytes(b"\xff\xfe")
+    assert paseo_refusals.paseo_note_evidence_gone(str(bad_utf8)) is False
+
+    if hasattr(os, "mkfifo"):
+        fifo = proj / "pipe.json"
+        os.mkfifo(fifo)
+        assert paseo_refusals.paseo_note_evidence_gone(str(fifo)) is False
+
+    # Tilde traversal and HOME="" / unset HOME guards.
+    home_agents = tmp_path / ".paseo" / "agents"
+    home_agents.mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(paseo_refusals, "paseo_agents_dir", lambda: home_agents)
+    assert paseo_refusals.paseo_note_evidence_gone("~/.paseo/agents/../../etc/passwd") is False
+    assert paseo_refusals.paseo_note_evidence_gone(" ~/.paseo/agents/proj/a.json") is False
+
+    for empty_home in ("", "   "):
+        monkeypatch.setenv("HOME", empty_home)
+        assert paseo_refusals.paseo_note_evidence_gone("~/.paseo/agents/proj/a.json") is False
+        assert paseo_refusals.paseo_note_evidence_gone("~/agents") is False
+        assert paseo_refusals.paseo_note_evidence_gone("~") is False
+
+    monkeypatch.delenv("HOME", raising=False)
+    assert paseo_refusals.paseo_note_evidence_gone("~/.paseo/agents/proj/a.json") is False
+
+    def _raise_home() -> Any:
+        raise RuntimeError("no home")
+
+    monkeypatch.setattr(paseo_refusals, "paseo_agents_dir", _raise_home)
+    assert paseo_refusals.paseo_note_evidence_gone(str(proj / "deleted.json")) is False
+
+
+def test_control_chars_are_sanitized_in_refusal_capacity_and_throttle_outputs():
+    now = utcnow()
+    noisy_refusal = "Individual quota reached.\x1b[31m\n\t\x00\x85Resets in 42h10m16s."
+    _write_agent("proj", "ctrl-ref", _agent("antigravity", "claude-sonnet-5-5-medium", noisy_refusal, now=now))
+    refusal = scan_paseo_quota_refusals(now=now)[0]
+    assert not paseo_refusals._has_control_chars(refusal["reason"])
+    assert "[31m" in refusal["reason"]
+
+    noisy_capacity = (
+        "Antigravity API error: This model is unavailable right now "
+        "(Resource has been exhausted (e.g. check quota).).\x1b[2J\r\n\x00\x9f "
+        "This is not necessarily an account quota wall."
+    )
+    _write_agent("proj", "ctrl-cap", _agent("pi", "antigravity/claude\x1b[31m\nsonnet", noisy_capacity, now=now))
+    cap = scan_antigravity_capacity(now=now)
+    assert cap is not None
+    assert not paseo_refusals._has_control_chars(cap["message"])
+    assert not paseo_refusals._has_control_chars(cap["error"])
+    assert all(not paseo_refusals._has_control_chars(m) for m in cap["models"])
+    assert "not necessarily an account quota wall" in cap["message"]
+
+    noisy_throttle = '429: {"code":"1302","message":"Rate limit reached for requests"}\x1b[31m\n\x00'
+    _write_agent("proj", "ctrl-throttle", _agent("pi", "zai/glm\x1b\tflash", noisy_throttle, now=now))
+    throttle = scan_paseo_throttle(now=now)
+    assert throttle is not None
+    assert not paseo_refusals._has_control_chars(throttle["message"])
+    assert not paseo_refusals._has_control_chars(throttle["error"])
+
+
+def test_duplicate_json_keys_and_nonfinite_constants_are_rejected():
+    now = utcnow()
+    stamp = now.isoformat().replace("+00:00", "Z")
+    proj = paseo_refusals.paseo_agents_dir() / "proj"
+    proj.mkdir(parents=True, exist_ok=True)
+
+    dup_status = proj / "dup-status.json"
+    dup_status.write_text(
+        json.dumps(
+            {
+                "provider": "antigravity",
+                "lastError": AGY_GPT,
+                "updatedAt": stamp,
+                "runtimeInfo": {"provider": "antigravity", "model": "claude-sonnet-5-5-medium"},
+            }
+        )[:-1]
+        + ', "lastStatus": "idle", "lastStatus": "error"}'
+    )
+
+    nested_dup = proj / "dup-nested.json"
+    nested_dup.write_text(
+        '{"provider": "pi", "lastStatus": "error", '
+        f'"lastError": {json.dumps(AGY_CAPACITY)}, "updatedAt": {json.dumps(stamp)}, '
+        '"runtimeInfo": {"provider": "pi", "model": "antigravity/claude-sonnet-5-5", '
+        '"model": "antigravity/gemini-3.8-flash"}}'
+    )
+
+    dup_throttle = proj / "dup-throttle.json"
+    dup_throttle.write_text(
+        '{"provider": "pi", "lastStatus": "idle", "lastStatus": "error", '
+        f'"lastError": {json.dumps(ZAI_429)}, "updatedAt": {json.dumps(stamp)}, '
+        '"runtimeInfo": {"provider": "pi", "model": "zai/glm-5.3-flash"}}'
+    )
+
+    nan_doc = proj / "nan.json"
+    nan_doc.write_text(
+        '{"provider": "antigravity", "lastStatus": "error", '
+        f'"lastError": {json.dumps(AGY_GPT)}, "updatedAt": {json.dumps(stamp)}, '
+        '"extra": NaN, "runtimeInfo": {"provider": "antigravity", "model": "claude-sonnet-5-5-medium"}}'
+    )
+
+    inf_doc = proj / "inf.json"
+    inf_doc.write_text(
+        '{"provider": "antigravity", "lastStatus": "error", '
+        f'"lastError": {json.dumps(AGY_GPT)}, "updatedAt": {json.dumps(stamp)}, '
+        '"extra": Infinity, "runtimeInfo": {"provider": "antigravity", "model": "claude-sonnet-5-5-medium"}}'
+    )
+
+    for bad_path in (dup_status, nested_dup, dup_throttle, nan_doc, inf_doc):
+        assert paseo_refusals._read_json_regular(bad_path) == ("error", None)
+        assert paseo_refusals.paseo_note_evidence_gone(str(bad_path)) is False
+
+    assert scan_paseo_quota_refusals(now=now) == []
+    assert scan_antigravity_capacity(now=now) is None
+    assert scan_paseo_throttle(now=now) is None
