@@ -13,10 +13,12 @@ flip ``state`` and the derived account fields, visibly tagged.
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import sys
-from datetime import datetime, timedelta
+import tempfile
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -28,6 +30,23 @@ _UNIT_SECONDS = {"d": 86400.0, "h": 3600.0, "m": 60.0, "s": 1.0}
 _RESPEC = re.compile(r"(\d+(?:\.\d+)?)\s*([dhms])", re.IGNORECASE)
 
 
+def _validate_slug_part(value: Any, field: str) -> str:
+    """Validate a provider or pool_family used in note filenames."""
+    if not isinstance(value, str):
+        raise ValueError(f"invalid {field}: expected string")
+    if (
+        not value
+        or not value.strip()
+        or value.startswith(".")
+        or "/" in value
+        or "\\" in value
+        or ".." in value
+        or any(ord(ch) < 32 or ord(ch) == 127 for ch in value)
+    ):
+        raise ValueError(f"invalid {field}: {value!r}")
+    return value
+
+
 def notes_dir() -> Path:
     return snapshot_dir().parent / "agent-notes"
 
@@ -35,16 +54,27 @@ def notes_dir() -> Path:
 def parse_resets_in(text: str) -> timedelta:
     """`4h53m` / `90m` / `2h` / `1d2h` -> timedelta. Raises ValueError otherwise."""
     stripped = text.strip()
+    if not stripped:
+        raise ValueError(f"cannot parse duration {text!r} (use e.g. 4h53m, 90m, 2h)")
     total = 0.0
     pos = 0
     for match in _RESPEC.finditer(stripped):
         if match.start() != pos:
             raise ValueError(f"cannot parse duration {text!r} (use e.g. 4h53m, 90m, 2h)")
         pos = match.end()
-        total += float(match.group(1)) * _UNIT_SECONDS[match.group(2).lower()]
+        try:
+            amount = float(match.group(1))
+        except (ValueError, OverflowError) as exc:
+            raise ValueError(f"cannot parse duration {text!r} (use e.g. 4h53m, 90m, 2h)") from exc
+        total += amount * _UNIT_SECONDS[match.group(2).lower()]
     if pos != len(stripped):
         raise ValueError(f"cannot parse duration {text!r} (use e.g. 4h53m, 90m, 2h)")
-    return timedelta(seconds=total)
+    if not math.isfinite(total) or total <= 0:
+        raise ValueError(f"cannot parse duration {text!r} (use e.g. 4h53m, 90m, 2h)")
+    try:
+        return timedelta(seconds=total)
+    except (ValueError, OverflowError) as exc:
+        raise ValueError(f"cannot parse duration {text!r} (use e.g. 4h53m, 90m, 2h)") from exc
 
 
 def write_note(
@@ -59,15 +89,27 @@ def write_note(
     operator_action_required: bool = False,
     usable_now: bool | None = None,
 ) -> Path:
+    provider = _validate_slug_part(provider, "provider")
+    if pool_family is not None:
+        pool_family = _validate_slug_part(pool_family, "pool_family")
     directory = notes_dir()
+    slug = provider if not pool_family else f"{provider}-{pool_family}"
+    path = directory / f"{slug}.json"
+    if path.resolve(strict=False).parent != directory.resolve(strict=False):
+        raise ValueError(f"note path escapes notes directory: {slug!r}")
     directory.mkdir(parents=True, exist_ok=True)
     directory.chmod(0o700)
-    slug = provider if not pool_family else f"{provider}-{pool_family}"
+    resets_at_str: str | None = None
+    if resets_at is not None:
+        try:
+            resets_at_str = resets_at.astimezone().isoformat()
+        except (OSError, OverflowError, ValueError):
+            resets_at_str = resets_at.isoformat()
     payload: dict[str, Any] = {
         "schema_version": "1.0",
         "provider": provider,
         "pool_family": pool_family,
-        "resets_at": resets_at.astimezone().isoformat() if resets_at is not None else None,
+        "resets_at": resets_at_str,
         "reason": reason,
         "created_at": utcnow().isoformat(),
         "source": "agent-reported",
@@ -82,13 +124,27 @@ def write_note(
         payload["operator_action_required"] = True
     if usable_now is not None:
         payload["usable_now"] = usable_now
-    path = directory / f"{slug}.json"
-    tmp = directory / f".{slug}.tmp"
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as handle:
-        json.dump(payload, handle, indent=2, default=str)
-        handle.write("\n")
-    os.rename(tmp, path)
+    fd, tmp_name = tempfile.mkstemp(dir=directory, prefix=f".{slug}.", suffix=".tmp")
+    tmp = Path(tmp_name)
+    fd_owned = True
+    try:
+        os.fchmod(fd, 0o600)
+        handle = os.fdopen(fd, "w", encoding="utf-8")
+        fd_owned = False
+        with handle:
+            json.dump(payload, handle, indent=2, default=str, ensure_ascii=True)
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        if fd_owned:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        tmp.unlink(missing_ok=True)
+        raise
     return path
 
 
@@ -124,62 +180,86 @@ def load_active_notes(
     notes: list[dict[str, Any]] = []
     from aiuse.paseo_refusals import paseo_note_evidence_gone
 
-    if directory.is_dir():
-        for entry in sorted(directory.iterdir()):
-            if not entry.is_file() or entry.suffix.lower() != ".json":
+    try:
+        entries = sorted(directory.iterdir()) if directory.is_dir() else []
+    except OSError:
+        entries = []
+    for entry in entries:
+        if entry.suffix.lower() != ".json":
+            continue
+        try:
+            if not entry.is_file():
                 continue
-            try:
-                note = json.loads(entry.read_text(encoding="utf-8"))
-            except (json.JSONDecodeError, OSError):
-                continue
-            resets = parse_dt(note.get("resets_at"))
-            is_blocked = _is_non_resettable_block(note)
-            if resets is None and not is_blocked:
-                continue
-            if resets is not None and resets <= now:
+            note = json.loads(entry.read_text(encoding="utf-8", errors="replace"))
+        except (OSError, ValueError, RecursionError):
+            continue
+        if not isinstance(note, dict):
+            continue
+        resets = parse_dt(note.get("resets_at"))
+        is_blocked = _is_non_resettable_block(note)
+        if resets is None and not is_blocked:
+            continue
+        if resets is not None:
+            cmp_resets = resets
+            cmp_now = now
+            if cmp_resets.tzinfo is None and cmp_now.tzinfo is not None:
+                cmp_resets = cmp_resets.replace(tzinfo=timezone.utc)
+            elif cmp_resets.tzinfo is not None and cmp_now.tzinfo is None:
+                cmp_now = cmp_now.replace(tzinfo=timezone.utc)
+            if cmp_resets <= cmp_now:
                 if prune:
                     try:
                         entry.unlink()
                     except OSError:
                         pass
                 continue
-            # A refusal note whose evidence file no longer shows the refusal
-            # (the agent's next run succeeded — a fresh successful probe) is
-            # superseded: drop it even before its reset, so a recovered pool
-            # is not held out by yesterday's error (2026-11-12 goal: refusal
-            # beats the reading only until reset or probe).
-            evidence = note.get("evidence")
-            if prune and isinstance(evidence, str) and paseo_note_evidence_gone(evidence):
-                try:
-                    entry.unlink()
-                except OSError:
-                    pass
-                continue
-            notes.append(note)
+        # A refusal note whose evidence file no longer shows the refusal
+        # (the agent's next run succeeded — a fresh successful probe) is
+        # superseded: drop it even before its reset, so a recovered pool
+        # is not held out by yesterday's error (2026-11-12 goal: refusal
+        # beats the reading only until reset or probe).
+        evidence = note.get("evidence")
+        if prune and isinstance(evidence, str) and paseo_note_evidence_gone(evidence):
+            try:
+                entry.unlink()
+            except OSError:
+                pass
+            continue
+        notes.append(note)
     if discover_acp:
         from aiuse.paseo_refusals import scan_paseo_quota_refusals
         from aiuse.quota_refusals import scan_acp_quota_refusals
 
         known = {(str(n.get("provider") or ""), n.get("pool_family")) for n in notes}
         for refusal in [*scan_acp_quota_refusals(now=now), *scan_paseo_quota_refusals(now=now)]:
-            key = (str(refusal.get("provider") or ""), refusal.get("pool_family"))
+            if not isinstance(refusal, dict):
+                continue
+            provider = refusal.get("provider")
+            if not isinstance(provider, str) or not provider.strip():
+                continue
+            key = (provider, refusal.get("pool_family"))
             if key in known:
                 continue
             resets = parse_dt(refusal.get("resets_at"))
             is_blocked = _is_non_resettable_block(refusal)
             if resets is None and not is_blocked:
                 continue
-            write_note(
-                provider=str(refusal["provider"]),
-                pool_family=refusal.get("pool_family"),
-                resets_at=resets,
-                reason=str(refusal.get("reason") or "agent-reported quota refusal"),
-                evidence=refusal.get("evidence"),
-                state=refusal.get("state"),
-                refusal_kind=refusal.get("refusal_kind"),
-                operator_action_required=bool(refusal.get("operator_action_required")),
-                usable_now=refusal.get("usable_now"),
-            )
+            try:
+                write_note(
+                    provider=provider,
+                    pool_family=refusal.get("pool_family"),
+                    resets_at=resets,
+                    reason=str(refusal.get("reason") or "agent-reported quota refusal"),
+                    evidence=refusal.get("evidence"),
+                    state=refusal.get("state"),
+                    refusal_kind=refusal.get("refusal_kind"),
+                    operator_action_required=bool(refusal.get("operator_action_required")),
+                    usable_now=refusal.get("usable_now"),
+                )
+            except ValueError:
+                continue
+            except OSError:
+                pass
             notes.append(refusal)
             known.add(key)
     return notes
@@ -206,22 +286,26 @@ def run_note_exhausted(argv: list[str]) -> int:
     if args.resets_in:
         try:
             delta = parse_resets_in(args.resets_in)
-        except ValueError as exc:
+            resets_at = utcnow() + delta
+        except (ValueError, OverflowError) as exc:
             print(f"error: {exc}", file=sys.stderr)
             return 1
-        resets_at = utcnow() + delta
     else:
         resets_at = parse_dt(args.resets_at)
         if resets_at is None:
             print(f"error: cannot parse --resets-at {args.resets_at!r} as ISO datetime", file=sys.stderr)
             return 1
 
-    path = write_note(
-        provider=args.provider,
-        pool_family=args.family,
-        resets_at=resets_at,
-        reason=args.reason,
-    )
+    try:
+        path = write_note(
+            provider=args.provider,
+            pool_family=args.family,
+            resets_at=resets_at,
+            reason=args.reason,
+        )
+    except (ValueError, OSError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
     print(
         f"noted: {args.provider}{'/' + args.family if args.family else ''} exhausted until "
         f"{format_clock(resets_at, date=True)} ({path})",
