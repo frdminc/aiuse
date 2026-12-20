@@ -61,6 +61,19 @@ account (an account only native reports keeps its row), and the cross-check
 compares only rows whose labels match case-insensitively; an account one source
 lacks is noted as unavailable, not as a disagreement.
 
+A key whose Cline user has no ClinePass plan gets HTTP 404 with
+`"error": "no plan history found for user"`, even when that user had a plan
+until its last renewal. The native row says `ClinePass: no active plan on this
+account (HTTP 404)`. aiuse then reads `GET /api/v1/users/me` for each configured
+key, only when some account has no plan. When two labels belong to the same
+Cline user, the row adds `same Cline user as <label> (one of these keys is
+wrong)`. User ids are compared, never printed.
+
+2026-12-20 on mac: the `djbclark` plan lapsed at its 2026-12-16 renewal.
+`CLINE_PASS_KEY_2_TE` in mac's `sudo-secretspec` store held a second key of
+that same user instead of the `t-e` user's key that vps-hub holds. Both rows
+showed a bare `HTTP 404`.
+
 ## Live check (2026-11-21)
 
 An idle account (t-e, 0% on all windows) answered a chat completion with HTTP

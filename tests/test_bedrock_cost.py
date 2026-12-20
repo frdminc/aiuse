@@ -273,6 +273,23 @@ def test_access_denied_never_switches_to_broker(monkeypatch):
     assert calls[0][0][0] == "/tools/aws"
 
 
+@pytest.mark.parametrize(
+    ("stderr", "hint"),
+    [
+        # aws-cli 2.39 `aws login` (2026-12-20 on mac: shown as a bare "exit 255").
+        ("\naws: [ERROR]: Your session has expired. Please reauthenticate using 'aws login'.\n", "run `aws login`"),
+        ("Error when retrieving token from sso: Token has expired and refresh failed", "run `aws sso login`"),
+    ],
+)
+def test_expired_session_names_the_login_command_and_keeps_the_account(monkeypatch, stderr, hint):
+    c, calls = _credential_client(monkeypatch, [(255, "", stderr)])
+    with pytest.raises(CollectorError, match="Bedrock AWS billing unavailable") as err:
+        c.account_id()
+    assert hint in str(err.value)
+    # An expired session is not an absence of credentials: no switch to the broker.
+    assert len(calls) == 1 and calls[0][0][0] == "/tools/aws"
+
+
 def test_timeout_never_switches_to_broker(monkeypatch):
     import subprocess
 

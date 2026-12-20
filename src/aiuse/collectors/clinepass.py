@@ -5,6 +5,11 @@ unlabelled key (``AIUSE_CLINE_API_KEY``, else ``sudo-secretspec get
 CLINE_API_KEY``). Each configured account is fetched separately and reported
 as its own row labelled with the account's ``label``; one account's failure
 becomes an error row for that label instead of aborting the others.
+
+A key whose Cline user has no ClinePass plan gets HTTP 404 ("no plan history
+found for user"). That row says so instead of a bare 404, and when two
+configured labels turn out to be the same Cline user the row names the other
+label, since one of those keys then belongs to the wrong account.
 """
 
 from __future__ import annotations
@@ -24,6 +29,8 @@ from aiuse.secretspec import resolve_manifest_path
 from .base import CollectorError
 
 _API_URL = "https://api.cline.bot/api/v1/users/me/plan/usage-limits"
+_USER_URL = "https://api.cline.bot/api/v1/users/me"
+_NO_PLAN = "ClinePass: no active plan on this account (HTTP 404)"
 _ENV_VAR = "AIUSE_CLINE_API_KEY"
 _SECRET_NAME = "CLINE_API_KEY"
 _TIMEOUT = 10.0
@@ -68,7 +75,8 @@ def collect_clinepass(
     env = os.environ if environ is None else environ
     configured = parse_accounts(accounts)
     if configured:
-        return [_collect_account(spec, env, timeout) for spec in configured]
+        results = [_collect_account(spec, env, timeout) for spec in configured]
+        return _name_shared_users(results, timeout)
 
     if not str(env.get(_ENV_VAR) or "").strip() and shutil.which("sudo-secretspec") is None:
         # Unconfigured: neither AIUSE_CLINE_API_KEY nor sudo-secretspec is
@@ -110,8 +118,8 @@ def collect_clinepass(
     ]
 
 
-def _collect_account(spec: ClinePassAccount, env: Mapping[str, str], timeout: float) -> AccountUsage:
-    """One labelled account; every failure is an error row for that label."""
+def _collect_account(spec: ClinePassAccount, env: Mapping[str, str], timeout: float) -> tuple[AccountUsage, str | None]:
+    """One labelled account and the key it used; every failure is an error row for that label."""
 
     def error_row(message: str) -> AccountUsage:
         return AccountUsage(
@@ -123,20 +131,20 @@ def _collect_account(spec: ClinePassAccount, env: Mapping[str, str], timeout: fl
         )
 
     if not spec.env and not spec.secret:
-        return error_row(f"ClinePass account {spec.label} has no env or secret configured")
+        return error_row(f"ClinePass account {spec.label} has no env or secret configured"), None
     api_key, key_error = _resolve_api_key(env, timeout, env_vars=spec.env, secret=spec.secret, plain_secretspec=True)
     if not api_key:
-        return error_row(key_error or "ClinePass API key unavailable")
+        return error_row(key_error or "ClinePass API key unavailable"), None
     try:
         windows = _fetch_windows(api_key, timeout)
     except CollectorError as exc:
-        return error_row(str(exc))
+        return error_row(str(exc)), api_key
     except (ValueError, TypeError, AttributeError) as exc:
         # A malformed limit (e.g. percentUsed "N/A") must not abort the other accounts.
-        return error_row(f"ClinePass API returned unparsable limits ({exc.__class__.__name__})")
+        return error_row(f"ClinePass API returned unparsable limits ({exc.__class__.__name__})"), api_key
     if not windows:
-        return error_row("ClinePass API returned no valid limits")
-    return AccountUsage(
+        return error_row("ClinePass API returned no valid limits"), api_key
+    row = AccountUsage(
         source="clinepass",
         provider="clinepass",
         account=spec.label,
@@ -144,6 +152,44 @@ def _collect_account(spec: ClinePassAccount, env: Mapping[str, str], timeout: fl
         windows=windows,
         notes=["Live data fetched directly from ClinePass API."],
     )
+    return row, api_key
+
+
+def _name_shared_users(results: list[tuple[AccountUsage, str | None]], timeout: float) -> list[AccountUsage]:
+    """Rows, with each no-plan row naming any other label that is the same Cline user.
+
+    Costs one ``/users/me`` request per keyed account, and only when some
+    account has no plan. A failed lookup leaves the rows as they were.
+    """
+    rows = [row for row, _key in results]
+    if not any(row.error == _NO_PLAN for row in rows):
+        return rows
+    user_ids = {row.account: _user_id(key, timeout) for row, key in results if key}
+    for row in rows:
+        own = user_ids.get(row.account)
+        if row.error != _NO_PLAN or own is None:
+            continue
+        same = [label for label, uid in user_ids.items() if uid == own and label != row.account]
+        if same:
+            others = ", ".join(str(label) for label in same)
+            row.error = f"{_NO_PLAN}; same Cline user as {others} (one of these keys is wrong)"
+    return rows
+
+
+def _user_id(api_key: str, timeout: float) -> str | None:
+    """The Cline user id behind a key, or None. Never raises, never logs the key."""
+    try:
+        response = requests.get(
+            _USER_URL,
+            timeout=timeout,
+            headers={"Authorization": f"Bearer {api_key}", "Accept": "application/json"},
+        )
+        response.raise_for_status()
+        data = response.json().get("data")
+    except (requests.RequestException, ValueError, AttributeError):
+        return None
+    uid = data.get("id") if isinstance(data, dict) else None
+    return str(uid) if uid else None
 
 
 def _fetch_windows(api_key: str, timeout: float) -> list[QuotaWindow]:
@@ -161,6 +207,8 @@ def _fetch_windows(api_key: str, timeout: float) -> list[QuotaWindow]:
         data = response.json()
     except requests.HTTPError as exc:
         status = exc.response.status_code if exc.response is not None else "unknown"
+        if status == 404 and _says_no_plan(exc.response):
+            raise CollectorError(_NO_PLAN) from exc
         raise CollectorError(f"ClinePass API returned HTTP {status}") from exc
     except requests.RequestException as exc:
         raise CollectorError(f"ClinePass API request failed: {exc.__class__.__name__}") from exc
@@ -195,6 +243,16 @@ def _fetch_windows(api_key: str, timeout: float) -> list[QuotaWindow]:
             )
         )
     return windows
+
+
+def _says_no_plan(response: Any) -> bool:
+    """True when a 404 body is Cline's "no plan history found for user"."""
+    try:
+        body = response.json()
+    except (ValueError, AttributeError):
+        return False
+    error = body.get("error") if isinstance(body, dict) else None
+    return isinstance(error, str) and "no plan" in error.casefold()
 
 
 _CLINEPASS_WINDOWS: dict[str, tuple[str, int]] = {

@@ -305,6 +305,85 @@ def test_malformed_limits_for_one_account_do_not_abort_the_others(monkeypatch: p
     assert not any(value in _all_text(rows) for value in _SECRET_VALUES)
 
 
+class _JsonResponse:
+    def __init__(self, status: int, body: dict[str, Any]) -> None:
+        self.status_code = status
+        self.body = body
+
+    def raise_for_status(self) -> None:
+        if self.status_code >= 400:
+            raise requests.HTTPError(response=self)
+
+    def json(self) -> dict[str, Any]:
+        return self.body
+
+
+_NO_PLAN_BODY = {"data": None, "error": "no plan history found for user", "success": False}
+_LIMITS_BODY = {"success": True, "data": {"limits": [{"type": "weekly", "percentUsed": 20}]}}
+
+
+def _three_accounts(monkeypatch: pytest.MonkeyPatch, users: dict[str, str], no_plan: set[str]) -> list[str]:
+    """Keys sk-a/sk-b/sk-c for labels a/b/c; ``users`` maps key to Cline user id."""
+    calls: list[str] = []
+
+    def fake_get(url: str, *, headers: dict[str, str], timeout: float) -> _JsonResponse:
+        key = headers["Authorization"].removeprefix("Bearer ")
+        calls.append(url.rsplit("/v1/", 1)[1])
+        if url.endswith("/users/me"):
+            return _JsonResponse(200, {"success": True, "data": {"id": users[key]}})
+        return _JsonResponse(404, _NO_PLAN_BODY) if key in no_plan else _JsonResponse(200, _LIMITS_BODY)
+
+    monkeypatch.setattr(clinepass.shutil, "which", lambda _name: None)
+    monkeypatch.setattr(clinepass.requests, "get", fake_get)
+    return calls
+
+
+_THREE = [{"label": label, "env": f"KEY_{label.upper()}"} for label in ("a", "b", "c")]
+_THREE_ENV = {"KEY_A": "sk-a", "KEY_B": "sk-b", "KEY_C": "sk-c"}
+
+
+def test_no_plan_404_is_named_and_names_the_shared_user(monkeypatch: pytest.MonkeyPatch) -> None:
+    # 2026-12-20 on mac: label a's plan lapsed, and label b's key was a second key
+    # of the same Cline user, so both got "no plan history found" as a bare HTTP 404.
+    calls = _three_accounts(monkeypatch, {"sk-a": "u1", "sk-b": "u1", "sk-c": "u2"}, no_plan={"sk-a", "sk-b"})
+
+    a, b, c = clinepass.collect_clinepass(environ=_THREE_ENV, accounts=_THREE)
+
+    assert a.error is not None and a.error.startswith("ClinePass: no active plan on this account")
+    assert "same Cline user as b" in a.error
+    assert b.error is not None and "same Cline user as a" in b.error and "keys is wrong" in b.error
+    assert c.error is None and c.windows
+    assert calls.count("users/me") == 3
+    assert not any(key in _all_text([a, b, c]) for key in _THREE_ENV.values())
+
+
+def test_no_plan_without_a_shared_user_only_says_no_plan(monkeypatch: pytest.MonkeyPatch) -> None:
+    _three_accounts(monkeypatch, {"sk-a": "u1", "sk-b": "u2", "sk-c": "u3"}, no_plan={"sk-a"})
+
+    a, b, c = clinepass.collect_clinepass(environ=_THREE_ENV, accounts=_THREE)
+
+    assert a.error == clinepass._NO_PLAN
+    assert b.windows and c.windows
+
+
+def test_user_lookup_only_runs_when_an_account_has_no_plan(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls = _three_accounts(monkeypatch, {}, no_plan=set())
+
+    rows = clinepass.collect_clinepass(environ=_THREE_ENV, accounts=_THREE)
+
+    assert all(row.windows for row in rows)
+    assert "users/me" not in calls
+
+
+def test_other_404_bodies_stay_a_plain_http_404(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(clinepass.shutil, "which", lambda _name: None)
+    monkeypatch.setattr(clinepass.requests, "get", lambda *_a, **_k: _JsonResponse(404, {"error": "route not found"}))
+
+    (row,) = clinepass.collect_clinepass(environ=_THREE_ENV, accounts=_THREE[:1])
+
+    assert row.error == "ClinePass API returned HTTP 404"
+
+
 def test_missing_key_for_one_account_keeps_the_other(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(clinepass.shutil, "which", lambda _name: None)
     monkeypatch.setattr(clinepass.requests, "get", lambda *_a, **_k: _Response())

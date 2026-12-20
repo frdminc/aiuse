@@ -33,6 +33,13 @@ managed machine, `sudo-secretspec run` can inject the existing
 `CODEXBAR_AWS_ACCESS_KEY_ID` and `CODEXBAR_AWS_SECRET_ACCESS_KEY` into the AWS
 child process. Secret values are never command arguments or output. aiuse
 does not install the CLI, authenticate a profile, or access a keychain.
+An expired `aws login` or SSO session has no AWS error code in its message, so
+the row names the login command to run instead of a bare exit status: `aws
+login`, or `aws sso login` for SSO (2026-12-20: shown as `exit 255` before).
+An expired session is not missing credentials, so
+it never switches to the `sudo-secretspec` broker and its account. The
+identity check runs before the six-hour gate, so the next collect after a
+login reads again.
 The collector source remains `codexbar` so existing source pins keep working;
 the native billing breakdown is identified by `bedrock_billing`.
 

@@ -109,7 +109,15 @@ class BedrockCostClient:
             # AWS errors may include request headers or credential diagnostics;
             # expose the category only, never the raw child output.
             category = re.search(r"\((\w+)\)", proc.stderr or "")
-            detail = category.group(1) if category else f"exit {proc.returncode}"
+            if category:
+                detail = category.group(1)
+            elif "session has expired" in diagnostic and "aws login" in diagnostic:
+                # aws-cli 2.3x `aws login` sessions say this without an error code.
+                detail = "AWS login session expired; run `aws login`"
+            elif "sso" in diagnostic and ("expired" in diagnostic or "refresh failed" in diagnostic):
+                detail = "AWS SSO session expired; run `aws sso login`"
+            else:
+                detail = f"exit {proc.returncode}"
             raise CollectorError(f"Bedrock AWS billing unavailable ({detail})")
         try:
             result = json.loads(proc.stdout)
