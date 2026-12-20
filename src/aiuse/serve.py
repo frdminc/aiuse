@@ -17,7 +17,13 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
-from aiuse.analysis.history import history_insights, load_recent_snapshots, save_snapshot, should_persist_snapshots
+from aiuse.analysis.history import (
+    history_insights,
+    load_latest_snapshot,
+    load_recent_snapshots,
+    save_snapshot,
+    should_persist_snapshots,
+)
 from aiuse.analysis.local_runtimes import maybe_local_runtime_alerts
 from aiuse.analysis.suggest import pick_suggestion, suggestion_to_dict
 from aiuse.analysis.use_or_lose import analyze_use_or_lose
@@ -305,14 +311,24 @@ class _ServeState:
         self._reload_error = None
 
     def _from_disk_if_fresh(self) -> dict[str, Any] | None:
-        rows = load_recent_snapshots(retention_days=90, max_count=1)
-        if not rows:
-            return None
-        row = rows[0]
-        if not _disk_row_age_ok(row, self.max_age_seconds):
-            return None
-        if not snapshot_matches_policy(row, self.config):
-            return None
+        def usable(candidate: dict[str, Any] | None) -> bool:
+            return (
+                isinstance(candidate, dict)
+                and isinstance(candidate.get("accounts"), list)
+                and candidate.get("complete", True) is True
+                and "partial_providers" not in candidate
+                and _disk_row_age_ok(candidate, self.max_age_seconds)
+                and snapshot_matches_policy(candidate, self.config)
+            )
+
+        row = load_latest_snapshot()
+        if not usable(row):
+            rows = load_recent_snapshots(retention_days=90, max_count=1)
+            candidate = rows[0] if rows else None
+            if not usable(candidate):
+                return None
+            row = candidate
+        assert row is not None
         return _payload_from_disk_row(row, config=self.config)
 
     def _collect_live(self) -> dict[str, Any]:
