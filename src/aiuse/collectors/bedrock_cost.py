@@ -37,12 +37,28 @@ _MANAGED_EXEC = (
 )
 
 
+_MAX_TIMEOUT = 3600.0
+
+
+def _safe_timeout(timeout: object, default: float = 45.0) -> float:
+    """Return a positive finite timeout in seconds capped at _MAX_TIMEOUT."""
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
+        return default
+    try:
+        value = float(timeout)
+    except OverflowError:
+        return default
+    if not math.isfinite(value) or value <= 0:
+        return default
+    return min(value, _MAX_TIMEOUT)
+
+
 class BedrockCostClient:
     """Bounded AWS CLI reads using existing AWS authentication, never installing it."""
 
     def __init__(self, *, timeout: float = 45, env: Mapping[str, str] | None = None) -> None:
         self.env = dict(os.environ if env is None else env)
-        self.deadline = time.monotonic() + timeout
+        self.deadline = time.monotonic() + _safe_timeout(timeout)
         aws = shutil.which("aws", path=self.env.get("PATH"))
         if aws is None:
             raise CollectorError("Bedrock billing requires the AWS CLI")
@@ -82,11 +98,12 @@ class BedrockCostClient:
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
+                errors="replace",
                 timeout=remaining,
                 check=False,
                 start_new_session=True,
             )
-        except (OSError, subprocess.SubprocessError) as exc:
+        except (OSError, subprocess.SubprocessError, ValueError, OverflowError) as exc:
             raise CollectorError(f"Bedrock AWS CLI failed ({type(exc).__name__})") from exc
         if proc.returncode:
             diagnostic = (proc.stderr or "").casefold()
@@ -121,7 +138,7 @@ class BedrockCostClient:
             raise CollectorError(f"Bedrock AWS billing unavailable ({detail})")
         try:
             result = json.loads(proc.stdout)
-        except ValueError as exc:
+        except (ValueError, RecursionError) as exc:
             raise CollectorError("Bedrock AWS CLI returned invalid JSON") from exc
         if not isinstance(result, dict):
             raise CollectorError("Bedrock AWS CLI returned a non-object")
@@ -137,7 +154,11 @@ class BedrockCostClient:
         return self._account
 
     def fetch(self, *, now: datetime | None = None) -> list[dict[str, Any]]:
-        moment = (now or datetime.now(UTC)).astimezone(UTC)
+        try:
+            moment = (now or datetime.now(UTC)).astimezone(UTC)
+            end = (moment.date() + timedelta(days=1)).isoformat()
+        except OverflowError as exc:
+            raise CollectorError("Bedrock billing date out of range") from exc
         account = self.account_id()
         # Total billed so far, not month-to-date: Cost Explorer's monthly
         # history reaches back 13 whole months before the current one (an
@@ -145,7 +166,6 @@ class BedrockCostClient:
         # still count when the current month has no records yet.
         months = moment.year * 12 + moment.month - 1 - _HISTORY_MONTHS
         start = f"{months // 12:04d}-{months % 12 + 1:02d}-01"
-        end = (moment.date() + timedelta(days=1)).isoformat()
         args = [
             "ce",
             "get-cost-and-usage",
@@ -182,21 +202,31 @@ class BedrockCostClient:
                     first = period_span.get("Start") if isinstance(period_span, dict) else None
                     if isinstance(first, str) and (since is None or first[:7] < since):
                         since = first[:7]
-                    keys = group.get("Keys") if isinstance(group, dict) else None
+                    if not isinstance(group, dict):
+                        raise CollectorError("Bedrock billing group malformed")
+                    keys = group.get("Keys")
                     if not isinstance(keys, list) or len(keys) != 2:
                         raise CollectorError("Bedrock billing group malformed")
+                    metrics = group.get("Metrics")
+                    metric = metrics.get("UnblendedCost") if isinstance(metrics, dict) else None
+                    if not isinstance(metric, dict):
+                        raise CollectorError("Bedrock billing amount malformed")
+                    raw_amount = metric.get("Amount")
+                    if raw_amount is None or isinstance(raw_amount, bool):
+                        raise CollectorError("Bedrock billing amount malformed")
                     try:
-                        metric = group["Metrics"]["UnblendedCost"]
-                        amount = float(metric["Amount"])
-                        if metric["Unit"] != "USD" or not math.isfinite(amount):
+                        amount = float(raw_amount)
+                        if metric.get("Unit") != "USD" or not math.isfinite(amount):
                             raise ValueError
-                    except (KeyError, TypeError, ValueError) as exc:
+                    except (KeyError, TypeError, ValueError, OverflowError) as exc:
                         raise CollectorError("Bedrock billing amount malformed") from exc
                     net += amount
                     if str(keys[1]).casefold() in {"credit", "refund"}:
                         credits += amount
                     else:
                         gross += amount
+                    if not (math.isfinite(net) and math.isfinite(credits) and math.isfinite(gross)):
+                        raise CollectorError("Bedrock billing amount malformed")
             token = result.get("NextPageToken")
             if not token:
                 break
@@ -212,6 +242,9 @@ class BedrockCostClient:
             # Cost Explorer lags by up to a day and answers an empty window
             # with an Amount of "0". No record is not a measurement of $0.00.
             raise CollectorError(f"Bedrock billing data unavailable (no AWS cost records since {start[:7]})")
+        gross = 0.0 if gross == 0.0 else gross
+        credits = 0.0 if credits == 0.0 else credits
+        net = 0.0 if net == 0.0 else net
         metadata = {
             "scope": "aws_account",
             "account_id": account,

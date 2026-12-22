@@ -1,4 +1,7 @@
-from datetime import UTC, datetime, timedelta
+import math
+import subprocess
+import sys
+from datetime import UTC, datetime, timedelta, timezone
 
 import pytest
 
@@ -343,3 +346,197 @@ def test_bedrock_only_cache_is_not_relabelled_as_account_total(tmp_path):
     )
     assert cached[0]["usage"]["bedrockBilling"]["scope"] == "aws_account"
     assert cached[0]["usage"]["providerCost"]["used"] == 16.89
+
+
+@pytest.mark.parametrize(
+    "bad_timeout",
+    [True, False, float("nan"), float("inf"), float("-inf"), 10**400, -(10**400), "bad", 0, -5],
+)
+def test_client_sanitizes_invalid_timeout(monkeypatch, bad_timeout):
+    monkeypatch.setattr("aiuse.collectors.bedrock_cost.shutil.which", lambda *a, **k: "/usr/bin/aws")
+    captured = {}
+
+    def run(argv, **kwargs):
+        captured.update(kwargs)
+        return subprocess.CompletedProcess(argv, 0, '{"Account":"828035973072"}', "")
+
+    monkeypatch.setattr("aiuse.collectors.bedrock_cost.subprocess.run", run)
+    c = BedrockCostClient(timeout=bad_timeout, env={})
+    assert c.account_id() == ACCOUNT
+    assert captured["errors"] == "replace"
+    assert math.isfinite(captured["timeout"])
+    assert 40.0 < captured["timeout"] <= 45.0
+
+
+@pytest.mark.parametrize("huge_timeout", [5_000_000.0, 9_300_000_000.0, 1e308, 3600.1])
+def test_client_caps_excessive_finite_timeout(monkeypatch, huge_timeout):
+    monkeypatch.setattr("aiuse.collectors.bedrock_cost.shutil.which", lambda *a, **k: "/usr/bin/aws")
+    captured = {}
+
+    def run(argv, **kwargs):
+        captured.update(kwargs)
+        return subprocess.CompletedProcess(argv, 0, '{"Account":"828035973072"}', "")
+
+    monkeypatch.setattr("aiuse.collectors.bedrock_cost.subprocess.run", run)
+    c = BedrockCostClient(timeout=huge_timeout, env={})
+    assert c.account_id() == ACCOUNT
+    assert math.isfinite(captured["timeout"])
+    assert 3590.0 < captured["timeout"] <= 3600.0
+
+
+@pytest.mark.parametrize("valid_timeout", [45, 3600.0])
+def test_client_preserves_valid_timeout(monkeypatch, valid_timeout):
+    monkeypatch.setattr("aiuse.collectors.bedrock_cost.shutil.which", lambda *a, **k: "/usr/bin/aws")
+    captured = {}
+
+    def run(argv, **kwargs):
+        captured.update(kwargs)
+        return subprocess.CompletedProcess(argv, 0, '{"Account":"828035973072"}', "")
+
+    monkeypatch.setattr("aiuse.collectors.bedrock_cost.subprocess.run", run)
+    c = BedrockCostClient(timeout=valid_timeout, env={})
+    assert c.account_id() == ACCOUNT
+    assert math.isfinite(captured["timeout"])
+    assert valid_timeout - 5.0 < captured["timeout"] <= valid_timeout
+
+
+def test_run_handles_invalid_utf8_subprocess_output(monkeypatch):
+    monkeypatch.setattr("aiuse.collectors.bedrock_cost.shutil.which", lambda *a, **k: "/usr/bin/aws")
+    c = BedrockCostClient(env={})
+    c.prefix = [
+        sys.executable,
+        "-c",
+        (
+            "import sys; "
+            "sys.stdout.buffer.write(b'\\xff\\xfe'); "
+            "sys.stderr.buffer.write(b'\\xff\\xfe (AccessDeniedException)'); "
+            "sys.exit(1)"
+        ),
+    ]
+    with pytest.raises(CollectorError, match="AccessDeniedException"):
+        c._run(["sts", "get-caller-identity"])
+
+    c.prefix = [
+        sys.executable,
+        "-c",
+        "import sys; sys.stdout.buffer.write(b'\\xff\\xfe')",
+    ]
+    with pytest.raises(CollectorError, match="invalid JSON"):
+        c._run(["sts", "get-caller-identity"])
+
+
+def test_run_wraps_subprocess_value_error(monkeypatch):
+    monkeypatch.setattr("aiuse.collectors.bedrock_cost.shutil.which", lambda *a, **k: "/usr/bin/aws")
+    c = BedrockCostClient(env={})
+
+    def fail(argv, **kwargs):
+        raise ValueError("embedded null byte")
+
+    monkeypatch.setattr("aiuse.collectors.bedrock_cost.subprocess.run", fail)
+    with pytest.raises(CollectorError, match="ValueError"):
+        c.account_id()
+
+
+def test_run_wraps_subprocess_overflow_error(monkeypatch):
+    monkeypatch.setattr("aiuse.collectors.bedrock_cost.shutil.which", lambda *a, **k: "/usr/bin/aws")
+    c = BedrockCostClient(env={})
+
+    def fail(argv, **kwargs):
+        raise OverflowError("timeout is too large")
+
+    monkeypatch.setattr("aiuse.collectors.bedrock_cost.subprocess.run", fail)
+    with pytest.raises(CollectorError, match="OverflowError"):
+        c.account_id()
+
+
+def test_run_handles_deeply_nested_json(monkeypatch):
+    monkeypatch.setattr("aiuse.collectors.bedrock_cost.shutil.which", lambda *a, **k: "/usr/bin/aws")
+    c = BedrockCostClient(env={})
+    deep = "[" * 5000 + "]" * 5000
+    monkeypatch.setattr(
+        "aiuse.collectors.bedrock_cost.subprocess.run",
+        lambda argv, **kwargs: subprocess.CompletedProcess(argv, 0, deep, ""),
+    )
+    with pytest.raises(CollectorError, match="invalid JSON|non-object"):
+        c.account_id()
+
+
+def test_run_handles_json_recursion_error(monkeypatch):
+    monkeypatch.setattr("aiuse.collectors.bedrock_cost.shutil.which", lambda *a, **k: "/usr/bin/aws")
+    c = BedrockCostClient(env={})
+    monkeypatch.setattr(
+        "aiuse.collectors.bedrock_cost.subprocess.run",
+        lambda argv, **kwargs: subprocess.CompletedProcess(argv, 0, "{}", ""),
+    )
+
+    def boom(_text):
+        raise RecursionError("maximum recursion depth exceeded")
+
+    monkeypatch.setattr("aiuse.collectors.bedrock_cost.json.loads", boom)
+    with pytest.raises(CollectorError, match="invalid JSON"):
+        c.account_id()
+
+
+@pytest.mark.parametrize(
+    "group",
+    [
+        "not-a-dict",
+        {"Keys": ["Amazon Bedrock", "Usage"], "Metrics": "bad"},
+        {"Keys": ["Amazon Bedrock", "Usage"], "Metrics": {"UnblendedCost": "bad"}},
+        {"Keys": ["Amazon Bedrock", "Usage"], "Metrics": {"UnblendedCost": {"Amount": True, "Unit": "USD"}}},
+        {"Keys": ["Amazon Bedrock", "Usage"], "Metrics": {"UnblendedCost": {"Amount": False, "Unit": "USD"}}},
+        {"Keys": ["Amazon Bedrock", "Usage"], "Metrics": {"UnblendedCost": {"Amount": 10**400, "Unit": "USD"}}},
+        {"Keys": ["Amazon Bedrock", "Usage"], "Metrics": {"UnblendedCost": {"Amount": "NaN", "Unit": "USD"}}},
+        {"Keys": ["Amazon Bedrock", "Usage"], "Metrics": {"UnblendedCost": {"Amount": "Infinity", "Unit": "USD"}}},
+        {"Keys": ["Amazon Bedrock", "Usage"], "Metrics": {"UnblendedCost": {"Amount": "-Infinity", "Unit": "USD"}}},
+    ],
+)
+def test_fetch_rejects_malformed_groups_and_amounts(monkeypatch, group):
+    page = {
+        "ResultsByTime": [
+            {
+                "TimePeriod": {"Start": "2026-10-01", "End": "2026-10-28"},
+                "Groups": [group],
+                "Estimated": True,
+            }
+        ]
+    }
+    c, _ = _client(monkeypatch, [page])
+    with pytest.raises(CollectorError, match="malformed"):
+        c.fetch(now=NOW)
+
+
+def test_fetch_rejects_sum_overflow(monkeypatch):
+    c, _ = _client(
+        monkeypatch,
+        [_page(("Amazon Bedrock", "Usage", 1e308), ("AWS Cost Explorer", "Usage", 1e308))],
+    )
+    with pytest.raises(CollectorError, match="malformed"):
+        c.fetch(now=NOW)
+
+
+def test_fetch_normalizes_negative_zero(monkeypatch):
+    c, _ = _client(
+        monkeypatch,
+        [_page(("Amazon Bedrock", "Usage", "-0.0"), ("Amazon Bedrock", "Credit", "-0.0"))],
+    )
+    row = c.fetch(now=NOW)[0]
+    metadata = row["usage"]["bedrockBilling"]
+    assert row["usage"]["loginMethod"] == "Spend: $0.00"
+    assert math.copysign(1.0, metadata["gross_usd"]) == 1.0
+    assert math.copysign(1.0, metadata["credits_usd"]) == 1.0
+    assert math.copysign(1.0, metadata["net_usd"]) == 1.0
+
+
+@pytest.mark.parametrize(
+    "extreme_now",
+    [
+        datetime(9999, 12, 31, tzinfo=UTC),
+        datetime(1, 1, 1, 0, tzinfo=timezone(timedelta(hours=1))),
+    ],
+)
+def test_fetch_handles_out_of_range_dates(monkeypatch, extreme_now):
+    c, calls = _client(monkeypatch, [])
+    with pytest.raises(CollectorError, match="date out of range"):
+        c.fetch(now=extreme_now)
+    assert calls == []
