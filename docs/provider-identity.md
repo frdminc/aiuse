@@ -46,12 +46,12 @@ keyed `gemini:5h` and therefore never matched.
 A provider can come from a sibling vendor's row instead of its own collector.
 It is still its own canonical id, never an alias of the parent:
 
-| Canonical id | Display (`POOL`) | CLI binary | Derived from                                                 | Board `SCOPE` / pool key                                     |
-| ------------ | ---------------- | ---------- | ------------------------------------------------------------ | ------------------------------------------------------------ |
-| `omp`        | `claude-api`     | `—`        | CodexBar Claude Platform (`claudeplatform`) / Admin API cost | `—` / `omp_claude`                                           |
-| `pi`         | `openai-api`     | `pi`       | Verified OpenAI API console grant / organization Costs API   | `—` / `pi_codex_api`                                         |
-| `codex`      | `openai`         | `codex`    | OpenAI Codex subscription (`chatgpt` / `codex` OAuth)        | `codex` / `—`; API credits `openai-api` / `codex_openai_api` |
-| `bedrock`    | `bedrock`        | —          | AWS Cost Explorer total account spend (not CodexBar's row)   | no clock; `↑ $` PAYG                                         |
+| Canonical id | Display (`POOL`) | CLI binary | Derived from                                                 | Board `SCOPE` / pool key                                      |
+| ------------ | ---------------- | ---------- | ------------------------------------------------------------ | ------------------------------------------------------------- |
+| `omp`        | `claude-api`     | `—`        | CodexBar Claude Platform (`claudeplatform`) / Admin API cost | `—` / `omp_claude`                                            |
+| `pi`         | `openai-api`     | `pi`       | Verified OpenAI API console grant / organization Costs API   | `api-spend` / `pi_codex_api`                                  |
+| `codex`      | `openai`         | `codex`    | OpenAI Codex subscription (`chatgpt` / `codex` OAuth)        | `codex` / `—`; API credits `api-balance` / `codex_openai_api` |
+| `bedrock`    | `bedrock`        | —          | AWS Cost Explorer total account spend (not CodexBar's row)   | no clock; `↑ $` PAYG                                          |
 
 `omp` (displayed as `claude-api`) is Anthropic's API credits / cloud-session grant; it is not a Claude plan window, so it
 must not be folded into `claude`. (`omp_agent_db` is deprecated and disabled by default.) Details:
@@ -69,6 +69,12 @@ balance is surfaced as its own window (label `OpenAI API credits`, pool family `
 prepaid credits that gate API-only models (gpt-6.1-sol / gpt-6-astra). That balance reads exhausted at
 `$0`/negative and unknown when unmeasurable or when no limit is reported, so routing must fail closed on it
 instead of borrowing the subscription window's headroom.
+
+In the usage table, `_pair_openai_funding()` (`src/aiuse/report.py`) applies a display-only transform to the two OpenAI
+API wallet meters: it replaces `ACCT=CodexBar` (case-insensitive) with `—` on `api-spend` rows. When exactly one
+`api-balance` row and one `api-spend` row are present, it moves `api-balance` under `POOL=openai-api` right below
+`api-spend` and appends `same funds as api-spend` / `same funds as api-balance` to each row's note or tail note.
+Underlying JSON machine IDs (`provider`, `vendor`, `pool_id`, `pool_family`, and `window_id`) remain unchanged.
 
 ## Window identity across collectors
 
