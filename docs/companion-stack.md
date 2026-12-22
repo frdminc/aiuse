@@ -47,6 +47,33 @@ Stdout is a **single line**, suitable for shell prompts and status bars:
 Does not start a menu-bar app. Uses the same collectors and exit codes as a
 normal collect run (0 / 1 / 2).
 
+## In-terminal board (`aiuse watch`)
+
+Opt-in full-screen alternate-screen monitor (Rich `Live(screen=True)`). Compose
+with CodexBar or another Layer 1 menubar for ambient single-provider %; use
+`aiuse watch` when you want the full multi-provider ranking board in a terminal.
+See [`watch-mode.md`](watch-mode.md) for architecture, snapshot reuse, and
+throttling details.
+
+Flags:
+
+- `-i` / `--interval SECONDS` — refresh cadence (seconds, or `90s` / `10m` / `1h`; default `10m` / `600s`; hard floor `5s`, warns below `30s` unless `--once`).
+- `--once` — collect (or reuse a fresh snapshot within the interval) and print one frame, then exit.
+- `--all-providers` — **operator-only**: screen-only sweep of every provider (ignores `[disabled_services]`, `[hidden_pools]`, `analysis.excluded_pools`, hidden ceiling rows, and collector disable flags; deprecated collectors keep their configured state; `openai_cost` is forced off; nothing written to snapshots, ledger, or sampler state). AI agents and automation must not run it without explicit permission.
+- `-q` / `--quiet` — suppress the footer meta block (collection time, build version, account/alert counts, collector errors, and optional uninstalled tools) inside the board.
+- `--no-color` — disable ANSI colors in the board (also honors `NO_COLOR`).
+- `-t` / `--timeout SECONDS` — positive subprocess timeout override in seconds for external tools (default `45s`; also set in `config.toml` `[timeouts]`).
+
+Interactive keys (shown in the top bar as `q/esc quit · u now · a all`):
+
+- `q` / `Esc` (also `Q`, `Ctrl-C`) — stop any in-flight collection, restore the terminal, and exit `0`.
+- `u` (or `U`) — refresh now, passing `max_age=0` to bypass fresh-cache snapshot reuse (runs through the normal pipeline and persists when snapshot persistence is enabled; screen-only when launched with `--all-providers`).
+- `a` (or `A`) — **operator-only**: toggle a screen-only all-providers sweep (`persist=False`, nothing written to disk; header shows `ALL · hidden+total · screen only` until toggled back or replaced by the next regular frame).
+
+Manual keys (`u` / `a`) never overlap another collect (`a` queues behind an
+in-flight refresh), share a 2-minute minimum cooldown, and deny `u` within `90s`
+of an `a` sweep with a short board note.
+
 ## What not to expect from `aiuse`
 
 - No Swift/macOS menu-bar binary (`status` is a **pull** one-liner, not a widget)
@@ -73,6 +100,7 @@ normal collect run (0 / 1 / 2).
 | `aiuse suggest`        | Single burn winner; JSON field in [`json-contract.md`](json-contract.md) |
 | `aiuse serve`          | Loopback HTTP [`agent-api.md`](agent-api.md)                             |
 | `aiuse --full` History | [`history-learning.md`](history-learning.md)                             |
+| `aiuse watch`          | Full-screen pull-refresh board [`watch-mode.md`](watch-mode.md)          |
 
 ## Related
 
