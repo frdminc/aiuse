@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import http.cookiejar
 import json
+import math
 import os
 import re
 import shutil
@@ -225,7 +226,7 @@ def _read_raw_cache_entries(now: datetime) -> list[dict[str, Any]]:
     """Non-expired raw entries currently stored in the cache file."""
     try:
         data = json.loads(cache_path().read_text("utf-8"))
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return []
     if not isinstance(data, dict) or data.get("schema_version") != _CACHE_SCHEMA:
         return []
@@ -285,13 +286,21 @@ def _write_cache(
     try:
         target.parent.mkdir(parents=True, exist_ok=True)
         fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=target.parent)
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        try:
+            handle = os.fdopen(fd, "w", encoding="utf-8")
+        except BaseException:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            raise
+        with handle:
             json.dump(payload, handle, indent=2)
             handle.write("\n")
         os.chmod(tmp_name, 0o600)
         os.replace(tmp_name, target)
         tmp_name = None
-    except OSError:
+    except (OSError, ValueError):
         return []
     finally:
         if tmp_name is not None:
@@ -312,11 +321,30 @@ def _parse_time(value: Any) -> datetime | None:
     return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
 
 
+def _safe_max_age_days(max_age_days: Any) -> float:
+    """Return a finite cache max-age in days (``<= 0`` disables staleness), else the default."""
+    if isinstance(max_age_days, bool) or not isinstance(max_age_days, (int, float)):
+        return _DEFAULT_CACHE_MAX_AGE_DAYS
+    try:
+        value = float(max_age_days)
+    except OverflowError:
+        return _DEFAULT_CACHE_MAX_AGE_DAYS
+    if not math.isfinite(value):
+        return _DEFAULT_CACHE_MAX_AGE_DAYS
+    if value <= 0.0:
+        return 0.0
+    try:
+        timedelta(days=value)
+    except OverflowError:
+        return _DEFAULT_CACHE_MAX_AGE_DAYS
+    return value
+
+
 def _cached_accounts(now: datetime, max_age_days: float) -> list[AccountUsage]:
     """Cached credit rows: not yet expired, ``collected_at`` as originally read."""
     try:
         data = json.loads(cache_path().read_text("utf-8"))
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return []
     if not isinstance(data, dict) or data.get("schema_version") != _CACHE_SCHEMA:
         return []
@@ -324,7 +352,9 @@ def _cached_accounts(now: datetime, max_age_days: float) -> list[AccountUsage]:
     written = _parse_time(data.get("written_at"))
     if not isinstance(entries, list) or written is None:
         return []
-    file_stale = max_age_days > 0 and now - written > timedelta(days=max_age_days)
+    safe_days = _safe_max_age_days(max_age_days)
+    max_age = timedelta(days=safe_days) if safe_days > 0 else None
+    file_stale = max_age is not None and now - written > max_age
     rows: list[AccountUsage] = []
     for entry in entries:
         if not isinstance(entry, dict):
@@ -336,10 +366,10 @@ def _cached_accounts(now: datetime, max_age_days: float) -> list[AccountUsage]:
         if expires is not None and expires <= now:
             continue
         collected = _parse_time(entry.get("collected_at")) or written
-        entry_stale = file_stale or (max_age_days > 0 and now - collected > timedelta(days=max_age_days))
+        entry_stale = file_stale or (max_age is not None and now - collected > max_age)
         when = collected.date().isoformat()
         if entry_stale:
-            note = f"Stale cache from {when} (older than {max_age_days:g} days); {_UPDATE_HINT}."
+            note = f"Stale cache from {when} (older than {safe_days:g} days); {_UPDATE_HINT}."
         else:
             note = f"Cached from {when}; {_UPDATE_HINT}."
         row = _account_from_cache(entry, email, expires, collected)
@@ -453,7 +483,13 @@ def _expiry_date(value: Any) -> datetime | None:
 def _money_number(value: Any) -> float | None:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    return float(value)
+    try:
+        number = float(value)
+    except OverflowError:
+        return None
+    if not math.isfinite(number):
+        return None
+    return 0.0 if number == 0.0 else number
 
 
 def _gcloud_account() -> str | None:
@@ -726,16 +762,33 @@ def _opener(session: Any) -> urllib.request.OpenerDirector:
     return urllib.request.build_opener(urllib.request.HTTPCookieProcessor(session))
 
 
+_MAX_TIMEOUT = 3600.0
+
+
+def _safe_timeout(timeout: Any, default: float = 30.0) -> float:
+    """Return a positive finite timeout in seconds capped at ``_MAX_TIMEOUT``."""
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
+        return default
+    try:
+        value = float(timeout)
+    except OverflowError:
+        return default
+    if not math.isfinite(value) or value <= 0.0:
+        return default
+    return min(value, _MAX_TIMEOUT)
+
+
 def _get(url: str, session: Any, *, timeout: float) -> str | None:
     request = urllib.request.Request(url, headers={"Accept": "text/html", "User-Agent": _USER_AGENT})
+    safe_timeout = _safe_timeout(timeout)
     try:
-        with _opener(session).open(request, timeout=timeout) as response:  # nosec B310  # nosemgrep
+        with _opener(session).open(request, timeout=safe_timeout) as response:  # nosec B310  # nosemgrep
             if response.status != 200:
                 return None
             return response.read().decode("utf-8", "replace")
     except urllib.error.HTTPError:
         return None
-    except (urllib.error.URLError, TimeoutError, OSError):
+    except (urllib.error.URLError, TimeoutError, OSError, OverflowError):
         return None
 
 
@@ -754,12 +807,13 @@ def _post_benefits(index: int, token: str, session: Any, *, timeout: float) -> s
             "Content-Type": "application/x-www-form-urlencoded",
         },
     )
+    safe_timeout = _safe_timeout(timeout)
     try:
-        with _opener(session).open(request, timeout=timeout) as response:  # nosec B310  # nosemgrep
+        with _opener(session).open(request, timeout=safe_timeout) as response:  # nosec B310  # nosemgrep
             if response.status != 200:
                 return None
             return response.read().decode("utf-8", "replace")
-    except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, OSError):
+    except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, OSError, OverflowError):
         return None
 
 
@@ -769,7 +823,7 @@ def _page_value(html: str, key: str) -> str | None:
             continue
         try:
             value = json.loads(literal)
-        except json.JSONDecodeError:
+        except (ValueError, RecursionError):
             return None
         return value if isinstance(value, str) and value else None
     return None
@@ -791,7 +845,7 @@ def _rpc_payload(body: str) -> Any:
             continue
         try:
             chunk = json.loads(line)
-        except json.JSONDecodeError:
+        except (ValueError, RecursionError):
             continue
         if not isinstance(chunk, list):
             continue
@@ -805,7 +859,7 @@ def _rpc_payload(body: str) -> Any:
             ):
                 try:
                     return json.loads(entry[2])
-                except json.JSONDecodeError:
+                except (ValueError, RecursionError):
                     return None
     return None
 
@@ -837,6 +891,16 @@ def _account_from_credit(email: str, credit: list[Any], now: datetime) -> Accoun
     return _credit_account(email, granted[0], granted[1], max(0.0, remaining[1]), expires, now)
 
 
+def _finite_number(value: float, fallback: float = 0.0) -> float:
+    try:
+        number = float(value)
+    except OverflowError:
+        return fallback
+    if not math.isfinite(number):
+        return fallback
+    return 0.0 if number == 0.0 else number
+
+
 def _credit_account(
     email: str,
     currency: str,
@@ -845,21 +909,40 @@ def _credit_account(
     expires: datetime | None,
     collected_at: datetime,
 ) -> AccountUsage:
+    safe_granted = _finite_number(granted_amount)
+    balance = _finite_number(left)
     notes = ["Google Developer Program monthly Gen AI & Cloud credit."]
     if currency != "USD":
         notes.append(f"Grant currency is {currency}; shown as reported, not converted.")
-    description = f"${left:.2f} of ${granted_amount:.2f} left"
+    description = f"${balance:.2f} of ${safe_granted:.2f} left"
     if expires is not None:
         description += f" · Expires {expires.date().isoformat()}"
-    used = (granted_amount - left) / granted_amount * 100.0
+    if safe_granted <= 0.0:
+        used = 0.0
+        remaining = 0.0
+    else:
+        try:
+            raw_used = (safe_granted - balance) / safe_granted * 100.0
+        except (OverflowError, ZeroDivisionError):
+            raw_used = 100.0 if balance < 0.0 else 0.0
+        if not math.isfinite(raw_used):
+            raw_used = 100.0 if balance < 0.0 else 0.0
+        used = max(0.0, raw_used)
+        try:
+            raw_remaining = 100.0 - used
+        except OverflowError:
+            raw_remaining = 0.0
+        remaining = max(0.0, raw_remaining) if math.isfinite(raw_remaining) else 0.0
+    used = 0.0 if used == 0.0 else used
+    remaining = 0.0 if remaining == 0.0 else remaining
     window = QuotaWindow(
         label="Cloud credits",
         window_id="cloud-credits",
         used_percent=used,
-        remaining_percent=max(0.0, 100.0 - used),
+        remaining_percent=remaining,
         resets_at=expires,
         reset_description=description,
-        refill_capacity=granted_amount,
+        refill_capacity=safe_granted,
         refill_capacity_unit="usd",
         raw={"currency": currency},
     )
@@ -871,7 +954,7 @@ def _credit_account(
         billing_kind=BillingKind.PREPAID_BALANCE,
         expires_at=expires,
         windows=[window],
-        balance_usd=left,
+        balance_usd=balance,
         notes=notes,
         collected_at=collected_at,
     )
@@ -887,11 +970,20 @@ def _money(value: Any) -> tuple[str, float] | None:
     nanos = value[2] if len(value) > 2 and value[2] is not None else 0
     if not isinstance(units, int) or isinstance(units, bool) or not isinstance(nanos, int) or isinstance(nanos, bool):
         return None
-    return currency, units + nanos / 1e9
+    try:
+        amount = float(units) + float(nanos) / 1e9
+    except OverflowError:
+        return None
+    if not math.isfinite(amount):
+        return None
+    return currency, 0.0 if amount == 0.0 else amount
 
 
 def _unix_date(value: Any) -> datetime | None:
     seconds = value[0] if isinstance(value, list) and value else None
     if not isinstance(seconds, int) or isinstance(seconds, bool) or seconds <= 0:
         return None
-    return datetime.fromtimestamp(seconds, tz=timezone.utc)
+    try:
+        return datetime.fromtimestamp(seconds, tz=timezone.utc)
+    except (OverflowError, OSError, ValueError):
+        return None

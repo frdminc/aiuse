@@ -899,3 +899,250 @@ def test_psidts_age_diagnostics_report_stale_dbsc_without_leaking_values(tmp_pat
     assert "cookie set 1 ('Profile 5', stale@example.com)" in text
     assert "Chrome DBSC likely stale" in text
     assert not any(secret in text for secret in ("SECRETDBVALUE", "SECRETSID", "SECRETTS"))
+
+
+# --- numeric, JSON, timeout, and cache hardening ----------------------------
+
+
+def test_unix_date_rejects_overflow_and_bool():
+    from aiuse.collectors.google_developer import _unix_date
+
+    assert _unix_date([10**20]) is None
+    assert _unix_date([10**400]) is None
+    assert _unix_date([True]) is None
+    assert _unix_date([1_700_000_000]) == datetime(2023, 11, 14, 22, 13, 20, tzinfo=timezone.utc)
+
+
+def test_money_rejects_overflow_and_normalizes_negative_zero():
+    import math
+
+    from aiuse.collectors.google_developer import _money
+
+    assert _money(["USD", 10**400, 0]) is None
+    assert _money(["USD", 0, 10**400]) is None
+    zero = _money(["USD", 0, 0])
+    assert zero == ("USD", 0.0)
+    assert math.copysign(1.0, zero[1]) == 1.0
+    cancelled = _money(["USD", 1, -1_000_000_000])
+    assert cancelled == ("USD", 0.0)
+    assert math.copysign(1.0, cancelled[1]) == 1.0
+
+
+def test_credit_account_normalizes_zero_and_guards_huge_values():
+    import math
+
+    from aiuse.collectors.google_developer import _credit_account
+
+    full = _credit_account("a@example.com", "USD", 100.0, 100.0, None, _NOW)
+    assert full.windows[0].used_percent == 0.0
+    assert math.copysign(1.0, full.windows[0].used_percent) == 1.0
+    assert full.windows[0].remaining_percent == 100.0
+
+    neg_zero = _credit_account("a@example.com", "USD", 100.0, -0.0, None, _NOW)
+    assert neg_zero.balance_usd == 0.0
+    assert math.copysign(1.0, neg_zero.balance_usd) == 1.0
+    assert neg_zero.windows[0].remaining_percent == 0.0
+    assert math.copysign(1.0, neg_zero.windows[0].remaining_percent) == 1.0
+
+    for granted, left in (
+        (1e308, -1e308),
+        (1e-308, 1e308),
+        (10**400, 10**400),
+        (float("inf"), float("nan")),
+    ):
+        row = _credit_account("a@example.com", "USD", granted, left, None, _NOW)
+        assert row.balance_usd is not None and math.isfinite(row.balance_usd)
+        assert row.windows[0].refill_capacity is not None and math.isfinite(row.windows[0].refill_capacity)
+        assert math.isfinite(row.windows[0].used_percent)
+        assert math.isfinite(row.windows[0].remaining_percent)
+
+
+def test_page_value_and_rpc_payload_catch_recursion_and_large_int_errors(monkeypatch):
+    import aiuse.collectors.google_developer as collector
+
+    big_int = "9" * 4500
+    assert collector._rpc_payload(f"[{big_int}]") is None
+    inner_body = json.dumps([["wrb.fr", "Ro0AYc", f"[{big_int}]"]])
+    assert collector._rpc_payload(inner_body) is None
+
+    def raise_recursion(*args, **kwargs):
+        raise RecursionError("deeply nested")
+
+    monkeypatch.setattr(collector.json, "loads", raise_recursion)
+    assert collector._page_value('"SNlM0e":"tok"', "SNlM0e") is None
+    assert collector._rpc_payload('[["wrb.fr","Ro0AYc","[]"]]') is None
+
+    real_loads = json.loads
+    calls = 0
+
+    def fail_inner(text, *args, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise RecursionError("deeply nested inner")
+        return real_loads(text, *args, **kwargs)
+
+    monkeypatch.setattr(collector.json, "loads", fail_inner)
+    assert collector._rpc_payload('[["wrb.fr","Ro0AYc","[]"]]') is None
+
+    def raise_int_limit(*args, **kwargs):
+        raise ValueError("Exceeds the limit (4300 digits) for integer string conversion")
+
+    monkeypatch.setattr(collector.json, "loads", raise_int_limit)
+    assert collector._page_value('"SNlM0e":"tok"', "SNlM0e") is None
+
+
+def test_get_and_post_benefits_sanitize_invalid_timeouts(monkeypatch):
+    import aiuse.collectors.google_developer as collector
+
+    seen: list[float] = []
+
+    class _FakeResponse:
+        status = 200
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self) -> bytes:
+            return b"ok"
+
+    class _FakeOpener:
+        def open(self, request, timeout):
+            seen.append(timeout)
+            return _FakeResponse()
+
+    monkeypatch.setattr(collector, "_opener", lambda session: _FakeOpener())
+
+    bad_timeouts = [float("nan"), float("inf"), float("-inf"), 10**400, True, False, 0, -5]
+    for bad in bad_timeouts:
+        seen.clear()
+        assert collector._get("https://me.developers.google.com/benefits", object(), timeout=bad) == "ok"
+        assert collector._post_benefits(0, "tok", object(), timeout=bad) == "ok"
+        assert seen == [30.0, 30.0]
+
+    seen.clear()
+    assert collector._get("https://me.developers.google.com/benefits", object(), timeout=12.5) == "ok"
+    assert collector._post_benefits(0, "tok", object(), timeout=12.5) == "ok"
+    assert seen == [12.5, 12.5]
+
+
+def test_get_and_post_benefits_cap_excessive_and_preserve_valid_timeouts(monkeypatch):
+    import aiuse.collectors.google_developer as collector
+
+    seen: list[float] = []
+
+    class _FakeResponse:
+        status = 200
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self) -> bytes:
+            return b"ok"
+
+    class _FakeOpener:
+        def open(self, request, timeout):
+            seen.append(timeout)
+            return _FakeResponse()
+
+    monkeypatch.setattr(collector, "_opener", lambda session: _FakeOpener())
+
+    for huge in (3600.1, 9_300_000_000.0, 1e308):
+        assert collector._safe_timeout(huge) == 3600.0
+        seen.clear()
+        assert collector._get("https://me.developers.google.com/benefits", object(), timeout=huge) == "ok"
+        assert collector._post_benefits(0, "tok", object(), timeout=huge) == "ok"
+        assert seen == [3600.0, 3600.0]
+
+    for valid in (3600.0, 45):
+        expected = float(valid)
+        assert collector._safe_timeout(valid) == expected
+        seen.clear()
+        assert collector._get("https://me.developers.google.com/benefits", object(), timeout=valid) == "ok"
+        assert collector._post_benefits(0, "tok", object(), timeout=valid) == "ok"
+        assert seen == [expected, expected]
+
+
+def test_get_and_post_benefits_handle_overflow_error(monkeypatch):
+    import aiuse.collectors.google_developer as collector
+
+    class _OverflowOpener:
+        def open(self, request, timeout):
+            raise OverflowError("timestamp out of range for platform time_t")
+
+    monkeypatch.setattr(collector, "_opener", lambda session: _OverflowOpener())
+
+    assert collector._get("https://me.developers.google.com/benefits", object(), timeout=30.0) is None
+    assert collector._post_benefits(0, "tok", object(), timeout=30.0) is None
+
+
+def test_cached_accounts_sanitizes_max_age_and_catches_recursion_and_overflow(monkeypatch):
+    import aiuse.collectors.google_developer as collector
+
+    _live_chrome(monkeypatch, collector)
+    collector.collect_google_developer()
+    _rewrite_cache(collector, written_at=(utcnow() - timedelta(days=9)).isoformat())
+    now = utcnow()
+
+    for bad in (float("nan"), float("inf"), float("-inf"), 10**400, 1e10, True):
+        rows = collector._cached_accounts(now, bad)
+        assert len(rows) == 1
+        assert any("older than 7 days" in note for note in rows[0].notes)
+
+    no_expiry = collector._cached_accounts(now, 0)
+    assert len(no_expiry) == 1
+    assert not any("Stale cache" in note for note in no_expiry[0].notes)
+
+    # Huge numeric fields in a corrupted cache file do not crash decoding.
+    path = collector.cache_path()
+    path.write_text(
+        json.dumps(
+            {
+                "schema_version": collector._CACHE_SCHEMA,
+                "written_at": now.isoformat(),
+                "accounts": [{"email": "big@example.com", "balance_usd": 10**400, "granted": 100}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    rows = collector._cached_accounts(now, 7.0)
+    assert len(rows) == 1 and rows[0].account == "big@example.com" and rows[0].balance_usd is None
+
+    def raise_recursion(*args, **kwargs):
+        raise RecursionError("deeply nested cache")
+
+    monkeypatch.setattr(collector.json, "loads", raise_recursion)
+    assert collector._cached_accounts(now, 7.0) == []
+    assert collector._read_raw_cache_entries(now) == []
+
+
+def test_write_cache_closes_fd_and_removes_tmp_on_fdopen_failure(monkeypatch):
+    import os
+
+    import aiuse.collectors.google_developer as collector
+
+    closed: list[int] = []
+    real_close = os.close
+
+    def track_close(fd: int) -> None:
+        closed.append(fd)
+        real_close(fd)
+
+    def fail_fdopen(fd: int, *args, **kwargs):
+        raise OSError("fdopen failed")
+
+    monkeypatch.setattr(collector.os, "fdopen", fail_fdopen)
+    monkeypatch.setattr(collector.os, "close", track_close)
+
+    account = _account_from_credit("djbclark@gmail.com", _credit(100, 87), _NOW)
+    assert account is not None
+    assert collector._write_cache([account], _NOW) == []
+    assert len(closed) == 1
+    path = collector.cache_path()
+    assert not list(path.parent.glob(f".{path.name}.*.tmp"))
