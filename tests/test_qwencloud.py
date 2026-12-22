@@ -1,6 +1,12 @@
+import math
+
+import pytest
+
 from aiuse.collectors.qwencloud import (
     _billing_limit,
     _coding_plan_account,
+    _finite_float,
+    _payg_account,
     _token_plan_account,
     collect_qwencloud,
 )
@@ -168,3 +174,153 @@ def test_billing_limit_parse(monkeypatch):
         lambda argv, **_kwargs: {"status": "active", "limitAmount": "5.00", "currency": "USD"},
     )
     assert _billing_limit(0.1) == (5.0, "USD")
+
+
+@pytest.mark.parametrize(
+    "bad_value",
+    [None, True, False, float("nan"), float("inf"), float("-inf"), "NaN", "inf", "-inf", 10**400, "9" * 5000],
+)
+def test_finite_float_rejects_invalid_and_non_finite_values(bad_value):
+    assert _finite_float(bad_value) is None
+
+
+def test_finite_float_normalizes_negative_zero():
+    for value in (-0.0, "-0.0"):
+        result = _finite_float(value)
+        assert result == 0.0
+        assert math.copysign(1.0, result) == 1.0
+
+
+@pytest.mark.parametrize("bad_used_pct", [float("nan"), float("inf"), float("-inf"), True, False, -5.0, 10**400])
+def test_coding_plan_rejects_bad_used_pct_and_falls_back_or_drops(bad_used_pct):
+    account = _coding_plan_account(
+        {
+            "subscribed": True,
+            "windows": {
+                "per_5h": {"used_pct": bad_used_pct, "remaining": 300, "total": 600},
+                "weekly": {"used_pct": bad_used_pct},
+            },
+        }
+    )
+    assert account is not None
+    assert [w.label for w in account.windows] == ["qwen 5-hour"]
+    assert account.windows[0].used_percent == 50.0
+    assert account.windows[0].remaining_percent == 50.0
+
+
+def test_coding_plan_large_finite_ratio_and_non_finite_total():
+    account = _coding_plan_account(
+        {
+            "subscribed": True,
+            "windows": {
+                "per_5h": {"remaining": -1e308, "total": 1e308},
+                "weekly": {"remaining": 5e307, "total": 1e308},
+                "monthly": {"used_pct": 25.0, "total": float("inf")},
+            },
+        }
+    )
+    assert account is not None
+    by_label = {w.label: w for w in account.windows}
+    assert by_label["qwen 5-hour"].used_percent == 200.0
+    assert math.isfinite(by_label["qwen 5-hour"].used_percent)
+    assert by_label["qwen 5-hour"].remaining_percent == 0.0
+    assert by_label["qwen weekly"].used_percent == 50.0
+    assert by_label["qwen weekly"].remaining_percent == 50.0
+    assert by_label["qwen monthly"].used_percent == 25.0
+    assert by_label["qwen monthly"].refill_capacity is None
+
+    dropped = _coding_plan_account({"subscribed": True, "windows": {"per_5h": {"remaining": -1e308, "total": 1.0}}})
+    assert dropped is not None
+    assert dropped.windows == []
+
+
+@pytest.mark.parametrize("bad_value", [float("nan"), float("inf"), float("-inf"), 10**400])
+def test_token_plan_rejects_non_finite_fields(bad_value):
+    account = _token_plan_account(
+        {
+            "subscribed": True,
+            "totalCredits": bad_value,
+            "remainingCredits": bad_value,
+            "usedPct": bad_value,
+        }
+    )
+    assert account is not None
+    assert account.credits_remaining is None
+    assert account.windows == []
+
+
+def test_token_plan_negative_zero_negative_used_pct_and_large_values():
+    neg_zero = _token_plan_account({"subscribed": True, "totalCredits": 100, "remainingCredits": -0.0, "usedPct": -0.0})
+    assert neg_zero is not None
+    assert neg_zero.credits_remaining == 0.0
+    assert math.copysign(1.0, neg_zero.credits_remaining) == 1.0
+    assert neg_zero.windows[0].used_percent == 0.0
+    assert math.copysign(1.0, neg_zero.windows[0].used_percent) == 1.0
+    assert neg_zero.windows[0].remaining_percent == 100.0
+
+    neg_pct = _token_plan_account({"subscribed": True, "totalCredits": 100, "remainingCredits": 40, "usedPct": -10.0})
+    assert neg_pct is not None
+    assert neg_pct.windows[0].used_percent == 60.0
+    assert neg_pct.windows[0].remaining_percent == 40.0
+
+    neg_pct_no_rem = _token_plan_account({"subscribed": True, "totalCredits": 100, "usedPct": -10.0})
+    assert neg_pct_no_rem is not None
+    assert neg_pct_no_rem.windows[0].used_percent is None
+    assert neg_pct_no_rem.windows[0].remaining_percent is None
+
+    large = _token_plan_account({"subscribed": True, "totalCredits": 1e308, "remainingCredits": -1e308})
+    assert large is not None
+    assert large.windows[0].used_percent == 200.0
+    assert math.isfinite(large.windows[0].used_percent)
+    assert large.windows[0].remaining_percent == 0.0
+
+
+@pytest.mark.parametrize("bad_amount", [float("nan"), float("inf"), float("-inf"), 10**400, "9" * 5000, True, False])
+def test_billing_limit_rejects_non_finite_and_bool(monkeypatch, bad_amount):
+    monkeypatch.setattr(
+        "aiuse.collectors.qwencloud.run_json",
+        lambda argv, **_kwargs: {"status": "active", "limitAmount": bad_amount, "currency": "USD"},
+    )
+    assert _billing_limit(0.1) is None
+
+
+@pytest.mark.parametrize("bad_cost", [float("nan"), float("inf"), float("-inf"), 10**400, -0.01, True, False])
+def test_payg_account_rejects_bad_cost(monkeypatch, bad_cost):
+    monkeypatch.setattr(
+        "aiuse.collectors.qwencloud.run_json",
+        lambda argv, **_kwargs: {"status": "active", "limitAmount": "10.00", "currency": "USD"},
+    )
+    assert _payg_account({"total": {"cost": bad_cost}}, timeout=0.1) is None
+
+
+def test_payg_account_ratio_overflow_and_large_finite_values(monkeypatch):
+    monkeypatch.setattr(
+        "aiuse.collectors.qwencloud.run_json",
+        lambda argv, **_kwargs: {"status": "active", "limitAmount": 1e307, "currency": "USD"},
+    )
+    equal_large = _payg_account({"total": {"cost": 1e307}}, timeout=0.1)
+    assert equal_large is not None
+    assert equal_large.usage_credits is not None
+    assert equal_large.usage_credits.used_percent == 100.0
+    assert equal_large.usage_credits.remaining == 0.0
+    assert math.copysign(1.0, equal_large.usage_credits.remaining) == 1.0
+
+    monkeypatch.setattr(
+        "aiuse.collectors.qwencloud.run_json",
+        lambda argv, **_kwargs: {"status": "active", "limitAmount": 1e-10, "currency": "USD"},
+    )
+    overflowed = _payg_account({"total": {"cost": 1e308}}, timeout=0.1)
+    assert overflowed is not None
+    assert overflowed.usage_credits is not None
+    assert overflowed.usage_credits.used_percent is None
+    assert overflowed.usage_credits.remaining == 0.0
+
+    monkeypatch.setattr(
+        "aiuse.collectors.qwencloud.run_json",
+        lambda argv, **_kwargs: {"status": "active", "limitAmount": 10.0, "currency": "USD"},
+    )
+    overage = _payg_account({"total": {"cost": 15.0}}, timeout=0.1)
+    assert overage is not None
+    assert overage.usage_credits is not None
+    assert overage.usage_credits.used_percent == 150.0
+    assert overage.usage_credits.remaining == 0.0
