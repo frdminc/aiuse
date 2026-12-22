@@ -6,20 +6,24 @@ grouping see [`index.md`](index.md).
 
 - `README.md` — Project overview: install, usage, CLI flags, config, output format. **Read when:** First, for "what does this tool do / how do I run it."
 - `AGENTS.md` (repo root) — Agent orientation, doc map, persistence policy, **active priorities**. **Read when:** First, for "where is everything / what next."
+- `docs/current-status.md` — Long-form project status moved out of `AGENTS.md` (schema notes through 1.8, collectors, rate-gate latch, watch/live-collect rules). **Read when:** Checking detailed current status or updating the status summary.
 - `docs/handoffs/` — Per-session Tier 2 handoffs (DAG-linked front matter). **Newest file is the resume point.** **Read when:** First stop after this file when resuming.
 - `docs/ralph-orchestrator-phase1-pilot.md` — PRD for the parked ralph-orchestrator Phase 1 pilot (beads `aiuse-juk`). **Read when:** When resuming the ralph/judge.sh pilot.
 - `docs/handoff.md` — Archive: one accreting file, releases 2.1.16–3.0.12. Superseded by `docs/handoffs/`. **Read when:** Per-release forensics (workflow run IDs, tap SHAs) not recorded anywhere else.
 - `docs/fix-implementation-plan.md` — Review-derived task list (Steps 1–32 + Phase 7 optional 33–35). **1–32 and 34 done.** **Read when:** Historical scope / remaining optional steps only.
+- `docs/quota-algorithm-audit-2026-08-01.md` — Self-contained audit and phased implementation plan (issues #19–#22) for cross-vendor quota semantics, with verified vendor quota structures and pacing/scoring audit appendices. **Read when:** Checking the rationale behind pace/pool-semantics fixes or verifying historical audit findings.
 - `docs/json-contract.md` — Stable `aiuse --json` fields and exit codes for scripts. **Read when:** Cron / automation consumers.
 - `docs/data-corrections.md` — Using the recorded `aiuse_version` (schema 1.7) to find, discount or recompute data a buggy build collected. **Read when:** A release is found to have collected wrongly, or you need to know which build produced a snapshot.
 - `docs/acp-usage.md` — ACP context-window fill from existing acp-run logs, `aiuse usage-sources`, and `[usage_sources]` pins. **Read when:** Context tokens vs plan quota, or which source can speak for a vendor when its TUI is down.
 - `docs/provider-identity.md` — Canonical provider id vs config key; window identity across collectors. **Read when:** Any change touching provider names, history keys, or display.
+- `docs/taxonomy-migration-plan.md` — Plan migrating `aiuse` from TUI-centric display to the 4-axis taxonomy (Vendor × Pool, Model/Sublimit, Effort, Context Window); Phase 2 shipped (`Schema 1.6` / `POOL` / `SCOPE`), Phases 3–4 pending. **Read when:** Separating billing pools from client harnesses/transports or working on taxonomy Phases 3–4.
 - `docs/companion-stack.md` — Ambient menu-bar tools + `aiuse status` / `prompt` one-liner. **Read when:** Shell prompt / status bar integration.
 - `docs/agent-api.md` — Loopback HTTP for agents (`aiuse serve`). **Read when:** Agent/MCP-style consumers without full MCP yet.
 - `docs/scheduling.md` — macOS LaunchAgent hourly (`persist_snapshots`). **Read when:** Installing scheduled collection.
 - `docs/attribution.md` — Token ledgers (tokscale, LiteLLM), adaptive sampling (`aiuse sample`), `aiuse attribute`. **Read when:** Asking which client spent a quota window; changing sampling cadence.
 - `docs/history-learning.md` — Snapshot persist vs `learn_from_history`; `--full` history line. **Read when:** Enabling / debugging history insights.
 - `docs/collector-concurrency.md` — How collectors run in parallel and timeout (45s; CodexBar opencodego 60s; cswap, caam and openusage_sh 90s). **Read when:** Perf / hang questions.
+- `docs/tokscale-per-provider-investigation.md` — Investigation (Step 32) showing `tokscale usage` lacks `--provider` fan-out, so `aiuse` keeps a single call with the shared 45s timeout. **Read when:** Considering per-provider tokscale isolation or checking upstream `tokscale` limitations.
 - `completions/` — bash/zsh completion scripts. **Read when:** Shell UX.
 - `https://github.com/frdminc/aiuse/issues/1` — Tracks consuming cswap#170 last-good JSON (Step 33). **Read when:** When #170 merges or when checking upstream status.
 - `docs/codexbar-debugging.md` — CodexBar file log (Debug > Logging, levels incl. Trace), log categories, Debug-screen sections, the silent widget-snapshot failure. **Read when:** A CodexBar row or widget file is stale or wrong.
@@ -33,9 +37,19 @@ grouping see [`index.md`](index.md).
 - `docs/paseo.md` — Paseo daemon usage (`paseo usage ls --json`) as a second source behind the direct collectors. **Read when:** a paseo row is missing, or cursor/omp/muse entries from the daemon should stay unmapped.
 - `docs/cursor-quota.md` — Cursor total/auto/third-party/on-demand/grok-bot vs CodexBar slots. **Read when:** When Cursor % or CONSERVE disagrees with the Cursor usage UI.
 - `docs/copilot-quota.md` — GitHub Copilot: monthly premium interactions vs reactive 7-day / session token limits. **Read when:** Copilot % or lockout windows disagree with expectations.
+- `docs/copilot-value-2026-10.md` — Historical Copilot Pro+ value check (2026-10-21): three-cycle burn analysis from `aiuse` snapshots and downgrade recommendation to Pro. **Read when:** Reviewing Copilot plan sizing or historical burn analysis.
 - `docs/googledeveloper-quota.md` — Google Developer Program and Cloud Billing welcome credits; Chrome access (extra, macOS privacy); CodexBar fallback. **Read when:** a Google Developer row or its expiry countdown is missing.
 - `docs/qwencloud-quota.md` — QwenCloud + sibling Alibaba Cloud (Bailian) plans via `qwencloud` / `bl` CLIs. **Read when:** Qwen/alibaba rows missing; qwencloud / bl CLI auth setup.
 - `docs/antigravity-pools.md` — Antigravity Gemini vs Claude/GPT independent pools (score + ladder rows). **Read when:** When Antigravity is listed only once or pools look merged.
+- `docs/bedrock-quota.md` — Overall AWS account total spend via AWS CLI and Cost Explorer (`bedrock` / `bedrock_billing`), 13-month lookback, zero-record `UNKNOWN` handling, and 6-hour query throttle. **Read when:** AWS/Bedrock total spend is missing, throttled, or showing `UNKNOWN`.
+- `docs/clinepass-quota.md` — ClinePass nested 5-hour/weekly/monthly subscription windows (shared allotment, rolling `resetsAt` handling, idle 0% classification, multi-account rows). **Read when:** ClinePass % looks wrong, idle plans look unknown, or multiple ClinePass accounts collide.
+- `docs/devin-quota.md` — Devin Free/Pro/Max daily and weekly subscription windows (shared allotment, daily in **5H** column, no monthly bar, `limit: 0` extra usage ignored). **Read when:** Devin rows, column placement, or Free/Pro/Max quota display look unexpected.
+- `docs/grok-quota.md` — Separate meters under `grok`: SuperGrok weekly pool vs prepaid Extra Usage Credits from the native `grok_billing` collector (`~/.grok/auth.json`). **Read when:** Grok Extra Usage Credits are missing or confused with the SuperGrok weekly window.
+- `docs/muse-quota.md` — Muse (Spark) PAYG Model API vs Muse Code 5-hour/weekly `subs_usage` subscription windows, token precedence, `subs_active: false`, and opt-in macOS Keychain (`AIUSE_MUSE_KEYCHAIN=1`). **Read when:** Muse quota rows, token auth, inactive plans, or Keychain prompts need debugging.
+- `docs/muse-investigation.md` — **Superseded** (2026-08-21) pre-collector investigation for Muse Code / Muse Spark support; endpoint guess is stale. See [`muse-quota.md`](muse-quota.md). **Read when:** Historical background on why a native Muse collector was built.
+- `docs/sipb-quota.md` — Opt-in MIT SIPB self-hosted LLM endpoint (`sipb`, modeled as `UNKNOWN` unlimited quota, 120s timeout, MITnet/VPN, strict TLS verification, `MIT_SIPB_API_KEY`). **Read when:** Enabling or troubleshooting the `sipb` collector.
+- `docs/venice-quota.md` — Venice API billing balance via CodexBar `venice.js`, `canConsume: false` credit-buffer message, and upstream [CodexBar#5048](https://github.com/steipete/CodexBar/issues/5048). **Read when:** Venice shows "Balance unavailable for API calls" despite a small positive USD balance.
+- `docs/zai-quota.md` — z.ai (GLM coding plan) Lite/Pro/Max 5-hour/weekly nested credit windows (shared allotment, `zai/zcode` display id) and the "no coding plan" response. **Read when:** z.ai % or missing `resetsAt` at 0% looks wrong, or z.ai reports no coding plan.
 - `docs/pretty-display.md` — Rich vs Textual for long scrollback-safe reports. **Read when:** When changing pretty/TTY display.
 - `docs/watch-mode.md` — Design: opt-in full-screen `aiuse watch` monitor (q/esc quit, `u` update now, `a` screen-only all-providers sweep — manual keys one-at-a-time, 2min apart; default 10m). **Read when:** When implementing or refining the watch feature.
 - `docs/packaging.md` — pipx / PyPI / Homebrew; **OIDC Trusted Publishing** release flow. **Read when:** When releasing or changing install UX.
@@ -49,6 +63,7 @@ grouping see [`index.md`](index.md).
 - [Issue #10](https://github.com/frdminc/aiuse/issues/10) — Open · operator: public announce (venues + draft). **Do not auto-post.** **Read when:** Distribution.
 - Issues [#11](https://github.com/frdminc/aiuse/issues/11)–[#15](https://github.com/frdminc/aiuse/issues/15) — Open · optional polish (MCP, peer outreach, History, watch, fixtures). **Read when:** Only if concrete pain; see [`next-options.md`](next-options.md).
 - `docs/collectors-caut-openusage.md` — caut + OpenUsage install, config, multi-source cross-check priority. **Read when:** New collectors / doctor PATH / site install.
+- `docs/source-coverage.md` — Local audit of live client source coverage per service (cross-checks, upstream bugs, and single-source vs multi-source notes). **Read when:** Checking which collectors cover a service or diagnosing missing cross-check sources.
 - `docs/caam.md` — caam (Coding Agent Account Manager) vault-profile limits; consumed-percent mapping, redaction, provider ids. **Read when:** caam rows / new-source priority / vault vs live login.
 - `docs/macos-keychain-trust.md` — Operator guide: `aiuse trust` — stable codesign for caut, Keychain Always Allow. **Read when:** Keychain dialogs / cargo reinstall of caut.
 - `docs/sync-cookies.md` — `aiuse sync-cookies`: push/ingest CodexBar Cursor & Grok web cookies from a Mac to a headless Linux box. **Read when:** cursor/grok auth errors on a headless box or cookie-drop setup.
