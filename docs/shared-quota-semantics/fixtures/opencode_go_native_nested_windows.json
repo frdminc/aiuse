@@ -1,0 +1,58 @@
+{
+  "id": "opencode_go_native_nested_windows",
+  "now": "2026-07-25T12:00:00+00:00",
+  "account": {
+    "source": "opencode_go",
+    "provider": "opencode-go",
+    "account": "*primary",
+    "plan": "go",
+    "billing_kind": "subscription_window",
+    "windows": [
+      {
+        "label": "OpenCode Go 5-hour",
+        "used_percent": 0.0,
+        "remaining_percent": 100.0,
+        "resets_at": "2026-07-25T16:00:00+00:00",
+        "window_minutes": 300
+      },
+      {
+        "label": "OpenCode Go weekly",
+        "used_percent": 0.0,
+        "remaining_percent": 100.0,
+        "resets_at": "2026-07-27T12:00:00+00:00",
+        "window_minutes": 10080
+      },
+      {
+        "label": "OpenCode Go monthly",
+        "used_percent": 100.0,
+        "remaining_percent": 0.0,
+        "resets_at": "2026-08-04T12:00:00+00:00",
+        "window_minutes": 43200
+      }
+    ]
+  },
+  "config": {
+    "analysis": {
+      "scoring_mode": "pace",
+      "learn_from_history": false,
+      "min_value_at_risk_usd": 0,
+      "min_value_fraction": 0,
+      "provider_overrides": { "opencode": { "shared_allotment": true } },
+      "pace": {
+        "waste_alert_fraction": 0.3,
+        "min_elapsed_fraction": 0.15,
+        "conserve_min_lead_hours": 4.0
+      }
+    },
+    "plans": { "opencode": { "monthly_price": 20 } }
+  },
+  "expected": {
+    "governing_label": "OpenCode Go monthly",
+    "pace_verdict": "conserve",
+    "alert_kind": "conserve",
+    "band": "empty",
+    "suggestion_eligible": false,
+    "suppressed_labels": ["OpenCode Go 5-hour", "OpenCode Go weekly"],
+    "notes": "Native opencode_go collector row using canonical provider id opencode-go (bridged to config key opencode) with all three nested windows (5h, weekly, monthly): when monthly is exhausted, both open 5h and weekly siblings must be suppressed rather than emitting burn alerts."
+  }
+}
