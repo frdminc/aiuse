@@ -17,10 +17,12 @@ which do not need the vendor TUI to be installed.
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
@@ -225,7 +227,7 @@ def _parse_log(path: Path) -> dict[str, Any] | None:
                     continue
                 try:
                     event = json.loads(line)
-                except json.JSONDecodeError:
+                except (json.JSONDecodeError, RecursionError, ValueError):
                     continue
                 if not isinstance(event, dict):
                     continue
@@ -255,7 +257,7 @@ def _parse_log(path: Path) -> dict[str, Any] | None:
                         turn_quota = meta["quota"]
                         if "quota" not in signals:
                             signals.append("quota")
-    except OSError:
+    except (OSError, UnicodeDecodeError):
         return None
     if used is None and size is None and turn_usage is None and turn_quota is None:
         return None
@@ -291,11 +293,13 @@ def _usage_update_fields(
     if parsed_size is not None:
         size = parsed_size
     cost = payload.get("cost")
-    if isinstance(cost, dict) and isinstance(cost.get("amount"), (int, float)):
-        cost_amount = float(cost["amount"])
-        currency = cost.get("currency")
-        if isinstance(currency, str) and currency.strip():
-            cost_currency = currency.strip()
+    if isinstance(cost, dict):
+        parsed_cost = _non_negative_finite_float(cost.get("amount"))
+        if parsed_cost is not None:
+            cost_amount = parsed_cost
+            currency = cost.get("currency")
+            if isinstance(currency, str) and currency.strip():
+                cost_currency = currency.strip()
     return used, size, cost_amount, cost_currency
 
 
@@ -309,20 +313,52 @@ def _agent_of(name: str) -> str | None:
 def _as_int(value: Any) -> int | None:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    if value < 0:
+        return None
     return int(value)
+
+
+def _non_negative_finite_float(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        number = float(value)
+    except OverflowError:
+        return None
+    if not math.isfinite(number) or number < 0.0:
+        return None
+    return 0.0 if number == 0.0 else number
 
 
 def _percents(used: int | None, size: int | None) -> tuple[float | None, float | None]:
     if used is None or size is None or size <= 0:
         return None, None
-    used_percent = round(100.0 * used / size, 2)
-    return used_percent, round(max(0.0, 100.0 - used_percent), 2)
+    try:
+        raw_percent = float(Fraction(used * 100, size))
+    except OverflowError:
+        return None, None
+    if not math.isfinite(raw_percent):
+        return None, None
+    used_percent = round(raw_percent, 2)
+    if not math.isfinite(used_percent):
+        return None, None
+    if used_percent == 0.0:
+        used_percent = 0.0
+    remaining = round(max(0.0, 100.0 - used_percent), 2)
+    if remaining == 0.0:
+        remaining = 0.0
+    return used_percent, remaining
 
 
 def _reading_note(reading: AcpReading) -> str:
     if reading.used is not None and reading.size:
         used_percent, _remaining = _percents(reading.used, reading.size)
-        window = f"{reading.used} / {reading.size} tokens ({used_percent:.1f}% of the context window)"
+        if used_percent is not None:
+            window = f"{reading.used} / {reading.size} tokens ({used_percent:.1f}% of the context window)"
+        else:
+            window = f"{reading.used} / {reading.size} tokens (context window)"
     else:
         window = "no context used/size"
     parts = [

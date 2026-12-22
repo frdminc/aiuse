@@ -3,11 +3,24 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import pytest
 
 from aiuse.analysis.use_or_lose import analyze_use_or_lose
-from aiuse.collectors.acp_usage import collect_acp, scan_acp_logs
+from aiuse.collectors.acp_usage import (
+    AcpReading,
+    _as_int,
+    _non_negative_finite_float,
+    _parse_log,
+    _percents,
+    _reading_note,
+    collect_acp,
+    scan_acp_logs,
+)
 from aiuse.collectors.runner import _select_and_cross_check
 from aiuse.config import validate_config
 from aiuse.models import AccountUsage, BillingKind, QuotaWindow, Snapshot, utcnow
@@ -346,3 +359,275 @@ def test_usage_sources_command_prints_json(tmp_path, capsys):
     claude = next(row for row in payload["providers"] if row["provider"] == "claude")
     assert claude["pinned_source"] == "cswap"
     assert any(source["id"] == "acp" and source["status"] == "ignored" for source in claude["sources"])
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        True,
+        False,
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+        -1,
+        -0.5,
+        -1e30,
+        None,
+        "123",
+        [],
+        {},
+    ],
+)
+def test_as_int_rejects_bool_non_finite_negative_and_non_numeric(value):
+    assert _as_int(value) is None
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        (0, 0),
+        (0.0, 0),
+        (-0.0, 0),
+        (42, 42),
+        (42.9, 42),
+        (10**400, 10**400),
+    ],
+)
+def test_as_int_accepts_non_negative_numbers(value, expected):
+    assert _as_int(value) == expected
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        True,
+        False,
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+        -0.01,
+        -5.0,
+        -1,
+        10**400,
+        None,
+        "0.5",
+        [],
+        {},
+    ],
+)
+def test_non_negative_finite_float_rejects_invalid_values(value):
+    assert _non_negative_finite_float(value) is None
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        (0, 0.0),
+        (0.0, 0.0),
+        (-0.0, 0.0),
+        (0.25, 0.25),
+        (3, 3.0),
+    ],
+)
+def test_non_negative_finite_float_accepts_valid_values(value, expected):
+    result = _non_negative_finite_float(value)
+    assert result == expected
+    assert isinstance(result, float)
+    if expected == 0.0:
+        assert math.copysign(1.0, result) == 1.0
+
+
+@pytest.mark.parametrize(
+    "amount",
+    [True, False, float("nan"), float("inf"), float("-inf"), -5.0, -0.001],
+)
+def test_cost_amount_ignores_bool_non_finite_and_negative_values(tmp_path, amount):
+    _write(
+        tmp_path,
+        "20261009-120000-claude-1.jsonl",
+        [_usage_update(100, 1000, cost={"amount": amount, "currency": "USD"})],
+    )
+
+    context = collect_acp(log_dir=tmp_path, max_age_hours=0)[0].context_usage
+
+    assert context is not None
+    assert context.used == 100
+    assert context.size == 1000
+    assert context.cost_amount is None
+    assert context.cost_currency is None
+
+
+@pytest.mark.parametrize("amount", [0.0, 0, 1.75])
+def test_cost_amount_accepts_zero_and_positive_numbers(tmp_path, amount):
+    _write(
+        tmp_path,
+        "20261009-120000-claude-2.jsonl",
+        [_usage_update(100, 1000, cost={"amount": amount, "currency": "USD"})],
+    )
+
+    context = collect_acp(log_dir=tmp_path, max_age_hours=0)[0].context_usage
+
+    assert context is not None
+    assert context.cost_amount == float(amount)
+    assert context.cost_currency == "USD"
+
+
+def test_parse_log_and_collect_acp_guard_malformed_numeric_fields_and_recursion(tmp_path):
+    log = tmp_path / "20261009-213010-claude-99.jsonl"
+    deeply_nested = '{"usage":' * 2000 + "1" + "}" * 2000
+    lines = [
+        '{"kind": "update", "data": {"sessionUpdate": "usage_update", "used": NaN, "size": Infinity, "cost": {"amount": -Infinity, "currency": "BAD"}}}',
+        deeply_nested,
+        '{"kind": "update", "data": {"sessionUpdate": "usage_update", "used": 2500, "size": 10000, "cost": {"amount": 0.42, "currency": "USD"}}}',
+        '{"kind": "update", "data": {"sessionUpdate": "usage_update", "used": true, "size": -1, "cost": {"amount": false, "currency": "EUR"}}}',
+        '{"kind": "update", "data": {"sessionUpdate": "usage_update", "used": -5, "size": -Infinity, "cost": {"amount": NaN, "currency": "GBP"}}}',
+        '{"kind": "update", "data": {"sessionUpdate": "usage_update", "used": Infinity, "size": false, "cost": {"amount": -1.0, "currency": "JPY"}}}',
+    ]
+    log.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    parsed = _parse_log(log)
+    assert parsed is not None
+    assert parsed["used"] == 2500
+    assert parsed["size"] == 10000
+    assert parsed["cost_amount"] == 0.42
+    assert parsed["cost_currency"] == "USD"
+    assert parsed["signals"] == ("usage_update",)
+
+    accounts = collect_acp(log_dir=tmp_path, max_age_hours=0)
+    assert len(accounts) == 1
+    context = accounts[0].context_usage
+    assert context is not None
+    assert context.used == 2500
+    assert context.size == 10000
+    assert context.used_percent == 25.0
+    assert context.remaining_percent == 75.0
+    assert context.cost_amount == 0.42
+    assert context.cost_currency == "USD"
+
+
+def test_parse_log_ignores_only_invalid_usage_update(tmp_path):
+    log = tmp_path / "20261009-213010-claude-100.jsonl"
+    log.write_text(
+        '{"kind": "update", "data": {"sessionUpdate": "usage_update", "used": NaN, "size": Infinity, "cost": {"amount": true, "currency": "USD"}}}\n',
+        encoding="utf-8",
+    )
+
+    assert _parse_log(log) is None
+    assert collect_acp(log_dir=tmp_path, max_age_hours=0) == []
+
+
+def test_parse_log_returns_none_on_unicode_decode_error(tmp_path, monkeypatch):
+    log = tmp_path / "20261009-213010-claude-101.jsonl"
+    log.write_text("", encoding="utf-8")
+
+    def _raise_unicode(*_args, **_kwargs):
+        raise UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte")
+
+    monkeypatch.setattr(Path, "open", _raise_unicode)
+    assert _parse_log(log) is None
+
+
+@pytest.mark.parametrize(
+    ("used", "size", "expected"),
+    [
+        (10**400, 10**400, (100.0, 0.0)),
+        (10**308, 10**308, (100.0, 0.0)),
+        (10**400, 1, (None, None)),
+        (10**308, 1, (None, None)),
+        (0, 10**400, (0.0, 100.0)),
+        (1, 10**400, (0.0, 100.0)),
+        (120, 100, (120.0, 0.0)),
+    ],
+)
+def test_percents_handles_arbitrary_size_integers(used, size, expected):
+    used_percent, remaining_percent = _percents(used, size)
+    assert (used_percent, remaining_percent) == expected
+    if used_percent == 0.0:
+        assert math.copysign(1.0, used_percent) == 1.0
+    if remaining_percent == 0.0:
+        assert math.copysign(1.0, remaining_percent) == 1.0
+
+
+@pytest.mark.parametrize(
+    ("used", "size", "expected_used_pct", "expected_remaining_pct", "expected_note_part", "absent_note_part"),
+    [
+        (10**400, 10**400, 100.0, 0.0, "100.0% of the context window", None),
+        (10**308, 10**308, 100.0, 0.0, "100.0% of the context window", None),
+        (10**400, 1, None, None, "tokens (context window)", "% of the context window"),
+    ],
+)
+def test_large_integer_readings_end_to_end(
+    tmp_path,
+    used,
+    size,
+    expected_used_pct,
+    expected_remaining_pct,
+    expected_note_part,
+    absent_note_part,
+):
+    now = datetime.now(timezone.utc)
+    log = tmp_path / "20261009-213010-claude-200.jsonl"
+    _write(tmp_path, log.name, [_usage_update(used, size)])
+
+    reading = AcpReading(
+        agent="claude",
+        provider="claude",
+        log_path=log,
+        measured_at=now,
+        used=used,
+        size=size,
+        signals=("usage_update",),
+    )
+    direct_context = reading.to_context()
+    assert direct_context.used_percent == expected_used_pct
+    assert direct_context.remaining_percent == expected_remaining_pct
+    direct_note = _reading_note(reading)
+    assert expected_note_part in direct_note
+    if absent_note_part is not None:
+        assert absent_note_part not in direct_note
+
+    accounts = collect_acp(log_dir=tmp_path, max_age_hours=0, now=now)
+    assert len(accounts) == 1
+    context = accounts[0].context_usage
+    assert context is not None
+    assert context.used == used
+    assert context.size == size
+    assert context.used_percent == expected_used_pct
+    assert context.remaining_percent == expected_remaining_pct
+    assert expected_note_part in accounts[0].notes[0]
+    if absent_note_part is not None:
+        assert absent_note_part not in accounts[0].notes[0]
+
+
+def test_parse_log_skips_integer_exceeding_max_str_digits(tmp_path):
+    oversized = "9" * 5000
+    bad_event = f'{{"kind": "update", "data": {{"sessionUpdate": "usage_update", "used": {oversized}, "size": 1000}}}}'
+
+    bad_only_log = tmp_path / "20261009-213010-codex-1.jsonl"
+    bad_only_log.write_text(bad_event + "\n", encoding="utf-8")
+    assert _parse_log(bad_only_log) is None
+
+    mixed_log = tmp_path / "20261009-213010-claude-2.jsonl"
+    mixed_log.write_text(
+        bad_event + "\n" + json.dumps(_usage_update(250, 1000)) + "\n",
+        encoding="utf-8",
+    )
+    parsed = _parse_log(mixed_log)
+    assert parsed is not None
+    assert parsed["used"] == 250
+    assert parsed["size"] == 1000
+
+    sibling_log = tmp_path / "20261009-213010-agy-3.jsonl"
+    _write(tmp_path, sibling_log.name, [_usage_update(50, 200)])
+
+    accounts = collect_acp(log_dir=tmp_path, max_age_hours=0)
+    by_provider = {account.provider: account for account in accounts}
+    assert set(by_provider) == {"claude", "antigravity"}
+    claude_ctx = by_provider["claude"].context_usage
+    assert claude_ctx is not None
+    assert claude_ctx.used == 250
+    assert claude_ctx.used_percent == 25.0
+    agy_ctx = by_provider["antigravity"].context_usage
+    assert agy_ctx is not None
+    assert agy_ctx.used == 50
+    assert agy_ctx.used_percent == 25.0
