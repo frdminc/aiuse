@@ -39,8 +39,27 @@ _KEY_SECRET = "RFAB_API_KEY"
 _SECRETSPEC_REASON = "aiuse-rfab-balance"
 _SECRETSPEC_TIMEOUT = 10.0
 _DEFAULT_TIMEOUT = 15.0
+_MIN_TIMEOUT = 0.1
+_MAX_TIMEOUT = 3600.0
 _TOKENS_PER_USD = 50_000.0
 _USER_AGENT = "aiuse rfab collector"
+
+
+def _safe_timeout(
+    timeout: Any,
+    default: float = _DEFAULT_TIMEOUT,
+    maximum: float = _MAX_TIMEOUT,
+) -> float:
+    """Return a finite positive timeout clamped to ``[_MIN_TIMEOUT, maximum]``."""
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
+        return default
+    try:
+        value = float(timeout)
+    except OverflowError:
+        return default
+    if not math.isfinite(value) or value <= 0.0:
+        return default
+    return min(max(value, _MIN_TIMEOUT), maximum)
 
 
 def collect_rfab(
@@ -55,11 +74,12 @@ def collect_rfab(
     if not key:
         return []
     _validate_api_key(key)
+    http_timeout = _safe_timeout(timeout, default=_DEFAULT_TIMEOUT, maximum=_MAX_TIMEOUT)
 
     try:
         response = requests.get(
             _API_URL,
-            timeout=timeout,
+            timeout=http_timeout,
             allow_redirects=False,
             headers={
                 "X-API-Key": key,
@@ -93,7 +113,7 @@ def collect_rfab(
 
     try:
         data = response.json()
-    except (requests.exceptions.JSONDecodeError, ValueError):
+    except (requests.exceptions.JSONDecodeError, ValueError, RecursionError):
         raise CollectorError("rfab.ai API returned invalid JSON") from None
 
     return [_account_from_payload(data, requires_operator_approval=requires_operator_approval)]
@@ -112,7 +132,9 @@ def _finite_number(value: Any) -> float | None:
         num = float(value)
     except OverflowError:
         return None
-    return num if math.isfinite(num) else None
+    if not math.isfinite(num):
+        return None
+    return 0.0 if num == 0.0 else num
 
 
 def _account_from_payload(
@@ -203,6 +225,7 @@ def _resolve_key(env: Mapping[str, str], timeout: float, *, allow_secretspec: bo
 
 
 def _run_secret_cmd(argv: list[str], timeout: float) -> str | None:
+    safe_timeout = _safe_timeout(timeout, default=_SECRETSPEC_TIMEOUT, maximum=_SECRETSPEC_TIMEOUT)
     try:
         result = subprocess.run(
             argv,
@@ -210,10 +233,12 @@ def _run_secret_cmd(argv: list[str], timeout: float) -> str | None:
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             text=True,
-            timeout=min(max(timeout, 0.1), _SECRETSPEC_TIMEOUT),
+            encoding="utf-8",
+            errors="replace",
+            timeout=safe_timeout,
             check=False,
         )
-    except (OSError, subprocess.SubprocessError):
+    except (OSError, subprocess.SubprocessError, ValueError, OverflowError):
         return None
     if result.returncode != 0:
         return None

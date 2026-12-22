@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import json
+import math
 import subprocess
+import sys
 import traceback
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 import requests
@@ -16,7 +19,15 @@ from aiuse.analysis.selfdescribe import available_pools, enrich_snapshot, unavai
 from aiuse.chat_format import render_chat_report
 from aiuse.collectors import runner
 from aiuse.collectors.base import CollectorError
-from aiuse.collectors.rfab import collect_rfab
+from aiuse.collectors.rfab import (
+    _DEFAULT_TIMEOUT,
+    _MAX_TIMEOUT,
+    _SECRETSPEC_TIMEOUT,
+    _finite_number,
+    _run_secret_cmd,
+    _safe_timeout,
+    collect_rfab,
+)
 from aiuse.config import (
     DEFAULT_CONFIG,
     KNOWN_COLLECTOR_KEYS,
@@ -240,6 +251,7 @@ def test_auth_failure_returns_error_row_without_leaking_key(monkeypatch, status_
         (["not", "a", "dict"], 200, "JSON object"),
         (requests.exceptions.JSONDecodeError("Expecting value", "", 0), 200, "invalid JSON"),
         (ValueError("bad json"), 200, "invalid JSON"),
+        (RecursionError("maximum recursion depth exceeded"), 200, "invalid JSON"),
         ({}, 500, "HTTP 500"),
     ],
 )
@@ -360,6 +372,8 @@ def test_uses_sudo_secretspec_with_safe_subprocess_kwargs(monkeypatch):
     assert kwargs["stdout"] is subprocess.PIPE
     assert kwargs["stderr"] is subprocess.DEVNULL
     assert kwargs["text"] is True
+    assert kwargs["encoding"] == "utf-8"
+    assert kwargs["errors"] == "replace"
     assert kwargs["check"] is False
     assert 0 < kwargs["timeout"] <= 10.0
 
@@ -645,3 +659,154 @@ def test_merged_load_config_plan_gates_match_runtime_and_fingerprint_across_alia
     assert snapshot_matches_policy({"config_fingerprint": base_fp}, canon_cfg) is False
     assert snapshot_matches_policy({"config_fingerprint": base_fp}, alias_cfg) is False
     assert snapshot_matches_policy({"config_fingerprint": canon_fp}, alias_cfg) is True
+
+
+# --- Timeout, numeric normalization & subprocess decode hardening -------------
+
+
+_TIMEOUT_CASES: list[tuple[Any, float, float]] = [
+    (True, _DEFAULT_TIMEOUT, _SECRETSPEC_TIMEOUT),
+    (False, _DEFAULT_TIMEOUT, _SECRETSPEC_TIMEOUT),
+    ("12", _DEFAULT_TIMEOUT, _SECRETSPEC_TIMEOUT),
+    (None, _DEFAULT_TIMEOUT, _SECRETSPEC_TIMEOUT),
+    (object(), _DEFAULT_TIMEOUT, _SECRETSPEC_TIMEOUT),
+    ([], _DEFAULT_TIMEOUT, _SECRETSPEC_TIMEOUT),
+    (1 + 2j, _DEFAULT_TIMEOUT, _SECRETSPEC_TIMEOUT),
+    (float("nan"), _DEFAULT_TIMEOUT, _SECRETSPEC_TIMEOUT),
+    (float("inf"), _DEFAULT_TIMEOUT, _SECRETSPEC_TIMEOUT),
+    (float("-inf"), _DEFAULT_TIMEOUT, _SECRETSPEC_TIMEOUT),
+    (0, _DEFAULT_TIMEOUT, _SECRETSPEC_TIMEOUT),
+    (0.0, _DEFAULT_TIMEOUT, _SECRETSPEC_TIMEOUT),
+    (-0.0, _DEFAULT_TIMEOUT, _SECRETSPEC_TIMEOUT),
+    (-5, _DEFAULT_TIMEOUT, _SECRETSPEC_TIMEOUT),
+    (-15.5, _DEFAULT_TIMEOUT, _SECRETSPEC_TIMEOUT),
+    (10**400, _DEFAULT_TIMEOUT, _SECRETSPEC_TIMEOUT),
+    (-(10**400), _DEFAULT_TIMEOUT, _SECRETSPEC_TIMEOUT),
+    (int("9" * 310), _DEFAULT_TIMEOUT, _SECRETSPEC_TIMEOUT),
+    (0.01, 0.1, 0.1),
+    (0.05, 0.1, 0.1),
+    (5, 5.0, 5.0),
+    (5.5, 5.5, 5.5),
+    (12.0, 12.0, _SECRETSPEC_TIMEOUT),
+    (10_000.0, _MAX_TIMEOUT, _SECRETSPEC_TIMEOUT),
+    (10**308, _MAX_TIMEOUT, _SECRETSPEC_TIMEOUT),
+]
+
+
+@pytest.mark.parametrize(("raw_timeout", "expected_http", "expected_secret"), _TIMEOUT_CASES)
+def test_safe_timeout_normalizes_and_clamps_for_http_and_secretspec(
+    monkeypatch, raw_timeout: Any, expected_http: float, expected_secret: float
+):
+    assert _safe_timeout(raw_timeout, default=_DEFAULT_TIMEOUT, maximum=_MAX_TIMEOUT) == expected_http
+    assert _safe_timeout(raw_timeout, default=_SECRETSPEC_TIMEOUT, maximum=_SECRETSPEC_TIMEOUT) == expected_secret
+
+    calls = _serve(monkeypatch, {"success": True, "tokenBalance": 50000})
+    collect_rfab(timeout=raw_timeout, environ=KEY_ENV)
+    assert len(calls) == 1
+    assert calls[0][2] == expected_http
+
+    seen_timeouts: list[float] = []
+
+    def fake_run(_cmd, **kwargs):
+        seen_timeouts.append(kwargs["timeout"])
+        assert kwargs["encoding"] == "utf-8"
+        assert kwargs["errors"] == "replace"
+        return SimpleNamespace(returncode=0, stdout=f"{SECRET_KEY}\n")
+
+    monkeypatch.setattr("aiuse.collectors.rfab.subprocess.run", fake_run)
+    assert _run_secret_cmd(["sudo-secretspec", "get", "RFAB_API_KEY"], raw_timeout) == SECRET_KEY
+    assert seen_timeouts == [expected_secret]
+
+
+@pytest.mark.parametrize(
+    ("raw_value", "expected"),
+    [
+        (-0.0, 0.0),
+        (0.0, 0.0),
+        (0, 0.0),
+        (-1e-400, 0.0),
+        (42, 42.0),
+        (-250.5, -250.5),
+        (10**400, None),
+        (-(10**400), None),
+        (True, None),
+        (False, None),
+        (float("nan"), None),
+        (float("inf"), None),
+        (float("-inf"), None),
+        ("50000", None),
+        (None, None),
+    ],
+)
+def test_finite_number_normalizes_negative_zero_and_rejects_invalid(raw_value: Any, expected: float | None):
+    result = _finite_number(raw_value)
+    if expected is None:
+        assert result is None
+    else:
+        assert result == expected
+        if expected == 0.0:
+            assert math.copysign(1.0, result) == 1.0
+
+
+def test_negative_zero_payload_fields_normalized_to_positive_zero(monkeypatch):
+    _serve(
+        monkeypatch,
+        {
+            "success": True,
+            "tokenBalance": -0.0,
+            "totalTokensUsed": -0.0,
+            "totalInteractions": -0.0,
+        },
+    )
+    [account] = collect_rfab(environ=KEY_ENV)
+    for value in (
+        account.raw["tokenBalance"],
+        account.raw["totalTokensUsed"],
+        account.raw["totalInteractions"],
+        account.windows[0].raw["tokenBalance"],
+        account.balance_usd,
+        account.credits_remaining,
+    ):
+        assert value == 0.0
+        assert math.copysign(1.0, value) == 1.0
+
+
+def test_run_secret_cmd_replaces_invalid_utf8_and_collector_rejects_header(monkeypatch):
+    cmd = [sys.executable, "-c", "import sys; sys.stdout.buffer.write(b'rfab_\\xff_bad\\n')"]
+    secret = _run_secret_cmd(cmd, 5.0)
+    assert secret == "rfab_\ufffd_bad"
+
+    monkeypatch.delenv("AIUSE_RFAB_API_KEY", raising=False)
+    monkeypatch.delenv("RFAB_API_KEY", raising=False)
+    monkeypatch.setattr(
+        "aiuse.collectors.rfab.shutil.which",
+        lambda name: "/usr/local/bin/sudo-secretspec" if name == "sudo-secretspec" else None,
+    )
+    real_run = subprocess.run
+    monkeypatch.setattr(
+        "aiuse.collectors.rfab.subprocess.run",
+        lambda _argv, **kwargs: real_run(cmd, **kwargs),
+    )
+    monkeypatch.setattr(requests, "get", lambda *a, **k: pytest.fail("invalid UTF-8 key must not reach requests.get"))
+
+    with pytest.raises(CollectorError, match="invalid header characters") as exc_info:
+        collect_rfab(timeout=5.0)
+    assert exc_info.value.__cause__ is None
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [
+        OSError("exec failed"),
+        subprocess.TimeoutExpired(cmd=["sudo-secretspec"], timeout=5.0),
+        subprocess.SubprocessError("subprocess failed"),
+        ValueError("embedded null byte"),
+        OverflowError("timeout overflow"),
+    ],
+)
+def test_run_secret_cmd_returns_none_on_subprocess_and_value_errors(monkeypatch, exc: Exception):
+    def fake_run(*_args, **_kwargs):
+        raise exc
+
+    monkeypatch.setattr("aiuse.collectors.rfab.subprocess.run", fake_run)
+    assert _run_secret_cmd(["sudo-secretspec", "get", "RFAB_API_KEY"], 5.0) is None
