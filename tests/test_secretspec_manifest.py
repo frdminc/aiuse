@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import re
+import shlex
+import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 from aiuse.secretspec import ensure_manifest
@@ -62,13 +65,16 @@ def test_plist_substitution_leaves_valid_key_names(tmp_path):
 
 def test_launchd_refresh_wrapper_runs_both_pools_even_when_first_fails(tmp_path):
     """Hourly launchd wrapper refreshes both claude-api and openai-api independently."""
+    bash = shutil.which("bash")
+    assert bash is not None, "bash not found on PATH"
+    sh = shutil.which("sh")
+    assert sh is not None, "sh not found on PATH"
     wrapper = ROOT / "packaging/launchd/aiuse-credits-refresh"
     log = tmp_path / "calls.log"
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
-    sudo_stub = bin_dir / "sudo-secretspec"
-    sudo_stub.write_text(
-        "#!/usr/bin/env python3\n"
+    sudo_py = tmp_path / "sudo_secretspec.py"
+    sudo_py.write_text(
         "import os, sys\n"
         "args = sys.argv[1:]\n"
         "with open(os.environ['CALL_LOG'], 'a', encoding='utf-8') as f:\n"
@@ -77,10 +83,22 @@ def test_launchd_refresh_wrapper_runs_both_pools_even_when_first_fails(tmp_path)
         "    sys.exit(2)\n",
         encoding="utf-8",
     )
+    sudo_stub = bin_dir / "sudo-secretspec"
+    sudo_stub.write_text(
+        f'#!{sh}\nexec {shlex.quote(sys.executable)} {shlex.quote(str(sudo_py))} "$@"\n',
+        encoding="utf-8",
+    )
     sudo_stub.chmod(0o755)
-    env = {"PATH": f"{bin_dir}:/usr/bin:/bin", "AIUSE_BIN": "/a/aiuse", "CALL_LOG": str(log)}
+    env = {"PATH": str(bin_dir), "AIUSE_BIN": "/a/aiuse", "CALL_LOG": str(log)}
 
-    res_ok = subprocess.run([str(wrapper)], env=env, capture_output=True, text=True, check=False)  # noqa: S603
+    res_ok = subprocess.run(  # noqa: S603
+        [bash, str(wrapper)],
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+    )
     assert res_ok.returncode == 0
     lines = log.read_text(encoding="utf-8").splitlines()
     assert lines == [
@@ -90,10 +108,11 @@ def test_launchd_refresh_wrapper_runs_both_pools_even_when_first_fails(tmp_path)
 
     log.unlink()
     res_fail = subprocess.run(  # noqa: S603
-        [str(wrapper)],
+        [bash, str(wrapper)],
         env={**env, "FAIL_POOL": "claude-api"},
         capture_output=True,
         text=True,
+        encoding="utf-8",
         check=False,
     )
     assert res_fail.returncode == 2

@@ -1,4 +1,5 @@
 import os
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -7,14 +8,33 @@ def _root() -> Path:
     return Path(__file__).resolve().parents[1]
 
 
+def _bash() -> str:
+    bash = shutil.which("bash")
+    assert bash is not None, "bash not found on PATH"
+    return bash
+
+
 def _stub(path: Path, body: str = "exit 0") -> None:
-    path.write_text(f"#!/usr/bin/env sh\n{body}\n", encoding="utf-8")
+    sh = shutil.which("sh")
+    assert sh is not None, "sh not found on PATH"
+    path.write_text(f"#!{sh}\n{body}\n", encoding="utf-8")
     path.chmod(0o755)
+
+
+def _isolated_path(tmp_path: Path, bin_dir: Path) -> str:
+    """Keep test stubs ahead of only the host utilities needed by install-deps.sh --check."""
+    mkdir = shutil.which("mkdir")
+    assert mkdir is not None, "mkdir not found on PATH"
+    sys_bin = tmp_path / "sysbin"
+    sys_bin.mkdir()
+    (sys_bin / "mkdir").symlink_to(mkdir)
+    return os.pathsep.join((str(bin_dir), str(sys_bin)))
 
 
 def test_install_deps_check_accepts_supported_set_without_deprecated_tools(tmp_path):
     """Default --check is cswap, CodexBar, and tokscale, and it must not install anything."""
     root = _root()
+    bash = _bash()
     home = tmp_path / "home"
     bin_dir = tmp_path / "bin"
     formula = tmp_path / "formula"
@@ -27,14 +47,15 @@ def test_install_deps_check_accepts_supported_set_without_deprecated_tools(tmp_p
 
     env = os.environ | {
         "HOME": str(home),
-        "PATH": f"{bin_dir}:/usr/bin:/bin:/usr/sbin:/sbin",
+        "PATH": _isolated_path(tmp_path, bin_dir),
         "FAKE_FORMULA": str(formula),
     }
     result = subprocess.run(
-        ["bash", str(root / "packaging" / "install-deps.sh"), "--check"],
+        [bash, str(root / "packaging" / "install-deps.sh"), "--check"],
         cwd=root,
         env=env,
         text=True,
+        encoding="utf-8",
         capture_output=True,
         check=False,
     )
@@ -47,18 +68,20 @@ def test_install_deps_check_accepts_supported_set_without_deprecated_tools(tmp_p
 
 def test_install_deps_check_reports_a_missing_supported_tool(tmp_path):
     root = _root()
+    bash = _bash()
     home = tmp_path / "home"
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     for command in ("codexbar", "tokscale", "curl"):
         _stub(bin_dir / command)
 
-    env = os.environ | {"HOME": str(home), "PATH": f"{bin_dir}:/usr/bin:/bin:/usr/sbin:/sbin"}
+    env = os.environ | {"HOME": str(home), "PATH": _isolated_path(tmp_path, bin_dir)}
     result = subprocess.run(
-        ["bash", str(root / "packaging" / "install-deps.sh"), "--check"],
+        [bash, str(root / "packaging" / "install-deps.sh"), "--check"],
         cwd=root,
         env=env,
         text=True,
+        encoding="utf-8",
         capture_output=True,
         check=False,
     )

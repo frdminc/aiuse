@@ -48,13 +48,6 @@
             pkgs.bash
             pkgs.git
           ];
-          # These run repo shell scripts (not shipped in the package) under a
-          # scrubbed PATH / #!/usr/bin/env shebang that the Nix sandbox lacks.
-          disabledTests = [
-            "test_install_deps_check_accepts_supported_set_without_deprecated_tools"
-            "test_install_deps_check_reports_a_missing_supported_tool"
-            "test_launchd_refresh_wrapper_runs_both_pools_even_when_first_fails"
-          ];
           preCheck = ''
             export HOME=$(mktemp -d)
           '';
