@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+
 from aiuse.models import AccountUsage, BillingKind, QuotaWindow, parse_dt
 
 from .base import CollectorError, CollectorNotInstalled, run_json, which
@@ -15,6 +17,13 @@ _METRIC_PRIORITY = {
     "plan_auto_percent_used": 3,
     "plan_api_percent_used": 4,
 }
+
+
+def _finite_non_negative(value: object) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    parsed = float(value)
+    return parsed if math.isfinite(parsed) and parsed >= 0.0 else None
 
 
 def _window_label(provider_id: str, key: str, metric: dict[object, object]) -> str:
@@ -59,14 +68,12 @@ def collect_openusage_sh(*, timeout: float = 90.0) -> list[AccountUsage]:
                 continue
             if str(metric.get("unit", "")).lower() != "%":
                 continue
-            remaining = metric.get("remaining")
-            used = metric.get("used")
-            if not isinstance(remaining, (int, float)) and not isinstance(used, (int, float)):
+            remaining_value = _finite_non_negative(metric.get("remaining"))
+            used_value = _finite_non_negative(metric.get("used"))
+            if remaining_value is None and used_value is None:
                 continue
             reset_raw = resets.get(key) or resets.get("quota_reset") or resets.get("billing_cycle_end")
             reset_at = parse_dt(reset_raw) if isinstance(reset_raw, str) else None
-            remaining_value = float(remaining) if isinstance(remaining, (int, float)) else None
-            used_value = float(used) if isinstance(used, (int, float)) else None
             candidates.append(
                 (
                     (str(metric.get("window") or "").casefold(), remaining_value, used_value),
