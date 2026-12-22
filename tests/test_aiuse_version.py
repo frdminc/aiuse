@@ -15,34 +15,11 @@ from aiuse import __version__, cli
 from aiuse.analysis import history
 from aiuse.analysis.selfdescribe import SCHEMA_VERSION, SEMANTICS
 from aiuse.collectors import runner
+from aiuse.config import KNOWN_COLLECTOR_KEYS
 from aiuse.models import AccountUsage, BillingKind, QuotaWindow, Snapshot, utcnow
 from aiuse.report import render_report, render_stderr_meta
 from aiuse.serve import _snapshot_from_accounts_dict
 from aiuse.tui.builders import build_report_sections
-
-_ALL_COLLECTORS = (
-    "cswap",
-    "codexbar",
-    "grok_billing",
-    "caut",
-    "caam",
-    "openusage_ai",
-    "openusage_sh",
-    "opencode_go",
-    "opencode_zen",
-    "openrouter",
-    "deepseek",
-    "rfab",
-    "sipb",
-    "tokscale",
-    "clinepass",
-    "hermes",
-    "muse",
-    "qwencloud",
-    "bailian",
-    "paseo",
-    "acp",
-)
 
 
 def _account() -> AccountUsage:
@@ -64,7 +41,7 @@ def test_schema_is_1_7_and_semantics_describe_the_field():
 
 
 def test_runner_stamps_the_running_version_on_a_fresh_collection():
-    snapshot = runner.run_collectors({"collectors": {name: {"enabled": False} for name in _ALL_COLLECTORS}})
+    snapshot = runner.run_collectors({"collectors": {name: {"enabled": False} for name in KNOWN_COLLECTOR_KEYS}})
     assert snapshot.aiuse_version == __version__
     assert snapshot.to_dict()["aiuse_version"] == __version__
 

@@ -21,36 +21,11 @@ from aiuse.analysis.history import RESET_CARRY_USED_TOLERANCE, find_carried_rese
 from aiuse.analysis.use_or_lose import _human_when
 from aiuse.chat_format import _chat_deadline
 from aiuse.collectors import runner
+from aiuse.config import KNOWN_COLLECTOR_KEYS
 from aiuse.models import AccountUsage, BillingKind, QuotaWindow, Snapshot, utcnow
 from aiuse.serve import _snapshot_from_accounts_dict
 
 NOW = datetime.now(timezone.utc)
-
-# Every collector the runner knows, so an end-to-end run starts none of them.
-_COLLECTORS = (
-    "cswap",
-    "codexbar",
-    "grok_billing",
-    "caut",
-    "caam",
-    "openusage_ai",
-    "openusage_sh",
-    "opencode_go",
-    "opencode_zen",
-    "openrouter",
-    "deepseek",
-    "rfab",
-    "sipb",
-    "tokscale",
-    "clinepass",
-    "hermes",
-    "muse",
-    "qwencloud",
-    "bailian",
-    "paseo",
-    "acp",
-    "google_developer",
-)
 
 
 def _ago(**delta: float) -> datetime:
@@ -457,7 +432,9 @@ def test_run_collectors_carries_the_reset_onto_the_row_that_won_selection(monkey
     )
     monkeypatch.setattr(runner, "collect_codexbar", lambda **_kw: [codexbar])
 
-    snapshot = runner.run_collectors({"collectors": {name: {"enabled": name == "codexbar"} for name in _COLLECTORS}})
+    snapshot = runner.run_collectors(
+        {"collectors": {name: {"enabled": name == "codexbar"} for name in KNOWN_COLLECTOR_KEYS}}
+    )
 
     (account,) = snapshot.accounts
     (window,) = account.windows
