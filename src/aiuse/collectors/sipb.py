@@ -2,16 +2,30 @@
 
 from __future__ import annotations
 
+import math
 import os
 import shutil
 import subprocess
 import time
 from collections.abc import Mapping
+from typing import Any
 
 import requests
 
 from aiuse.models import AccountUsage, BillingKind
 from aiuse.secretspec import resolve_manifest_path
+
+
+def _secretspec_timeout(timeout: Any) -> float:
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
+        return 3.0
+    try:
+        t = float(timeout)
+    except OverflowError:
+        return 3.0
+    if not math.isfinite(t) or t <= 0:
+        return 3.0
+    return min(max(t, 0.1), 3.0)
 
 
 def _resolve_key_via_secretspec(env: Mapping[str, str], timeout: float) -> str | None:
@@ -38,7 +52,7 @@ def _resolve_key_via_secretspec(env: Mapping[str, str], timeout: float) -> str |
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             text=True,
-            timeout=min(max(timeout, 0.1), 3.0),
+            timeout=_secretspec_timeout(timeout),
             check=False,
         )
     except (OSError, subprocess.SubprocessError):
@@ -58,7 +72,7 @@ def _resolve_via_sudo_secretspec(executable: str, timeout: float) -> str | None:
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             text=True,
-            timeout=min(max(timeout, 0.1), 3.0),
+            timeout=_secretspec_timeout(timeout),
             check=False,
         )
     except (OSError, subprocess.SubprocessError):
@@ -109,7 +123,6 @@ def collect_sipb(
     try:
         resp = requests.get(config_url, timeout=timeout, verify=True)
         resp.raise_for_status()
-        data = resp.json()
     except requests.RequestException as e:
         err_str = f"SIPB server unreachable: {e}"
         # Make a down row
@@ -119,6 +132,19 @@ def collect_sipb(
                 provider="sipb",
                 billing_kind=BillingKind.UNKNOWN,
                 error=err_str,
+                notes=notes,
+            )
+        ]
+
+    try:
+        data = resp.json()
+    except (ValueError, RecursionError):
+        return [
+            AccountUsage(
+                source="sipb",
+                provider="sipb",
+                billing_kind=BillingKind.UNKNOWN,
+                error="SIPB server returned invalid JSON",
                 notes=notes,
             )
         ]
@@ -136,12 +162,24 @@ def collect_sipb(
                 headers={"Authorization": f"Bearer {api_key}"},
                 timeout=timeout,
                 verify=True,
+                allow_redirects=False,
             )
-            m_resp.raise_for_status()
-            models_data = m_resp.json()
-            models = models_data.get("data", [])
-            raw["models"] = models_data
-            notes.append(f"Authenticated access enabled. {len(models)} models available.")
+            status_code = getattr(m_resp, "status_code", 200)
+            if isinstance(status_code, int) and 300 <= status_code < 400:
+                notes.append("Authenticated access failed (unexpected redirect).")
+            else:
+                m_resp.raise_for_status()
+                try:
+                    models_data = m_resp.json()
+                except (ValueError, RecursionError):
+                    notes.append("Authenticated access returned invalid JSON.")
+                else:
+                    if isinstance(models_data, dict) and isinstance(models_data.get("data"), list):
+                        models = models_data["data"]
+                        raw["models"] = models_data
+                        notes.append(f"Authenticated access enabled. {len(models)} models available.")
+                    else:
+                        notes.append("Authenticated access returned unexpected models payload.")
         except requests.RequestException:
             notes.append("Authenticated access failed (check MIT_SIPB_API_KEY).")
 
