@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import time
@@ -58,7 +59,7 @@ def load_store(path: str | Path | None = None) -> dict[str, Any]:
     target = Path(path) if path is not None else store_path()
     try:
         data = json.loads(target.read_text("utf-8"))
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return _empty_store()
     if not isinstance(data, dict) or data.get("schema_version") != _SCHEMA:
         return _empty_store()
@@ -81,14 +82,17 @@ def _float(value: object) -> float | None:
     if isinstance(value, bool) or not isinstance(value, (int, float, str)):
         return None
     try:
-        return float(value)
-    except ValueError:
+        parsed = float(value)
+    except (ValueError, OverflowError):
         return None
+    if not math.isfinite(parsed):
+        return None
+    return 0.0 if parsed == 0.0 else parsed
 
 
 def _positive_usd(value: float | None) -> float | None:
     """A total below one cent. Used so a real ``Spend: $…`` line can win."""
-    if value is None or value <= 0 or round(value, 2) <= 0:
+    if value is None or not math.isfinite(value) or value <= 0 or round(value, 2) <= 0:
         return None
     return value
 
@@ -136,9 +140,9 @@ def measured_bedrock_spend(row: dict[str, Any]) -> float | None:
     positive = positive_bedrock_spend(row)
     if positive is not None:
         return positive
-    if used is not None:
+    if used is not None and used >= 0:
         return used
-    return spoken
+    return spoken if spoken is not None and spoken >= 0 else None
 
 
 def activity_fingerprint(payload: Any) -> str:
@@ -183,7 +187,7 @@ def load_activity_fingerprint(path: str | Path | None = None) -> str:
     target = Path(path) if path is not None else snapshot_path()
     try:
         payload = json.loads(target.read_text("utf-8"))
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return ""
     return activity_fingerprint(payload)
 
@@ -201,7 +205,8 @@ def refresh_due(store: dict[str, Any], fingerprint: str, now: datetime) -> bool:
         return True
     if (now - fetched).total_seconds() < MIN_INTERVAL_SECONDS:
         return False
-    if _float(store.get("spent_usd")) is None:
+    spent = _float(store.get("spent_usd"))
+    if spent is None or spent < 0:
         return True
     return store.get("fingerprint") != fingerprint
 
@@ -261,10 +266,13 @@ def _stamp_rows(outcome: Any, *, read_at: datetime, updated_at: datetime) -> Any
 
 def _stored_read_at(store: dict[str, Any]) -> datetime | None:
     """When Cost Explorer last measured the spend. Independent of the last attempt."""
+    spent = _float(store.get("spent_usd"))
+    if spent is None or spent < 0:
+        return None
     for key in ("read_at", "fetched_at"):
         stamp = store.get(key)
         parsed = parse_dt(stamp if isinstance(stamp, str) else None)
-        if parsed is not None and _float(store.get("spent_usd")) is not None:
+        if parsed is not None:
             return parsed
     return None
 
@@ -274,7 +282,7 @@ def cached_payload(now: datetime | None = None, path: str | Path | None = None) 
     store = load_store(path)
     spent = _float(store.get("spent_usd"))
     read_at = _stored_read_at(store)
-    if spent is None or read_at is None:
+    if spent is None or spent < 0 or read_at is None:
         return None
     limit = _float(store.get("limit_usd"))
     moment = now or datetime.now(timezone.utc)

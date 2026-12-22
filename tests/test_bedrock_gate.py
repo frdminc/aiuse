@@ -6,6 +6,7 @@ are redirected for the whole module.
 
 from __future__ import annotations
 
+import math
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -13,11 +14,15 @@ import pytest
 from aiuse.chat_format import _render_prepaid_row
 from aiuse.collectors.base import CollectorError
 from aiuse.collectors.bedrock_gate import (
+    _float,
+    _positive_usd,
     activity_fingerprint,
     cached_payload,
     gated_bedrock_payload,
     load_activity_fingerprint,
     load_store,
+    measured_bedrock_spend,
+    positive_bedrock_spend,
     refresh_due,
     snapshot_path,
 )
@@ -434,3 +439,141 @@ def test_board_shows_payg_spend_never_an_error_or_prepaid():
     chat_spent = "\n".join(_render_prepaid_row(spent, include_account=False))
     assert "↑ $16.89 PAYG" in chat_spent
     assert "prepaid" not in chat_spent.lower()
+
+
+@pytest.mark.parametrize(
+    "bad_value",
+    [
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+        "nan",
+        "inf",
+        "-inf",
+        "-Infinity",
+        True,
+        False,
+        10**400,
+        "1e400",
+        "-1e400",
+    ],
+)
+def test_nonfinite_and_invalid_floats_are_rejected_across_gate(bad_value):
+    assert _float(bad_value) is None
+    if isinstance(bad_value, float):
+        assert _positive_usd(bad_value) is None
+
+    row = {"usage": {"providerCost": {"used": bad_value}}}
+    assert positive_bedrock_spend(row) is None
+    assert measured_bedrock_spend(row) is None
+
+    aged = {
+        "fetched_at": (NOW - timedelta(hours=7)).isoformat(),
+        "spent_usd": bad_value,
+        "fingerprint": "abc",
+    }
+    assert refresh_due(aged, "abc", NOW) is True
+
+
+def test_overflowing_spoken_spend_is_rejected():
+    row = {"usage": {"loginMethod": f"Spend: ${'9' * 400}"}}
+    assert positive_bedrock_spend(row) is None
+    assert measured_bedrock_spend(row) is None
+
+
+@pytest.mark.parametrize("zero_value", [-0.0, "-0.0"])
+def test_negative_zero_normalizes_to_positive_zero(zero_value):
+    parsed = _float(zero_value)
+    assert parsed == 0.0
+    assert parsed is not None
+    assert math.copysign(1.0, parsed) == 1.0
+
+    row = {"usage": {"providerCost": {"used": zero_value}}}
+    assert positive_bedrock_spend(row) is None
+    measured = measured_bedrock_spend(row)
+    assert measured == 0.0
+    assert measured is not None
+    assert math.copysign(1.0, measured) == 1.0
+
+    aged = {
+        "fetched_at": (NOW - timedelta(hours=7)).isoformat(),
+        "spent_usd": zero_value,
+        "fingerprint": "abc",
+    }
+    assert refresh_due(aged, "abc", NOW) is False
+    assert refresh_due(aged, "moved", NOW) is True
+
+
+def test_negative_spend_is_ignored_without_polluting_cache(tmp_path):
+    assert _float(-5.0) == -5.0
+    assert _positive_usd(-5.0) is None
+
+    row = {"usage": {"providerCost": {"used": -5.0}}}
+    assert positive_bedrock_spend(row) is None
+    assert measured_bedrock_spend(row) is None
+
+    fallback = {"usage": {"providerCost": {"used": -5.0}, "loginMethod": "Spend: $0.00"}}
+    measured = measured_bedrock_spend(fallback)
+    assert measured == 0.0
+    assert measured is not None
+    assert math.copysign(1.0, measured) == 1.0
+
+    aged = {
+        "fetched_at": (NOW - timedelta(hours=7)).isoformat(),
+        "spent_usd": -5.0,
+        "fingerprint": "abc",
+    }
+    assert refresh_due(aged, "abc", NOW) is True
+
+    store = tmp_path / "negative.json"
+    store.write_text(
+        f'{{"schema_version": 1, "spent_usd": -5.0, "fetched_at": "{NOW.isoformat()}", "read_at": "{READ_AT}"}}',
+        encoding="utf-8",
+    )
+    assert cached_payload(NOW, store) is None
+
+    neg_zero_store = tmp_path / "neg-zero.json"
+    neg_zero_store.write_text(
+        f'{{"schema_version": 1, "spent_usd": -0.0, "fetched_at": "{NOW.isoformat()}", "read_at": "{READ_AT}"}}',
+        encoding="utf-8",
+    )
+    cached = cached_payload(NOW, neg_zero_store)
+    assert cached is not None
+    assert cached[0]["usage"]["providerCost"]["used"] == 0.0
+    assert math.copysign(1.0, cached[0]["usage"]["providerCost"]["used"]) == 1.0
+    assert cached[0]["usage"]["loginMethod"] == "Spend: $0.00"
+
+
+def test_corrupt_huge_int_and_deep_json_degrade_cleanly(tmp_path, monkeypatch):
+    huge_int_store = tmp_path / "huge-int-store.json"
+    huge_int_store.write_text('{"schema_version": 1, "spent_usd": ' + "9" * 5000 + "}", encoding="utf-8")
+    assert load_store(huge_int_store) == {"schema_version": 1}
+
+    huge_int_snap = tmp_path / "huge-int-snap.json"
+    huge_int_snap.write_text('{"accounts": [' + "9" * 5000 + "]}", encoding="utf-8")
+    assert load_activity_fingerprint(huge_int_snap) == ""
+
+    bad_utf8_store = tmp_path / "bad-utf8-store.json"
+    bad_utf8_store.write_bytes(b"\xff\xfe")
+    assert load_store(bad_utf8_store) == {"schema_version": 1}
+
+    bad_utf8_snap = tmp_path / "bad-utf8-snap.json"
+    bad_utf8_snap.write_bytes(b"\xff\xfe")
+    assert load_activity_fingerprint(bad_utf8_snap) == ""
+
+    nested_store = tmp_path / "nested-store.json"
+    nested_store.write_text("[" * 5000 + "]" * 5000, encoding="utf-8")
+    assert load_store(nested_store) == {"schema_version": 1}
+
+    nested_snap = tmp_path / "nested-snap.json"
+    nested_snap.write_text("[" * 5000 + "]" * 5000, encoding="utf-8")
+    assert load_activity_fingerprint(nested_snap) == ""
+
+    # Python 3.15 may parse moderate nesting without raising RecursionError;
+    # force the handler path explicitly as well.
+    def raise_recursion(_raw: str):
+        raise RecursionError("maximum recursion depth exceeded")
+
+    monkeypatch.setattr("aiuse.collectors.bedrock_gate.json.loads", raise_recursion)
+    assert load_store(nested_store) == {"schema_version": 1}
+    assert load_activity_fingerprint(nested_snap) == ""
