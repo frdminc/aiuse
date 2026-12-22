@@ -14,11 +14,13 @@ label, since one of those keys then belongs to the wrong account.
 
 from __future__ import annotations
 
+import math
 import os
 import shutil
 import subprocess
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Any
 
 import requests
@@ -34,7 +36,52 @@ _NO_PLAN = "ClinePass: no active plan on this account (HTTP 404)"
 _ENV_VAR = "AIUSE_CLINE_API_KEY"
 _SECRET_NAME = "CLINE_API_KEY"
 _TIMEOUT = 10.0
+_HTTP_TIMEOUT = 45.0
+_MAX_TIMEOUT = 3600.0
 _REASON = "aiuse live quota collection"
+
+
+def _finite_float(value: Any) -> float | None:
+    """Return a finite float with ``-0.0`` normalized to ``+0.0``, else None."""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        num = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(num):
+        return None
+    return 0.0 if num == 0.0 else num
+
+
+def _safe_timeout(
+    timeout: object,
+    default: float = _TIMEOUT,
+    *,
+    max_timeout: float | None = None,
+) -> float:
+    """Return a positive finite timeout clamped to ``[0.1, limit]``.
+
+    ``limit`` defaults to ``default`` when ``max_timeout`` is omitted.
+    """
+    limit = default if max_timeout is None else max_timeout
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
+        return default
+    try:
+        val = float(timeout)
+    except OverflowError:
+        return default
+    if not math.isfinite(val) or val <= 0:
+        return default
+    return min(max(val, 0.1), limit)
+
+
+def _safe_parse_dt(value: Any) -> datetime | None:
+    """Parse an ISO timestamp without letting out-of-range offsets raise."""
+    try:
+        return parse_dt(value)
+    except (OverflowError, ValueError):
+        return None
 
 
 @dataclass(frozen=True)
@@ -194,10 +241,11 @@ def _user_id(api_key: str, timeout: float) -> str | None:
 
 def _fetch_windows(api_key: str, timeout: float) -> list[QuotaWindow]:
     """Quota windows for one key. Errors name the failure, never the key."""
+    http_timeout = _safe_timeout(timeout, default=_HTTP_TIMEOUT, max_timeout=_MAX_TIMEOUT)
     try:
         response = requests.get(
             _API_URL,
-            timeout=timeout,
+            timeout=http_timeout,
             headers={
                 "Authorization": f"Bearer {api_key}",
                 "Accept": "application/json",
@@ -212,13 +260,20 @@ def _fetch_windows(api_key: str, timeout: float) -> list[QuotaWindow]:
         raise CollectorError(f"ClinePass API returned HTTP {status}") from exc
     except requests.RequestException as exc:
         raise CollectorError(f"ClinePass API request failed: {exc.__class__.__name__}") from exc
-    except ValueError as exc:
+    except (ValueError, RecursionError) as exc:
         raise CollectorError("ClinePass API returned invalid JSON") from exc
+
+    if not isinstance(data, dict):
+        raise CollectorError("ClinePass API returned invalid JSON")
 
     if not data.get("success"):
         raise CollectorError("ClinePass API returned success=false")
 
-    limits_data = data.get("data", {}).get("limits", [])
+    payload_data = data.get("data", {})
+    if not isinstance(payload_data, dict):
+        raise CollectorError("ClinePass API limits missing or invalid type")
+
+    limits_data = payload_data.get("limits", [])
     if not isinstance(limits_data, list):
         raise CollectorError("ClinePass API limits missing or invalid type")
 
@@ -230,14 +285,22 @@ def _fetch_windows(api_key: str, timeout: float) -> list[QuotaWindow]:
         percent_used = item.get("percentUsed")
         if percent_used is None:
             continue
-        used = float(percent_used)
+        used = _finite_float(percent_used)
+        if used is None:
+            raise ValueError("invalid percentUsed")
+        raw_remaining = 100.0 - used
+        if not math.isfinite(raw_remaining):
+            raise ValueError("non-finite remaining percent")
+        remaining = max(0.0, raw_remaining)
+        if remaining == 0.0:
+            remaining = 0.0
         label, minutes = _clinepass_window(str(item.get("type") or "unknown"))
         windows.append(
             QuotaWindow(
                 label=label,
                 used_percent=used,
-                remaining_percent=max(0.0, 100.0 - used),
-                resets_at=parse_dt(item.get("resetsAt")),
+                remaining_percent=remaining,
+                resets_at=_safe_parse_dt(item.get("resetsAt")),
                 window_minutes=minutes,
                 rolling=True,
             )
@@ -320,14 +383,15 @@ def _resolve_api_key(
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             text=True,
-            timeout=min(max(timeout, 0.1), _TIMEOUT),
+            errors="replace",
+            timeout=_safe_timeout(timeout, _TIMEOUT),
             check=False,
         )
     except subprocess.TimeoutExpired:
         # The likeliest intermittent cause: the privilege-separated broker is
         # busy, so the lookup exceeds its window even though the secret exists.
         return None, (f"sudo-secretspec timed out reading {secret} (broker busy?)")
-    except (OSError, subprocess.SubprocessError) as exc:
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
         return None, f"sudo-secretspec failed: {exc.__class__.__name__}"
 
     if result.returncode != 0:
@@ -352,12 +416,13 @@ def _secretspec_get(env: Mapping[str, str], secret: str, timeout: float) -> tupl
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             text=True,
-            timeout=min(max(timeout, 0.1), _TIMEOUT),
+            errors="replace",
+            timeout=_safe_timeout(timeout, _TIMEOUT),
             check=False,
         )
     except subprocess.TimeoutExpired:
         return None, f"secretspec timed out reading {secret}"
-    except (OSError, subprocess.SubprocessError) as exc:
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
         return None, f"secretspec failed: {exc.__class__.__name__}"
     if result.returncode != 0:
         return None, f"secretspec exited {result.returncode} reading {secret}"
