@@ -6,7 +6,7 @@ This is the foundation for history insights; with `learn_from_history: auto`
 (default), scoring starts using history once enough snapshots exist.
 
 **Primary for this operator:** manage the agent from
-[`~/ops/site-djbclark`](https://github.com/djbclark/site-djbclark) role
+[`~/ops/site-djbclark`](https://github.com/frdminc/site-djbclark) role
 `site_agents` (label `com.djbclark.aiuse`, `aiuse sample` every 3 minutes).
 
 ```bash

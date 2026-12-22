@@ -112,7 +112,7 @@ an in-repo symlink:
 
 Broader three-way ops policy (stayturgid / site-`<name>` / site-private) starts
 at
-[stayturgid AGENTS.md](https://github.com/djbclark/stayturgid/blob/master/AGENTS.md)
+[stayturgid AGENTS.md](https://github.com/frdminc/stayturgid/blob/master/AGENTS.md)
 (`~/ops/stayturgid/AGENTS.md`). Independent projects like this one keep
 project knowledge in **their own** repo.
 

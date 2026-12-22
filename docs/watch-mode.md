@@ -140,7 +140,7 @@ stdout report.
   the clock columns align. The one exception: a row the operator gated for AI
   (omp) shows `(AI: Do not use without asking operator)` centered across its
   empty 5H and WEEK cells instead of arrows
-  ([`omp-cloud-credits.md`](omp-cloud-credits.md#operator-gate)).
+  ([`json-contract.md`](json-contract.md#omp--an-expiring-dollar-grant)).
 - `render_stderr_meta` content (collection time and collecting build, capacity blurb, collector errors),
   the AI line, and the matrix legend go **inside the screen, below the table**, not to stderr (stderr would
   corrupt the alternate-screen layout). Only the top `aiuse watch` bar stays above the table, so a short

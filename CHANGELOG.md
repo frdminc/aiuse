@@ -7,7 +7,7 @@ All notable changes to `aiuse`. Format follows
 history in [`docs/json-contract.md`](docs/json-contract.md#changelog).
 
 Releases before 3.9.0 are in the
-[GitHub releases](https://github.com/djbclark/aiuse/releases) and the git log
+[GitHub releases](https://github.com/frdminc/aiuse/releases) and the git log
 (`git log v3.8.0`). From 3.12.1 on, every release adds an entry here.
 
 ## [Unreleased]
@@ -171,15 +171,15 @@ expires_at` now keep their expiry as a credit note (`↓ 0 credits · expires in
 - OpenCode Go: when the usage API returns 403 (no active subscription for
   that key), the expired-plan placeholder now names the usage API and says
   the plan may have lapsed, instead of always attaching the console-API note
-  ([#73](https://github.com/djbclark/aiuse/pull/73)).
+  ([#73](https://github.com/frdminc/aiuse/pull/73)).
 
 ## [5.9.1] - 2026-12-02
 
 ### Fixed
 
 - `aiuse pool-of` route-grammar, gating-pool, and config validation hardening
-  ([#69](https://github.com/djbclark/aiuse/issues/69),
-  [#71](https://github.com/djbclark/aiuse/pull/71)):
+  ([#69](https://github.com/frdminc/aiuse/issues/69),
+  [#71](https://github.com/frdminc/aiuse/pull/71)):
   - Map `omp` (`anthropic:claude_api`, `anthropic:anthropic_api`,
     `openai:openai_api`) and `pi/anthropic/...` directly; reject unknown `omp`
     segments with exit 2.
@@ -200,8 +200,8 @@ expires_at` now keep their expiry as a credit note (`↓ 0 credits · expires in
 
 ### Added
 
-- `aiuse pool-of ROUTE...` ([#69](https://github.com/djbclark/aiuse/issues/69),
-  [#70](https://github.com/djbclark/aiuse/pull/70)):
+- `aiuse pool-of ROUTE...` ([#69](https://github.com/frdminc/aiuse/issues/69),
+  [#70](https://github.com/frdminc/aiuse/pull/70)):
   the pool id a harness route spends, e.g. `pi/clinepass-work/...` is
   `clinepass:default` and `claude/claude-opus-5-5` is `anthropic:subscription`.
   `--distinct` exits 1 when two routes share a pool; any route or config it
@@ -238,7 +238,7 @@ thought-thread`). Static and offline; see [`docs/seat-pools.md`](docs/seat-pools
 
 ### Investigated
 
-- [#68](https://github.com/djbclark/aiuse/issues/68) (a fresh `--available`
+- [#68](https://github.com/frdminc/aiuse/issues/68) (a fresh `--available`
   reading claimed codex exhausted while it served requests): the reading was
   true when taken. The new weekly window's anchor
   (2026-12-06T22:02:39Z minus 7 days) is the moment a limit-reset credit was
@@ -1014,7 +1014,7 @@ monthly_spend_limit = 100`). Anchors the spend meter in the `MONTH` column
 ### Added
 
 - ClinePass multi-account: one labelled row per account, with no false
-  disagreement ([#41](https://github.com/djbclark/aiuse/issues/41)).
+  disagreement ([#41](https://github.com/frdminc/aiuse/issues/41)).
 
 ## [3.9.4] - 2026-10-22
 
@@ -1076,42 +1076,42 @@ monthly_spend_limit = 100`). Anchors the spend meter in the `MONTH` column
 [5.11.4]: https://github.com/frdminc/aiuse/compare/v5.11.3...v5.11.4
 [5.11.3]: https://github.com/frdminc/aiuse/compare/v5.11.2...v5.11.3
 [5.11.2]: https://github.com/frdminc/aiuse/compare/v5.11.1...v5.11.2
-[5.1.3]: https://github.com/djbclark/aiuse/compare/v5.1.2...v5.1.3
-[5.9.1]: https://github.com/djbclark/aiuse/compare/v5.9.0...v5.9.1
-[5.9.0]: https://github.com/djbclark/aiuse/compare/v5.8.0...v5.9.0
-[5.8.0]: https://github.com/djbclark/aiuse/compare/v5.7.0...v5.8.0
-[5.7.0]: https://github.com/djbclark/aiuse/compare/v5.6.2...v5.7.0
-[5.6.2]: https://github.com/djbclark/aiuse/compare/v5.6.1...v5.6.2
-[5.6.1]: https://github.com/djbclark/aiuse/compare/v5.6.0...v5.6.1
-[5.6.0]: https://github.com/djbclark/aiuse/compare/v5.5.0...v5.6.0
-[5.5.0]: https://github.com/djbclark/aiuse/compare/v5.4.1...v5.5.0
-[5.4.1]: https://github.com/djbclark/aiuse/compare/v5.4.0...v5.4.1
-[5.4.0]: https://github.com/djbclark/aiuse/compare/v5.3.2...v5.4.0
-[5.3.2]: https://github.com/djbclark/aiuse/compare/v5.3.1...v5.3.2
-[5.3.1]: https://github.com/djbclark/aiuse/compare/v5.3.0...v5.3.1
-[5.3.0]: https://github.com/djbclark/aiuse/compare/v5.2.1...v5.3.0
-[5.2.1]: https://github.com/djbclark/aiuse/compare/v5.2.0...v5.2.1
-[5.2.0]: https://github.com/djbclark/aiuse/compare/v5.1.3...v5.2.0
-[4.1.2]: https://github.com/djbclark/aiuse/compare/v4.1.1...v4.1.2
-[4.1.1]: https://github.com/djbclark/aiuse/compare/v4.1.0...v4.1.1
-[4.1.0]: https://github.com/djbclark/aiuse/compare/v4.0.3...v4.1.0
-[4.0.3]: https://github.com/djbclark/aiuse/compare/v4.0.0...v4.0.3
-[4.0.0]: https://github.com/djbclark/aiuse/compare/v3.14.0...v4.0.0
-[3.14.0]: https://github.com/djbclark/aiuse/compare/v3.13.2...v3.14.0
-[3.13.2]: https://github.com/djbclark/aiuse/compare/v3.13.1...v3.13.2
-[3.13.1]: https://github.com/djbclark/aiuse/compare/v3.13.0...v3.13.1
-[3.13.0]: https://github.com/djbclark/aiuse/compare/v3.12.1...v3.13.0
-[3.12.1]: https://github.com/djbclark/aiuse/compare/v3.12.0...v3.12.1
-[3.12.0]: https://github.com/djbclark/aiuse/compare/v3.11.0...v3.12.0
-[3.11.0]: https://github.com/djbclark/aiuse/compare/v3.10.5...v3.11.0
-[3.10.5]: https://github.com/djbclark/aiuse/compare/v3.10.4...v3.10.5
-[3.10.4]: https://github.com/djbclark/aiuse/compare/v3.10.3...v3.10.4
-[3.10.3]: https://github.com/djbclark/aiuse/compare/v3.10.2...v3.10.3
-[3.10.2]: https://github.com/djbclark/aiuse/compare/v3.10.1...v3.10.2
-[3.10.1]: https://github.com/djbclark/aiuse/compare/v3.10.0...v3.10.1
-[3.10.0]: https://github.com/djbclark/aiuse/compare/v3.9.4...v3.10.0
-[3.9.4]: https://github.com/djbclark/aiuse/compare/v3.9.3...v3.9.4
-[3.9.3]: https://github.com/djbclark/aiuse/compare/v3.9.2...v3.9.3
-[3.9.2]: https://github.com/djbclark/aiuse/compare/v3.9.1...v3.9.2
-[3.9.1]: https://github.com/djbclark/aiuse/compare/v3.9.0...v3.9.1
-[3.9.0]: https://github.com/djbclark/aiuse/compare/v3.8.0...v3.9.0
+[5.1.3]: https://github.com/frdminc/aiuse/compare/v5.1.2...v5.1.3
+[5.9.1]: https://github.com/frdminc/aiuse/compare/v5.9.0...v5.9.1
+[5.9.0]: https://github.com/frdminc/aiuse/compare/v5.8.0...v5.9.0
+[5.8.0]: https://github.com/frdminc/aiuse/compare/v5.7.0...v5.8.0
+[5.7.0]: https://github.com/frdminc/aiuse/compare/v5.6.2...v5.7.0
+[5.6.2]: https://github.com/frdminc/aiuse/compare/v5.6.1...v5.6.2
+[5.6.1]: https://github.com/frdminc/aiuse/compare/v5.6.0...v5.6.1
+[5.6.0]: https://github.com/frdminc/aiuse/compare/v5.5.0...v5.6.0
+[5.5.0]: https://github.com/frdminc/aiuse/compare/v5.4.1...v5.5.0
+[5.4.1]: https://github.com/frdminc/aiuse/compare/v5.4.0...v5.4.1
+[5.4.0]: https://github.com/frdminc/aiuse/compare/v5.3.2...v5.4.0
+[5.3.2]: https://github.com/frdminc/aiuse/compare/v5.3.1...v5.3.2
+[5.3.1]: https://github.com/frdminc/aiuse/compare/v5.3.0...v5.3.1
+[5.3.0]: https://github.com/frdminc/aiuse/compare/v5.2.1...v5.3.0
+[5.2.1]: https://github.com/frdminc/aiuse/compare/v5.2.0...v5.2.1
+[5.2.0]: https://github.com/frdminc/aiuse/compare/v5.1.3...v5.2.0
+[4.1.2]: https://github.com/frdminc/aiuse/compare/v4.1.1...v4.1.2
+[4.1.1]: https://github.com/frdminc/aiuse/compare/v4.1.0...v4.1.1
+[4.1.0]: https://github.com/frdminc/aiuse/compare/v4.0.3...v4.1.0
+[4.0.3]: https://github.com/frdminc/aiuse/compare/v4.0.0...v4.0.3
+[4.0.0]: https://github.com/frdminc/aiuse/compare/v3.14.0...v4.0.0
+[3.14.0]: https://github.com/frdminc/aiuse/compare/v3.13.2...v3.14.0
+[3.13.2]: https://github.com/frdminc/aiuse/compare/v3.13.1...v3.13.2
+[3.13.1]: https://github.com/frdminc/aiuse/compare/v3.13.0...v3.13.1
+[3.13.0]: https://github.com/frdminc/aiuse/compare/v3.12.1...v3.13.0
+[3.12.1]: https://github.com/frdminc/aiuse/compare/v3.12.0...v3.12.1
+[3.12.0]: https://github.com/frdminc/aiuse/compare/v3.11.0...v3.12.0
+[3.11.0]: https://github.com/frdminc/aiuse/compare/v3.10.5...v3.11.0
+[3.10.5]: https://github.com/frdminc/aiuse/compare/v3.10.4...v3.10.5
+[3.10.4]: https://github.com/frdminc/aiuse/compare/v3.10.3...v3.10.4
+[3.10.3]: https://github.com/frdminc/aiuse/compare/v3.10.2...v3.10.3
+[3.10.2]: https://github.com/frdminc/aiuse/compare/v3.10.1...v3.10.2
+[3.10.1]: https://github.com/frdminc/aiuse/compare/v3.10.0...v3.10.1
+[3.10.0]: https://github.com/frdminc/aiuse/compare/v3.9.4...v3.10.0
+[3.9.4]: https://github.com/frdminc/aiuse/compare/v3.9.3...v3.9.4
+[3.9.3]: https://github.com/frdminc/aiuse/compare/v3.9.2...v3.9.3
+[3.9.2]: https://github.com/frdminc/aiuse/compare/v3.9.1...v3.9.2
+[3.9.1]: https://github.com/frdminc/aiuse/compare/v3.9.0...v3.9.1
+[3.9.0]: https://github.com/frdminc/aiuse/compare/v3.8.0...v3.9.0

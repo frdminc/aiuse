@@ -13,7 +13,7 @@ window, or Anthropic 429 retry-after parsed from omp's own logs), gating
 until its own reset regardless of missing/stale Claude readings;
 `aiuse gate status|clear`; the watch `a` sweep leaves deprecated collectors
 (caut, caam, OpenUsage) at their configured state
-([`omp-cloud-credits.md`](docs/omp-cloud-credits.md)).
+([`omp-cloud-credits.md`](omp-cloud-credits.md)).
 **Schema 1.1 (2026-10-03):** self-describing output — per-window
 `state`/`pool_family`, per-account `usable_now`/`binding_window`/`available_at`/
 `age_seconds`, top-level `summary_lines`/`semantics`, `aiuse --available
@@ -21,7 +21,7 @@ until its own reset regardless of missing/stale Claude readings;
 `aiuse note-exhausted` (expiring agent-reported overrides), cache file mirrors
 the envelope under `snapshot`, serve default port moved to **28787** with
 fail-loudly + `/v1/health` identity. Operator's `aiuse-pools` stopgap can be
-replaced by `aiuse --available`. See [`docs/json-contract.md`](docs/json-contract.md)
+replaced by `aiuse --available`. See [`docs/json-contract.md`](json-contract.md)
 "How to read this".
 **Schema 1.8 (released in 5.4.0, 2026-11-22):** `available_at` is the latest reset among depleted
 windows; the Argon model map follows the reported windows; `--available --json`
@@ -34,7 +34,7 @@ collected the data — on the `--json` / `--available` / serve envelopes, the
 sample; human output reads `Collected by aiuse X.Y.Z at …` and shows the
 version once per screen (a loaded snapshot shows its recorded build, `aiuse ?`
 when none). Lets history from a buggy build be found and corrected
-([`docs/data-corrections.md`](docs/data-corrections.md)). The watch board
+([`docs/data-corrections.md`](data-corrections.md)). The watch board
 puts that meta line on the AI line's row when both fit.
 **Schema 1.2 (2026-10-12):** per-window pace (`pace_percent`, `pace_ratio`), per-account `overall_pace_percent`, PACE column replaces `$ UNUSED` in clock matrix with cell-level signed pace percentages and lined-up notes; pace in `summary_lines` and `aiuse --available`. Early readings (under 10% of the window elapsed) are marked `~` (JSON `pace_early`, `overall_pace_early`; released 3.4.1).
 
@@ -54,7 +54,7 @@ are not detected. Explicit omp source pins suppress this row.
 Matrix scope: `openai-api`; pool key: `omp_openai`.
 See [`json-contract.md`](json-contract.md).
 The
-per-release narrative lives in [`docs/handoffs/`](docs/handoffs/); this line
+per-release narrative lives in [`docs/handoffs/`](handoffs/); this line
 tracks only what a fresh session must know. **22 registered collectors**
 (cswap, CodexBar, caut, caam, OpenUsage.ai/.sh, OpenCode Go/Zen, tokscale,
 hermes, muse, qwencloud, bailian, openrouter, deepseek, rfab, clinepass,
@@ -80,17 +80,17 @@ A stale-while-revalidate answer from that server (rows' `updatedAt` older than
 330 s) is re-requested until it advances, then falls back to the CLI.
 Grok rows carry both meters — the SuperGrok plan window (hourly/daily/weekly/
 monthly reset parsed from the billing API's `currentPeriod`, see
-[`docs/grok-quota.md`](docs/grok-quota.md)) beside the prepaid wallet — and a
+[`docs/grok-quota.md`](grok-quota.md)) beside the prepaid wallet — and a
 wallet note never suppresses reset cells in the matrix. Account rows in
 `aiuse --json` carry **`cli_binary`**: the local CLI that
 _spends_ each provider's quota, not the quota-measurement tool a collector
-shells out to — see [`docs/json-contract.md`](docs/json-contract.md) and
+shells out to — see [`docs/json-contract.md`](json-contract.md) and
 README's "Which vendor CLI is which". Prepaid/`n/a` band; history learning
 `auto`. **Attribution (3.2.0):** the LaunchAgent fires `aiuse sample` every 3
 minutes (it collects hourly when idle, every 15 min when a window moved, every
 3 min in a burst), each snapshot carries a tokscale token ledger, and
 `aiuse attribute` sets quota burned beside tokens per client — see
-[`docs/attribution.md`](docs/attribution.md). Normal CLI **always
+[`docs/attribution.md`](attribution.md). Normal CLI **always
 live-collects** (scheduled snapshots densify History only); `aiuse watch`
 reuses a fresh snapshot instead, after re-reading `config.toml`, and skips one
 collected under a different disable list or collector switch. Watch keys:
@@ -126,5 +126,5 @@ now follows SCOPE; JSON carries `spent_usd`, `requires_operator_approval` and
 operator. See [`docs/omp-cloud-credits.md`](omp-cloud-credits.md).
 **No mandatory
 numbered step.** Open-ended
-"what next?" → [`docs/next-options.md`](docs/next-options.md) +
-[`docs/handoffs/`](docs/handoffs/) — **do not restart at Step 1**.
+"what next?" → [`docs/next-options.md`](next-options.md) +
+[`docs/handoffs/`](handoffs/) — **do not restart at Step 1**.

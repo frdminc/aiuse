@@ -2,7 +2,7 @@
 
 Related reading: [`AGENTS.md`](../AGENTS.md) · [`README.md`](../README.md) ·
 [`docs/provider-identity.md`](provider-identity.md) ·
-[`docs/usage-sources.md`](usage-sources.md) if present
+[`docs/acp-usage.md`](acp-usage.md)
 
 [Paseo](https://paseo.sh/) is a local daemon that manages coding agents
 (Claude Code, Codex, Copilot, …) and keeps logins for those providers. Its
