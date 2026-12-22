@@ -1,6 +1,7 @@
 """Collect API usage from local Hermes agent sessions."""
 
 import json
+import math
 from pathlib import Path
 
 from aiuse.models import (
@@ -9,6 +10,24 @@ from aiuse.models import (
     UsageCredits,
     canonical_provider,
 )
+
+
+def _non_negative_finite_float(value: object) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return 0.0
+    try:
+        result = float(value)
+    except OverflowError:
+        return 0.0
+    if not math.isfinite(result) or result <= 0.0:
+        return 0.0
+    return result
+
+
+def _non_negative_int(value: object) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return 0
+    return value
 
 
 def collect_hermes(*, timeout: float = 45.0) -> list[AccountUsage]:
@@ -23,13 +42,13 @@ def collect_hermes(*, timeout: float = 45.0) -> list[AccountUsage]:
     tokens_out_by_provider: dict[str, int] = {}
     failures_by_provider: dict[str, list[str]] = {}
 
-    for path in base_dir.glob("*/latest-usage.json"):
+    for path in sorted(base_dir.glob("*/latest-usage.json")):
         if not path.is_file():
             continue
         try:
             with open(path, encoding="utf-8") as f:
                 data = json.load(f)
-        except (OSError, json.JSONDecodeError):
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError, RecursionError, ValueError):
             continue
 
         if not isinstance(data, dict):
@@ -48,19 +67,11 @@ def collect_hermes(*, timeout: float = 45.0) -> list[AccountUsage]:
             else:
                 provider = "unknown"
 
-        cost = data.get("estimated_cost_usd")
-        if not isinstance(cost, (int, float)):
-            cost = 0.0
+        cost = _non_negative_finite_float(data.get("estimated_cost_usd"))
+        tokens_in = _non_negative_int(data.get("input_tokens"))
+        tokens_out = _non_negative_int(data.get("output_tokens"))
 
-        tokens_in = data.get("input_tokens")
-        if not isinstance(tokens_in, int):
-            tokens_in = 0
-
-        tokens_out = data.get("output_tokens")
-        if not isinstance(tokens_out, int):
-            tokens_out = 0
-
-        costs_by_provider[provider] = costs_by_provider.get(provider, 0.0) + float(cost)
+        costs_by_provider[provider] = costs_by_provider.get(provider, 0.0) + cost
         tokens_in_by_provider[provider] = tokens_in_by_provider.get(provider, 0) + tokens_in
         tokens_out_by_provider[provider] = tokens_out_by_provider.get(provider, 0) + tokens_out
 
