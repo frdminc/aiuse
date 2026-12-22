@@ -2,15 +2,18 @@
 
 import copy
 import json
+import math
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from threading import Event
+from types import SimpleNamespace
 
 import pytest
 
 from aiuse import credits_override as co
 from aiuse import openai_cost as oc
 from aiuse.analysis.pace import matrix_pool_scope
+from aiuse.collectors import throttle
 from aiuse.models import AccountUsage, Snapshot
 
 NOW = datetime(2026, 11, 3, 12, tzinfo=UTC)
@@ -288,3 +291,241 @@ def test_replacement_pi_grant_expiry_is_authoritative(credit_files, old_expired,
     assert account["billing_kind"] == ("subscription_window" if new_expires else "prepaid_balance")
     assert not account.get("reading_expired")
     assert not account.get("grant_expired")
+
+
+class _OverflowTimestampDatetime(datetime):
+    def timestamp(self) -> float:
+        raise OverflowError("timestamp out of range")
+
+
+class _InfTimestampDatetime(datetime):
+    def timestamp(self) -> float:
+        return float("inf")
+
+
+class _OsErrorTimestampDatetime(datetime):
+    def timestamp(self) -> float:
+        raise OSError("timestamp conversion failed")
+
+
+class _ValueErrorTimestampDatetime(datetime):
+    def timestamp(self) -> float:
+        raise ValueError("invalid timestamp value")
+
+
+@pytest.mark.parametrize("which", ["starting_at", "ending_at", "after"])
+@pytest.mark.parametrize(
+    "bad_cls",
+    [_OverflowTimestampDatetime, _OsErrorTimestampDatetime, _ValueErrorTimestampDatetime, _InfTimestampDatetime],
+)
+def test_fetch_spend_usd_invalid_timestamp_fails_closed(which, bad_cls):
+    bad_dt = bad_cls(2026, 11, 3, 12, tzinfo=UTC)
+    kwargs = {"ending_at": NOW, "after": NOW}
+    starting_at = NOW - timedelta(days=2)
+    if which == "starting_at":
+        starting_at = bad_dt
+    else:
+        kwargs[which] = bad_dt
+    calls = []
+
+    def fetch(url, headers, timeout):
+        calls.append(url)
+        return 200, report()
+
+    with pytest.raises(oc.CostReportError, match="invalid timestamp"):
+        oc.fetch_spend_usd("synthetic-test-token", starting_at, fetch=fetch, **kwargs)
+    assert calls == []
+
+
+def test_fetch_spend_usd_rejects_overflow_and_nonfinite_post_console(monkeypatch):
+    def fetch_overflow(url, headers, timeout):
+        payload = {
+            "data": [
+                bucket(NOW - timedelta(days=2), NOW - timedelta(days=1), 1e308),
+                bucket(NOW - timedelta(days=1), NOW, 1e308),
+            ],
+            "has_more": False,
+            "next_page": None,
+        }
+        return 200, json.dumps(payload).encode()
+
+    with pytest.raises(oc.CostReportError, match="empty or invalid cost report"):
+        oc.fetch_spend_usd(
+            "synthetic-test-token",
+            NOW - timedelta(days=3),
+            ending_at=NOW,
+            after=NOW - timedelta(days=2),
+            fetch=fetch_overflow,
+        )
+
+    # Construct distinct total (15.0) and post_console (5.0) values so only post_console hits the check.
+    def fetch_distinct_totals(url, headers, timeout):
+        payload = {
+            "data": [
+                bucket(NOW - timedelta(days=3), NOW - timedelta(days=2), 10.0),
+                bucket(NOW - timedelta(days=2), NOW - timedelta(days=1), 2.0),
+                bucket(NOW - timedelta(days=1), NOW, 3.0),
+            ],
+            "has_more": False,
+            "next_page": None,
+        }
+        return 200, json.dumps(payload).encode()
+
+    real_isfinite = math.isfinite
+    monkeypatch.setattr(oc, "math", SimpleNamespace(isfinite=lambda x: False if x == 5.0 else real_isfinite(x)))
+    with pytest.raises(oc.CostReportError, match="empty or invalid cost report"):
+        oc.fetch_spend_usd(
+            "synthetic-test-token",
+            NOW - timedelta(days=3),
+            ending_at=NOW,
+            after=NOW - timedelta(days=2),
+            fetch=fetch_distinct_totals,
+        )
+
+
+_MISSING = object()
+
+
+@pytest.mark.parametrize("field", ["total_usd", "remaining_usd"])
+@pytest.mark.parametrize(
+    "bad_value",
+    [_MISSING, None, True, False, "10", float("nan"), float("inf"), float("-inf"), 10**400, -1, -0.01],
+)
+def test_refresh_rejects_invalid_console_numbers(credit_files, monkeypatch, field, bad_value):
+    monkeypatch.setenv(oc.KEY_ENV, "synthetic-test-token")
+    base = grant(observed=NOW - timedelta(hours=1))
+    console = dict(base)
+    if bad_value is _MISSING:
+        console.pop(field)
+    else:
+        console[field] = bad_value
+    monkeypatch.setattr(co, "load_file_entry", lambda *args, **kwargs: console)
+    calls = []
+
+    def fetch(url, headers, timeout):
+        calls.append(url)
+        return 200, report()
+
+    with pytest.raises(oc.CostReportError, match=f"invalid console {field}"):
+        oc.refresh(now=NOW, fetch=fetch)
+    assert calls == []
+    assert not co.readings_file().exists()
+
+
+@pytest.mark.parametrize(
+    "spend_result",
+    [(float("inf"), 0.0), (float("nan"), 0.0), (0.0, float("inf")), (0.0, float("nan"))],
+)
+def test_refresh_rejects_nonfinite_remaining_balance(credit_files, monkeypatch, spend_result):
+    monkeypatch.setenv(oc.KEY_ENV, "synthetic-test-token")
+    grant(observed=NOW - timedelta(hours=1))
+    monkeypatch.setattr(oc, "fetch_spend_usd", lambda *args, **kwargs: spend_result)
+    with pytest.raises(oc.CostReportError, match="invalid remaining balance"):
+        oc.refresh(now=NOW)
+    assert not co.readings_file().exists()
+
+
+def test_negative_zero_is_normalized(credit_files, monkeypatch):
+    assert math.copysign(1.0, oc._normalize_zero(-0.0)) > 0
+    assert math.copysign(1.0, oc._finite_nonneg_float(-0.0, "test")) > 0
+
+    total, post = oc.fetch_spend_usd(
+        "synthetic-test-token",
+        NOW - timedelta(days=2),
+        ending_at=NOW,
+        after=NOW - timedelta(days=1),
+        fetch=fetch_report(-0.0),
+    )
+    assert total == 0.0
+    assert post == 0.0
+    assert math.copysign(1.0, total) > 0
+    assert math.copysign(1.0, post) > 0
+
+    monkeypatch.setenv(oc.KEY_ENV, "synthetic-test-token")
+    console = {**grant(remaining=0, observed=NOW - timedelta(hours=1)), "total_usd": 100.0, "remaining_usd": -0.0}
+    monkeypatch.setattr(co, "load_file_entry", lambda *args, **kwargs: console)
+    monkeypatch.setattr(oc, "fetch_spend_usd", lambda *args, **kwargs: (-0.0, -0.0))
+    entry = oc.refresh(now=NOW)
+    assert entry["total_usd"] == 100.0
+    assert entry["remaining_usd"] == 0.0
+    assert math.copysign(1.0, entry["remaining_usd"]) > 0
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        None,
+        [],
+        "bad",
+        123,
+        True,
+        {"collectors": None},
+        {"collectors": []},
+        {"collectors": True},
+        {"collectors": 42},
+        {"collectors": "openai_cost"},
+    ],
+)
+def test_refresh_during_collection_guards_non_dict_config_and_collectors(credit_files, monkeypatch, config):
+    calls = []
+    monkeypatch.setattr(oc, "_http_get", lambda *args: (calls.append(args), (200, b"{}"))[1])
+    snapshot = Snapshot(collected_at=NOW, accounts=[])
+    oc.refresh_during_collection(snapshot, config)
+    assert snapshot.collector_errors == []
+    assert calls == []
+
+
+@pytest.mark.parametrize("current", ["bad", 123, True, []])
+def test_refresh_during_collection_handles_non_dict_current_override(credit_files, monkeypatch, current):
+    monkeypatch.setattr(throttle, "throttle_dir", lambda: credit_files / "throttle")
+    monkeypatch.setattr(oc, "utcnow", lambda: NOW)
+    monkeypatch.setattr(throttle, "utcnow", lambda: NOW)
+    monkeypatch.setattr(co, "load_overrides", lambda *args, **kwargs: {"pi": current})
+    refreshed = []
+    monkeypatch.setattr(oc, "refresh", lambda **kwargs: refreshed.append(kwargs) or {})
+    snapshot = Snapshot(collected_at=NOW, accounts=[])
+    oc.refresh_during_collection(snapshot, {"collectors": {"openai_cost": {"enabled": True}}})
+    assert snapshot.collector_errors == []
+    assert len(refreshed) == 1
+
+
+@pytest.mark.parametrize(
+    "raw_timeout,expected",
+    [
+        (float("nan"), 45.0),
+        (float("inf"), 45.0),
+        (float("-inf"), 45.0),
+        (0, 45.0),
+        (0.0, 45.0),
+        (-5.0, 45.0),
+        (True, 45.0),
+        (False, 45.0),
+        (10**400, 45.0),
+        ("10", 45.0),
+        (None, 45.0),
+        (5.0, 5.0),
+        (120.0, 45.0),
+    ],
+)
+def test_bounded_fetch_sanitizes_invalid_timeout(credit_files, monkeypatch, raw_timeout, expected):
+    monkeypatch.setattr(throttle, "throttle_dir", lambda: credit_files / "throttle")
+    monkeypatch.setattr(oc, "utcnow", lambda: NOW)
+    monkeypatch.setattr(throttle, "utcnow", lambda: NOW)
+    monkeypatch.setattr(oc, "time", SimpleNamespace(monotonic=lambda: 100.0))
+    monkeypatch.setattr(co, "load_overrides", lambda *args, **kwargs: {})
+    seen_timeouts = []
+
+    def fake_http_get(url, headers, timeout):
+        seen_timeouts.append(timeout)
+        return 200, b"{}"
+
+    def fake_refresh(*, now, fetch):
+        fetch("https://example.invalid/costs", {"Authorization": "Bearer test"}, raw_timeout)
+        return {}
+
+    monkeypatch.setattr(oc, "_http_get", fake_http_get)
+    monkeypatch.setattr(oc, "refresh", fake_refresh)
+    snapshot = Snapshot(collected_at=NOW, accounts=[])
+    oc.refresh_during_collection(snapshot, {"collectors": {"openai_cost": {"enabled": True}}})
+    assert snapshot.collector_errors == []
+    assert seen_timeouts == [expected]

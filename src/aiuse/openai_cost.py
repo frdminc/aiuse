@@ -30,6 +30,32 @@ KEY_ENV = "OPENAI_ADMIN_KEY"
 MAX_PAGES = 20
 
 
+def _normalize_zero(value: float) -> float:
+    return 0.0 if value == 0 else value
+
+
+def _to_timestamp(dt: datetime) -> float:
+    try:
+        ts = dt.timestamp()
+    except (OverflowError, OSError, ValueError):
+        raise CostReportError("invalid timestamp") from None
+    if not math.isfinite(ts):
+        raise CostReportError("invalid timestamp")
+    return ts
+
+
+def _finite_nonneg_float(value: object, label: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise CostReportError(f"invalid {label}")
+    try:
+        parsed = float(value)
+    except (ValueError, OverflowError):
+        raise CostReportError(f"invalid {label}") from None
+    if not math.isfinite(parsed) or parsed < 0:
+        raise CostReportError(f"invalid {label}")
+    return _normalize_zero(parsed)
+
+
 def fetch_spend_usd(
     api_key: str,
     starting_at: datetime,
@@ -41,9 +67,12 @@ def fetch_spend_usd(
     """Return total USD cost and cost in buckets ending after the console reading."""
     fetch = fetch or _http_get
     headers = {"Authorization": f"Bearer {api_key}", "Accept": "application/json"}
+    start_ts = _to_timestamp(starting_at)
+    end_ts = _to_timestamp(ending_at)
+    after_ts = _to_timestamp(after)
     params = {
-        "start_time": str(int(starting_at.timestamp())),
-        "end_time": str(int(ending_at.timestamp())),
+        "start_time": str(int(start_ts)),
+        "end_time": str(int(end_ts)),
         "bucket_width": "1d",
         "limit": "180",
     }
@@ -91,14 +120,14 @@ def fetch_spend_usd(
                 if not math.isfinite(cost) or cost < 0:
                     raise CostReportError("invalid or negative cost; manual reconciliation required")
                 total += cost
-                if end > after.timestamp():
+                if end > after_ts:
                     post_console += cost
         if type(payload.get("has_more")) is not bool:
             raise CostReportError("missing pagination status")
         if not payload["has_more"]:
-            if not buckets or not math.isfinite(total):
+            if not buckets or not math.isfinite(total) or not math.isfinite(post_console):
                 raise CostReportError("empty or invalid cost report")
-            return total, post_console
+            return _normalize_zero(total), _normalize_zero(post_console)
         page = payload.get("next_page")
         if not isinstance(page, str) or not page or page in pages:
             raise CostReportError("invalid or repeated pagination cursor")
@@ -117,14 +146,20 @@ def refresh(*, now: datetime | None = None, fetch: Fetch | None = None) -> dict[
     granted = co.parse_dt(console.get("granted_at")) if console else None
     if console is None or granted is None:
         raise CostReportError("no verified Pi grant; record total, granted-at and console balance first")
-    total, expires = float(console["total_usd"]), co.parse_dt(console.get("expires_at"))
+    total = _finite_nonneg_float(console.get("total_usd"), "console total_usd")
+    console_remaining = _finite_nonneg_float(console.get("remaining_usd"), "console remaining_usd")
+    expires = co.parse_dt(console.get("expires_at"))
     observed = co.parse_dt(console.get("observed_at"))
     if granted >= now or observed is None or observed > now or (expires is not None and expires <= now):
         raise CostReportError("grant or console timestamps are not usable")
     if now - observed > co.OVERRIDE_MAX_AGE:
         raise CostReportError("console observation older than 7 days; record a new verified cash observation")
     spent, post_console = fetch_spend_usd(key, granted, ending_at=now, after=observed, fetch=fetch)
-    remaining = max(0.0, min(total - spent, float(console["remaining_usd"]) - post_console))
+    total_balance = total - spent
+    anchor_balance = console_remaining - post_console
+    if not math.isfinite(total_balance) or not math.isfinite(anchor_balance):
+        raise CostReportError("invalid remaining balance")
+    remaining = _normalize_zero(max(0.0, min(total_balance, anchor_balance)))
     entry = {
         "total_usd": total,
         "remaining_usd": remaining,
@@ -153,13 +188,16 @@ def run_refresh_credits() -> int:
     return 0
 
 
-def refresh_during_collection(snapshot: Snapshot, config: dict[str, Any]) -> None:
+def refresh_during_collection(snapshot: Snapshot, config: Any) -> None:
     """Opt-in refresh before the normal credit overlay; never resolve credentials."""
     from aiuse.collectors.throttle import QueryGate
     from aiuse.config import requested_providers
     from aiuse.usage_sources import pinned_usage_source
 
-    section = (config.get("collectors") or {}).get("openai_cost")
+    if not isinstance(config, dict):
+        return
+    collectors = config.get("collectors")
+    section = collectors.get("openai_cost") if isinstance(collectors, dict) else None
     enabled = section is True or (isinstance(section, dict) and section.get("enabled") is True)
     if not enabled or co._config_hides_omp(config, "pi"):
         return
@@ -187,7 +225,7 @@ def refresh_during_collection(snapshot: Snapshot, config: dict[str, Any]) -> Non
                 return
             now = utcnow()
             current = co.load_overrides(config, now=now).get("pi")
-            observed = co.parse_dt(current.get("observed_at")) if current else None
+            observed = co.parse_dt(current.get("observed_at")) if isinstance(current, dict) else None
             if observed is not None and 0 <= (now - observed).total_seconds() < 900:
                 note("OpenAI credit observation younger than 15 minutes; refresh not needed")
                 return
@@ -195,9 +233,20 @@ def refresh_during_collection(snapshot: Snapshot, config: dict[str, Any]) -> Non
 
             def bounded_fetch(url: str, headers: Any, timeout: float) -> tuple[int, bytes]:
                 remaining = deadline - time.monotonic()
-                if remaining <= 0:
+                if not math.isfinite(remaining) or remaining <= 0:
                     raise CostReportError("automatic refresh deadline exceeded")
-                result = _http_get(url, headers, min(timeout, remaining))
+                raw_timeout: object = timeout
+                eff_timeout = remaining
+                if not isinstance(raw_timeout, bool) and isinstance(raw_timeout, (int, float)):
+                    try:
+                        parsed_timeout = float(raw_timeout)
+                    except (ValueError, OverflowError):
+                        parsed_timeout = remaining
+                    if math.isfinite(parsed_timeout) and parsed_timeout > 0:
+                        eff_timeout = min(parsed_timeout, remaining)
+                if not math.isfinite(eff_timeout) or eff_timeout <= 0:
+                    raise CostReportError("automatic refresh deadline exceeded")
+                result = _http_get(url, headers, eff_timeout)
                 if time.monotonic() > deadline:
                     raise CostReportError("automatic refresh deadline exceeded")
                 return result
