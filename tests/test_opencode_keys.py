@@ -1,4 +1,6 @@
+import math
 import subprocess
+import sys
 import threading
 import time
 from types import SimpleNamespace
@@ -300,3 +302,189 @@ def test_vault_lookup_caps_per_key_timeout_at_15s_and_tracks_deadline(monkeypatc
     resolve_opencode_api_keys({}, 2.0, allow_vault=True)
     assert len(timeouts) == 4
     assert all(0.1 <= t <= 2.0 for t in timeouts)
+
+
+_INVALID_TIMEOUTS = [
+    10**400,
+    -(10**400),
+    float("nan"),
+    float("inf"),
+    float("-inf"),
+    True,
+    False,
+    0,
+    -5,
+]
+
+
+@pytest.mark.parametrize("bad_timeout", [*_INVALID_TIMEOUTS, "5", None])
+def test_safe_timeout_falls_back_to_default_and_clamps_small_positive(bad_timeout):
+    assert opencode_keys._safe_timeout(bad_timeout) == opencode_keys._SECRETSPEC_TIMEOUT
+    assert opencode_keys._safe_timeout(0.05) == 0.1
+    assert opencode_keys._safe_timeout(0, default=0.05) == 0.1
+
+
+@pytest.mark.parametrize("bad_timeout", [*_INVALID_TIMEOUTS, 1e308])
+def test_invalid_timeout_uses_finite_bounded_value_for_vault_leader(monkeypatch, bad_timeout):
+    timeouts: list[float] = []
+
+    def fake_run(command, **kwargs):
+        timeouts.append(kwargs["timeout"])
+        value = _KEYS.get(command[2], "")
+        return SimpleNamespace(returncode=0 if value else 1, stdout=f"{value}\n")
+
+    _patch_vault(monkeypatch, fake_run)
+
+    specs = resolve_opencode_api_keys({}, bad_timeout, allow_vault=True)
+    assert specs is not None
+    assert len(timeouts) == 4
+    assert all(isinstance(t, float) and math.isfinite(t) and 0.1 <= t <= 15.0 for t in timeouts)
+
+    timeouts.clear()
+    result = opencode_keys._vault_get("sudo-secretspec", "OPENCODE_GO_API_KEY_DJBCLARK", bad_timeout)
+    assert result == "oc_test_djbclark"
+    assert len(timeouts) == 1
+    assert isinstance(timeouts[0], float) and math.isfinite(timeouts[0]) and 0.1 <= timeouts[0] <= 15.0
+
+
+@pytest.mark.parametrize("bad_timeout", _INVALID_TIMEOUTS)
+def test_invalid_timeout_uses_finite_bounded_wait_for_vault_follower(monkeypatch, bad_timeout):
+    wait_timeouts: list[float | None] = []
+    run_timeouts: list[float] = []
+    first_entered = threading.Event()
+    release = threading.Event()
+
+    class _RecordingEvent:
+        def __init__(self) -> None:
+            self._event = threading.Event()
+
+        def set(self) -> None:
+            self._event.set()
+
+        def wait(self, timeout: float | None = None) -> bool:
+            wait_timeouts.append(timeout)
+            return self._event.wait(timeout)
+
+    class _RecordingFlight(opencode_keys._VaultFlight):
+        def __init__(self) -> None:
+            super().__init__()
+            self.done = _RecordingEvent()
+
+    def fake_run(command, **kwargs):
+        run_timeouts.append(kwargs["timeout"])
+        if len(run_timeouts) == 1:
+            first_entered.set()
+            assert release.wait(3)
+        value = _KEYS.get(command[2], "")
+        return SimpleNamespace(returncode=0 if value else 1, stdout=f"{value}\n")
+
+    _patch_vault(monkeypatch, fake_run)
+    monkeypatch.setattr(opencode_keys, "_VaultFlight", _RecordingFlight)
+
+    results: list[list[tuple[str, str]]] = []
+    errors: list[BaseException] = []
+
+    def worker() -> None:
+        try:
+            results.append(opencode_keys._keys_from_vault(bad_timeout))
+        except BaseException as exc:
+            errors.append(exc)
+
+    leader = threading.Thread(target=worker)
+    leader.start()
+    assert first_entered.wait(2)
+    follower = threading.Thread(target=worker)
+    follower.start()
+    _wait_for_joiner()
+    release.set()
+    leader.join(3)
+    follower.join(3)
+    assert not leader.is_alive()
+    assert not follower.is_alive()
+
+    assert errors == []
+    assert opencode_keys._vault_flight is None
+    assert len(results) == 2
+    assert results[0] == results[1]
+    assert len(wait_timeouts) == 1
+    assert isinstance(wait_timeouts[0], float)
+    assert math.isfinite(wait_timeouts[0])
+    assert (
+        0.1 + 1.0 <= wait_timeouts[0] <= opencode_keys._SECRETSPEC_TIMEOUT * len(opencode_keys._VAULT_KEY_NAMES) + 1.0
+    )
+    assert wait_timeouts[0] == opencode_keys._SECRETSPEC_TIMEOUT + 1.0
+    assert len(run_timeouts) == 4
+    assert all(isinstance(t, float) and math.isfinite(t) and 0.1 <= t <= 15.0 for t in run_timeouts)
+
+
+def test_non_utf8_subprocess_output_uses_replace_without_crashing(monkeypatch):
+    real_run = subprocess.run
+    seen_errors: list[str | None] = []
+
+    def fake_run(command, **kwargs):
+        seen_errors.append(kwargs.get("errors"))
+        if command[1] == "get":
+            snippet = "import sys; sys.stdout.buffer.write(b'oc_abc\\xff\\xfe\\n')"
+        else:
+            snippet = "import sys; sys.stdout.buffer.write(b\"* opencode 'djb'\\xff\\n\")"
+        return real_run([sys.executable, "-c", snippet], **kwargs)
+
+    monkeypatch.setattr(
+        "aiuse.collectors.opencode_keys.shutil.which",
+        lambda name: f"/{name}" if name in {"sudo-secretspec", "oc-go-key"} else None,
+    )
+    monkeypatch.setattr("aiuse.collectors.opencode_keys.subprocess.run", fake_run)
+
+    key = opencode_keys._vault_get("/sudo-secretspec", "OPENCODE_GO_API_KEY_DJBCLARK", 5.0)
+    assert key == "oc_abc\ufffd\ufffd"
+
+    active = opencode_keys._active_credential_label()
+    assert active == "djb"
+    assert seen_errors == ["replace", "replace"]
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [
+        UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte"),
+        ValueError("invalid argument"),
+    ],
+)
+def test_subprocess_decode_and_value_errors_return_none(monkeypatch, exc):
+    def fake_run(*_args, **_kwargs):
+        raise exc
+
+    monkeypatch.setattr(
+        "aiuse.collectors.opencode_keys.shutil.which",
+        lambda name: f"/{name}" if name in {"sudo-secretspec", "oc-go-key"} else None,
+    )
+    monkeypatch.setattr("aiuse.collectors.opencode_keys.subprocess.run", fake_run)
+
+    assert opencode_keys._vault_get("/sudo-secretspec", "OPENCODE_GO_API_KEY_DJBCLARK", 5.0) is None
+    assert opencode_keys._active_credential_label() is None
+
+
+def test_keys_from_mapping_and_display_label_ignore_non_string_entries():
+    env = {
+        123: "oc_bad_key",
+        None: "oc_none_key",
+        "OPENCODE_GO_API_KEY_DJBCLARK": 12345,
+        "OPENCODE_GO_API_KEY_DCLARKUS": True,
+        "OPENCODE_GO_API_KEY_TECHNOEUPHORA": None,
+        "OPENCODE_GO_API_KEY": "  oc_base  ",
+        "OPENCODE_GO_API_KEY_ZETA": " oc_zeta ",
+        "OPENCODE_GO_API_KEY_ALPHA": " oc_alpha ",
+        "OPENCODE_GO_API_KEY_EMPTY": "   ",
+        "OPENCODE_GO_API_KEY_BADVAL": ["oc_list"],
+        "OTHER_KEY": "oc_other",
+    }
+    assert opencode_keys._keys_from_mapping(env) == [
+        ("OPENCODE_GO_API_KEY", "oc_base"),
+        ("OPENCODE_GO_API_KEY_ALPHA", "oc_alpha"),
+        ("OPENCODE_GO_API_KEY_ZETA", "oc_zeta"),
+    ]
+    assert display_label(123, None) == "123"
+    assert display_label(["x"], "dclark") == "['x']"
+    assert display_label("OPENCODE_GO_API_KEY_DCLARKUS", 123) == "dclark"
+    assert display_label("OPENCODE_GO_API_KEY_DCLARKUS", "dclark") == "*dclark"
+    assert display_label("OPENCODE_GO_API_KEY_ALPHA", "alpha") == "*alpha"

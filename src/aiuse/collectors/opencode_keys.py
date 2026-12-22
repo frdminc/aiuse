@@ -11,6 +11,7 @@ written to config, snapshots, logs, or error text.
 
 from __future__ import annotations
 
+import math
 import re
 import shutil
 import subprocess
@@ -36,6 +37,7 @@ _VAULT_KEY_NAMES = (
     "OPENCODE_GO_API_KEY",
 )
 _SECRETSPEC_TIMEOUT = 15.0
+_MAX_VAULT_TIMEOUT = _SECRETSPEC_TIMEOUT * len(_VAULT_KEY_NAMES)
 _ACTIVE_LINE = re.compile(r"^\*\s+opencode\s+'([^']+)'")
 # Go and Zen collect in parallel. Each would otherwise start the same
 # sudo-secretspec get, and the two clients stall each other past this cap.
@@ -76,11 +78,14 @@ def resolve_opencode_api_keys(
 
 def display_label(secret_name: str, active: str | None) -> str:
     """Board label for one vault secret, starred when it is the active credential."""
-    label = _KEY_LABELS.get(secret_name)
-    if label is None and secret_name.startswith(f"{_KEY_PREFIX}_"):
-        label = secret_name.removeprefix(f"{_KEY_PREFIX}_").lower()
-    label = label or secret_name
-    if active and label == active:
+    raw_name: object = secret_name
+    name = raw_name if isinstance(raw_name, str) else str(raw_name)
+    label = _KEY_LABELS.get(name)
+    if label is None and name.startswith(f"{_KEY_PREFIX}_"):
+        label = name.removeprefix(f"{_KEY_PREFIX}_").lower()
+    label = label or name
+    raw_active: object = active
+    if isinstance(raw_active, str) and raw_active and label == raw_active:
         return f"*{label}"
     return label
 
@@ -94,19 +99,42 @@ def active_label_from_list_output(text: str) -> str | None:
     return None
 
 
+def _safe_timeout(timeout: object, *, default: float = _SECRETSPEC_TIMEOUT) -> float:
+    """Return a finite timeout of at least 0.1s, falling back to ``default``."""
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
+        return max(default, 0.1)
+    try:
+        value = float(timeout)
+    except (OverflowError, ValueError):
+        return max(default, 0.1)
+    if not math.isfinite(value) or value <= 0:
+        return max(default, 0.1)
+    return max(value, 0.1)
+
+
 def _keys_from_mapping(env: Mapping[str, str]) -> list[tuple[str, str]]:
     found: list[tuple[str, str]] = []
     seen: set[str] = set()
     for name in _VAULT_KEY_NAMES:
-        value = str(env.get(name) or "").strip()
+        raw: object = env.get(name)
+        if not isinstance(raw, str):
+            continue
+        value = raw.strip()
         if value:
             found.append((name, value))
             seen.add(name)
-    extras = sorted(
-        key for key in env if key.startswith(f"{_KEY_PREFIX}_") and key not in seen and str(env.get(key) or "").strip()
-    )
-    for name in extras:
-        found.append((name, str(env[name]).strip()))
+    extras: list[tuple[str, str]] = []
+    for raw_key, raw_value in env.items():
+        key_obj: object = raw_key
+        val_obj: object = raw_value
+        if not isinstance(key_obj, str) or not key_obj.startswith(f"{_KEY_PREFIX}_") or key_obj in seen:
+            continue
+        if not isinstance(val_obj, str):
+            continue
+        value = val_obj.strip()
+        if value:
+            extras.append((key_obj, value))
+    found.extend(sorted(extras, key=lambda item: item[0]))
     return found
 
 
@@ -127,7 +155,7 @@ def _keys_from_vault(timeout: float) -> list[tuple[str, str]]:
             flight.waiters += 1
             leader = False
     if not leader:
-        wait_s = min(max(timeout, 0.1), _SECRETSPEC_TIMEOUT * len(_VAULT_KEY_NAMES)) + 1.0
+        wait_s = min(_safe_timeout(timeout), _MAX_VAULT_TIMEOUT) + 1.0
         if not flight.done.wait(wait_s):
             raise CollectorError(f"sudo-secretspec timed out reading {_VAULT_KEY_NAMES[0]}")
         if flight.error is not None:
@@ -150,7 +178,7 @@ def _read_vault_keys(timeout: float) -> list[tuple[str, str]]:
     executable = shutil.which("sudo-secretspec")
     if executable is None:
         return []
-    deadline = time.monotonic() + max(timeout, 0.1)
+    deadline = time.monotonic() + min(_safe_timeout(timeout), _MAX_VAULT_TIMEOUT)
     found: list[tuple[str, str]] = []
     for name in _VAULT_KEY_NAMES:
         remaining = max(0.1, deadline - time.monotonic())
@@ -168,16 +196,20 @@ def _vault_get(executable: str, name: str, timeout: float) -> str | None:
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             text=True,
-            timeout=min(max(timeout, 0.1), _SECRETSPEC_TIMEOUT),
+            errors="replace",
+            timeout=min(_safe_timeout(timeout), _SECRETSPEC_TIMEOUT),
             check=False,
         )
     except subprocess.TimeoutExpired as exc:
         raise CollectorError(f"sudo-secretspec timed out reading {name}") from exc
-    except (OSError, subprocess.SubprocessError):
+    except (OSError, subprocess.SubprocessError, ValueError):
         return None
     if result.returncode != 0:
         return None
-    key = result.stdout.strip()
+    stdout: object = result.stdout
+    if not isinstance(stdout, str):
+        return None
+    key = stdout.strip()
     if not key.startswith("oc_"):
         return None
     return key
@@ -194,11 +226,15 @@ def _active_credential_label() -> str | None:
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             text=True,
+            errors="replace",
             timeout=2.0,
             check=False,
         )
-    except (OSError, subprocess.SubprocessError):
+    except (OSError, subprocess.SubprocessError, ValueError):
         return None
     if result.returncode != 0:
         return None
-    return active_label_from_list_output(result.stdout)
+    stdout: object = result.stdout
+    if not isinstance(stdout, str):
+        return None
+    return active_label_from_list_output(stdout)
