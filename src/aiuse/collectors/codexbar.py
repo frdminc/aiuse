@@ -237,7 +237,12 @@ def _without_placeholder_reset(block: Any, updated_at: datetime | None) -> Any:
     resets = parse_dt(block.get("resetsAt") or block.get("resets_at"))
     if used is None or used != 0.0 or not minutes or resets is None:
         return block
-    expected = updated_at.timestamp() + minutes * 60.0
+    try:
+        expected = updated_at.timestamp() + minutes * 60.0
+    except OverflowError:
+        return block
+    if not math.isfinite(expected):
+        return block
     if abs(resets.timestamp() - expected) > _PLACEHOLDER_RESET_TOLERANCE_SECONDS:
         return block
     return {k: v for k, v in block.items() if k not in ("resetsAt", "resets_at")}
