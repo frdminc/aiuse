@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import math
+import re
+from datetime import datetime
+from fractions import Fraction
 from typing import Any
 
-from aiuse.analysis.floors import finite_number
 from aiuse.models import (
     COPILOT_COMPLETIONS_WINDOW_ID,
     COPILOT_FREE_CHAT_WINDOW_ID,
@@ -18,14 +21,64 @@ from aiuse.models import (
 from .base import CollectorError, run_json, which
 
 _ENDPOINT = "copilot_internal/user"
+_DEFAULT_TIMEOUT = 15.0
+_MAX_TIMEOUT = 3600.0
+_CONTROL_AND_SURROGATE_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029\ud800-\udfff]")
 
 
-def collect_copilot(*, timeout: float = 15.0) -> list[AccountUsage]:
+def _safe_timeout(timeout: object, default: float = _DEFAULT_TIMEOUT, maximum: float = _MAX_TIMEOUT) -> float:
+    """Sanitize a subprocess timeout to a finite positive float capped at ``maximum``."""
+    parsed = _finite_float(timeout)
+    if parsed is None or parsed <= 0.0:
+        return default
+    return min(parsed, maximum)
+
+
+def _finite_float(value: object) -> float | None:
+    """Return a finite float (rejecting bool, non-numeric, OverflowError, NaN/inf) with -0.0 normalized to +0.0."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        number = float(value)
+    except OverflowError:
+        return None
+    if not math.isfinite(number):
+        return None
+    return 0.0 if number == 0.0 else number
+
+
+def _ratio_percent(count: object, entitlement: object) -> float | None:
+    """Compute ``count / entitlement * 100`` without overflowing inf into a clamped percent."""
+    num = _finite_float(count)
+    den = _finite_float(entitlement)
+    if num is None or den is None or den <= 0.0:
+        return None
+    try:
+        percent = float((Fraction(num) / Fraction(den)) * 100)
+    except (OverflowError, ZeroDivisionError):
+        return None
+    if not math.isfinite(percent):
+        return None
+    return 0.0 if percent == 0.0 else percent
+
+
+def _safe_parse_dt(value: str | None) -> datetime | None:
+    """Parse an ISO timestamp string, returning None on ValueError or OverflowError."""
+    if value is None:
+        return None
+    try:
+        return parse_dt(value)
+    except (ValueError, OverflowError):
+        return None
+
+
+def collect_copilot(*, timeout: float = _DEFAULT_TIMEOUT) -> list[AccountUsage]:
     gh = which("gh")
     if not gh:
         return []
+    safe_timeout = _safe_timeout(timeout)
     try:
-        payload = run_json([gh, "api", "--hostname", "github.com", _ENDPOINT], timeout=timeout)
+        payload = run_json([gh, "api", "--hostname", "github.com", _ENDPOINT], timeout=safe_timeout)
     except CollectorError as exc:
         if any(instruction in str(exc) for instruction in ("gh auth login", "set the GH_TOKEN environment variable")):
             return []
@@ -72,32 +125,41 @@ def collect_copilot(*, timeout: float = 15.0) -> list[AccountUsage]:
 
 
 def _text(value: object) -> str | None:
-    return (value.strip() or None) if isinstance(value, str) else None
+    if not isinstance(value, str):
+        return None
+    return _CONTROL_AND_SURROGATE_RE.sub("", value).strip() or None
 
 
 def _quota_window(key: str, label: str, unit: str, snapshot: Any, reset_text: str | None) -> QuotaWindow | None:
     if not isinstance(snapshot, dict) or snapshot.get("unlimited") is True or snapshot.get("has_quota") is False:
         return None
 
-    entitlement = finite_number(snapshot.get("entitlement"))
-    if entitlement is not None and entitlement <= 0:
+    entitlement = _finite_float(snapshot.get("entitlement"))
+    if entitlement is not None and entitlement <= 0.0:
         return None
-    remaining = finite_number(snapshot.get("percent_remaining"))
+    remaining = _finite_float(snapshot.get("percent_remaining"))
     if remaining is None:
-        count = finite_number(snapshot.get("quota_remaining"))
+        count = _finite_float(snapshot.get("quota_remaining"))
         if count is None:
-            count = finite_number(snapshot.get("remaining"))
+            count = _finite_float(snapshot.get("remaining"))
         if entitlement is None or count is None:
             return None
-        remaining = count / entitlement * 100.0
+        remaining = _ratio_percent(count, entitlement)
+        if remaining is None:
+            return None
     remaining = max(0.0, min(100.0, remaining))
+    if remaining == 0.0:
+        remaining = 0.0
+    used = 100.0 - remaining
+    if used == 0.0:
+        used = 0.0
     return QuotaWindow(
         label=label,
-        used_percent=100.0 - remaining,
+        used_percent=used,
         remaining_percent=remaining,
         window_minutes=43200,
         window_id=COPILOT_COMPLETIONS_WINDOW_ID if key == "completions" else COPILOT_FREE_CHAT_WINDOW_ID,
-        resets_at=parse_dt(reset_text),
+        resets_at=_safe_parse_dt(reset_text),
         refill_capacity=entitlement,
         refill_capacity_unit=unit if entitlement is not None else None,
         raw={"resets_at": reset_text},

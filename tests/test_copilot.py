@@ -1,3 +1,4 @@
+import math
 from datetime import datetime, timezone
 from typing import Any
 
@@ -126,3 +127,224 @@ def test_missing_or_signed_out_cli_stays_quiet(monkeypatch, message):
 
     monkeypatch.setattr(copilot, "run_json", unauthenticated)
     assert copilot.collect_copilot() == []
+
+
+def _collect_payload(monkeypatch, payload: dict[str, Any], *, timeout: Any = 15.0) -> tuple[list[AccountUsage], float]:
+    monkeypatch.setattr(copilot, "which", lambda _: "gh")
+    monkeypatch.setattr(copilot, "utcnow", lambda: NOW)
+    seen: list[float] = []
+
+    def run(argv: list[str], *, timeout: float) -> dict[str, Any]:
+        assert argv == ["gh", "api", "--hostname", "github.com", "copilot_internal/user"]
+        seen.append(timeout)
+        return payload
+
+    monkeypatch.setattr(copilot, "run_json", run)
+    accounts = copilot.collect_copilot(timeout=timeout)
+    assert len(seen) == 1
+    return accounts, seen[0]
+
+
+@pytest.mark.parametrize(
+    ("raw_timeout", "expected"),
+    [
+        (None, 15.0),
+        ("15", 15.0),
+        ([], 15.0),
+        ({}, 15.0),
+        (True, 15.0),
+        (False, 15.0),
+        (float("nan"), 15.0),
+        (float("inf"), 15.0),
+        (float("-inf"), 15.0),
+        (0, 15.0),
+        (0.0, 15.0),
+        (-0.0, 15.0),
+        (-5.0, 15.0),
+        (10**400, 15.0),
+        (-(10**400), 15.0),
+        (3600.1, 3600.0),
+        (99999.0, 3600.0),
+        (30, 30.0),
+        (2.5, 2.5),
+    ],
+)
+def test_safe_timeout_sanitizes_values(monkeypatch, raw_timeout, expected):
+    assert copilot._safe_timeout(raw_timeout) == expected
+    accounts, seen_timeout = _collect_payload(
+        monkeypatch,
+        {
+            "login": "example-user",
+            "access_type_sku": "free_limited_copilot",
+            "quota_snapshots": {"chat": {"entitlement": 50, "remaining": 30}},
+        },
+        timeout=raw_timeout,
+    )
+    assert seen_timeout == expected
+    assert len(accounts) == 1
+
+
+def test_safe_timeout_custom_bounds():
+    assert copilot._safe_timeout(-1.0, default=10.0, maximum=20.0) == 10.0
+    assert copilot._safe_timeout(15.0, default=10.0, maximum=20.0) == 15.0
+    assert copilot._safe_timeout(25.0, default=10.0, maximum=20.0) == 20.0
+
+
+@pytest.mark.parametrize(
+    "bad_value",
+    [True, False, None, "42", [], {}, 1 + 2j, float("nan"), float("inf"), float("-inf"), 10**400, -(10**400)],
+)
+def test_finite_float_rejects_invalid_and_overflow(bad_value):
+    assert copilot._finite_float(bad_value) is None
+
+
+def test_finite_float_normalizes_negative_zero():
+    result = copilot._finite_float(-0.0)
+    assert result == 0.0
+    assert result is not None
+    assert math.copysign(1.0, result) == 1.0
+    assert copilot._finite_float(42) == 42.0
+    assert copilot._finite_float(-3.5) == -3.5
+
+
+@pytest.mark.parametrize(
+    "bad_value",
+    [True, False, float("nan"), float("inf"), float("-inf"), 10**400, -(10**400)],
+)
+def test_invalid_numbers_in_quota_fields(monkeypatch, bad_value):
+    # Invalid entitlement drops capacity metadata when percent_remaining is valid,
+    # and drops the window when a ratio computation is required.
+    (account,) = _collect(monkeypatch, {"chat": {"entitlement": bad_value, "percent_remaining": 40}})
+    (window,) = account.windows
+    assert window.remaining_percent == 40.0
+    assert window.used_percent == 60.0
+    assert window.refill_capacity is None
+    assert window.refill_capacity_unit is None
+    assert _collect(monkeypatch, {"chat": {"entitlement": bad_value, "quota_remaining": 40}}) == []
+
+    # Invalid percent_remaining falls back to quota_remaining or drops the window.
+    assert _collect(monkeypatch, {"chat": {"entitlement": 100, "percent_remaining": bad_value}}) == []
+    (account,) = _collect(
+        monkeypatch,
+        {"chat": {"entitlement": 100, "percent_remaining": bad_value, "quota_remaining": 25}},
+    )
+    assert account.windows[0].remaining_percent == 25.0
+
+    # Invalid quota_remaining falls back to remaining or drops the window.
+    assert _collect(monkeypatch, {"chat": {"entitlement": 100, "quota_remaining": bad_value}}) == []
+    (account,) = _collect(
+        monkeypatch,
+        {"chat": {"entitlement": 100, "quota_remaining": bad_value, "remaining": 25}},
+    )
+    assert account.windows[0].remaining_percent == 25.0
+
+    # Invalid remaining drops the window.
+    assert _collect(monkeypatch, {"chat": {"entitlement": 100, "remaining": bad_value}}) == []
+
+
+def test_negative_zero_normalized_across_fields(monkeypatch):
+    assert _collect(monkeypatch, {"chat": {"entitlement": -0.0, "percent_remaining": 40}}) == []
+
+    (pct_zero,) = _collect(monkeypatch, {"chat": {"entitlement": 100, "percent_remaining": -0.0}})
+    assert math.copysign(1.0, pct_zero.windows[0].remaining_percent) == 1.0
+    assert pct_zero.windows[0].used_percent == 100.0
+
+    (used_zero,) = _collect(monkeypatch, {"chat": {"entitlement": 100, "percent_remaining": 100.0}})
+    assert used_zero.windows[0].remaining_percent == 100.0
+    assert math.copysign(1.0, used_zero.windows[0].used_percent) == 1.0
+
+    # quota_remaining=-0.0 is valid zero and must not fall through to remaining.
+    (quota_zero,) = _collect(monkeypatch, {"chat": {"entitlement": 100, "quota_remaining": -0.0, "remaining": 75}})
+    assert math.copysign(1.0, quota_zero.windows[0].remaining_percent) == 1.0
+    assert quota_zero.windows[0].used_percent == 100.0
+
+    (rem_zero,) = _collect(monkeypatch, {"chat": {"entitlement": 100, "remaining": -0.0}})
+    assert math.copysign(1.0, rem_zero.windows[0].remaining_percent) == 1.0
+    assert rem_zero.windows[0].used_percent == 100.0
+
+
+def test_ratio_percent_overflow_returns_none_not_clamped_100(monkeypatch):
+    assert copilot._ratio_percent(1e308, 1e-10) is None
+    assert copilot._ratio_percent(-1e308, 1e-10) is None
+    assert copilot._ratio_percent(1e308, 1e308) == 100.0
+    assert copilot._ratio_percent(True, 100) is None
+    assert copilot._ratio_percent(10, False) is None
+    assert copilot._ratio_percent(10**400, 10) is None
+    assert copilot._ratio_percent(10, 0.0) is None
+    assert copilot._ratio_percent(10, -0.0) is None
+    assert copilot._ratio_percent(10, -5.0) is None
+
+    neg_zero = copilot._ratio_percent(-0.0, 100.0)
+    assert neg_zero is not None and math.copysign(1.0, neg_zero) == 1.0
+    underflow = copilot._ratio_percent(-1e-308, 1e308)
+    assert underflow is not None and math.copysign(1.0, underflow) == 1.0
+
+    assert _collect(monkeypatch, {"chat": {"entitlement": 1e-10, "quota_remaining": 1e308}}) == []
+    assert _collect(monkeypatch, {"chat": {"entitlement": 1e-10, "remaining": 1e308}}) == []
+    assert _collect(monkeypatch, {"chat": {"entitlement": 1e-10, "quota_remaining": -1e308}}) == []
+
+
+@pytest.mark.parametrize(
+    "extreme_date",
+    [
+        "9999-12-31T23:59:59-01:00",
+        "0001-01-01T00:00:00+01:00",
+        "not-a-date",
+        "",
+        None,
+    ],
+)
+def test_safe_parse_dt_handles_overflow_and_invalid(monkeypatch, extreme_date):
+    assert copilot._safe_parse_dt(extreme_date) is None
+    accounts, _ = _collect_payload(
+        monkeypatch,
+        {
+            "login": "example-user",
+            "access_type_sku": "free_limited_copilot",
+            "quota_reset_date_utc": extreme_date,
+            "quota_snapshots": {"chat": {"entitlement": 100, "percent_remaining": 50}},
+        },
+    )
+    assert accounts[0].windows[0].resets_at is None
+
+
+def test_safe_parse_dt_valid_and_value_error(monkeypatch):
+    assert copilot._safe_parse_dt("2027-01-01T00:00:00Z") == datetime(2027, 1, 1, tzinfo=timezone.utc)
+
+    def raise_value_error(_value: str | None) -> datetime | None:
+        raise ValueError("boom")
+
+    monkeypatch.setattr(copilot, "parse_dt", raise_value_error)
+    assert copilot._safe_parse_dt("2027-01-01T00:00:00Z") is None
+
+
+def test_text_strips_controls_line_separators_and_surrogates(monkeypatch):
+    assert copilot._text(None) is None
+    assert copilot._text(123) is None
+    assert copilot._text("\x00\x1f\x7f\x80\x9f\u2028\u2029\ud800\udfff  ") is None
+    assert copilot._text("  café-🙂\x00\x1f\x7f\x85\x9f\u2028\u2029\ud800\udfff  ") == "café-🙂"
+
+    accounts, _ = _collect_payload(
+        monkeypatch,
+        {
+            "login": " \x00\x07\x1fuser\x7f\x80\x9f\u2028\u2029\ud800-name\udfff\n ",
+            "copilot_plan": "\x00\x1fFr\x7f\x85ee\x9f\u2028\u2029\ud800\udfff",
+            "access_type_sku": "other",
+            "quota_reset_date_utc": "\x002027-01-01T00:00:00+00:00\x7f\u2028\ud800",
+            "quota_snapshots": {"chat": {"entitlement": 100, "percent_remaining": 50}},
+        },
+    )
+    assert accounts[0].account == "user-name"
+    assert accounts[0].plan == "Free"
+    assert accounts[0].windows[0].resets_at == datetime(2027, 1, 1, tzinfo=timezone.utc)
+    assert accounts[0].windows[0].raw == {"resets_at": "2027-01-01T00:00:00+00:00"}
+
+    only_controls, _ = _collect_payload(
+        monkeypatch,
+        {
+            "login": "\x00\x1f\x7f\x85\x9f\u2028\u2029\ud800\udfff  ",
+            "access_type_sku": "free_limited_copilot",
+            "quota_snapshots": {"chat": {"entitlement": 100, "percent_remaining": 50}},
+        },
+    )
+    assert only_controls[0].account is None
