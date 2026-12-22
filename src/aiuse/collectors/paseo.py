@@ -29,6 +29,8 @@ Only providers aiuse already tracks through a direct collector are mapped
 from __future__ import annotations
 
 import json
+import math
+from datetime import datetime, timezone
 from typing import Any
 
 from aiuse.models import (
@@ -36,9 +38,7 @@ from aiuse.models import (
     AccountUsage,
     BillingKind,
     QuotaWindow,
-    coerce_float,
     keep_copilot_report_window,
-    parse_dt,
     safe_model_scope,
 )
 
@@ -56,6 +56,45 @@ _WINDOW_KIND_BY_ID = {"five_hour": "5h", "weekly": "weekly", "monthly": "monthly
 
 # Providers whose >= 1-day subscription windows are rolling timers (start on first use).
 _ROLLING_WINDOW_PROVIDERS = {"antigravity", "clinepass", "codex"}
+
+
+def _finite_float(value: Any) -> float | None:
+    """Return a finite float for non-bool numeric inputs, normalizing ``-0.0`` to ``+0.0``."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        num = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(num):
+        return None
+    return 0.0 if num == 0.0 else num
+
+
+def _safe_parse_dt(value: Any) -> datetime | None:
+    """Parse an ISO timestamp string to UTC, matching ``models.parse_dt`` semantics."""
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text:
+        return None
+    # Common variants: ...Z, +00:00, space separator
+    text = text.replace("Z", "+00:00")
+    try:
+        dt = datetime.fromisoformat(text)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+    except (ValueError, OverflowError):
+        return None
+
+
+def _clean_text(value: Any, *, max_len: int | None = None) -> str:
+    """Strip non-printable characters and outer whitespace from a ``str`` value, else ``""``."""
+    if not isinstance(value, str):
+        return ""
+    cleaned = "".join(c for c in value if c.isprintable()).strip()
+    return cleaned[:max_len] if max_len is not None else cleaned
 
 
 def collect_paseo(*, timeout: float = 30.0) -> list[AccountUsage]:
@@ -89,7 +128,7 @@ def _short_error(message: str) -> str:
         return message
     try:
         body = json.loads(message[start:])
-    except json.JSONDecodeError:
+    except (ValueError, RecursionError):
         return message
     error = body.get("error") if isinstance(body, dict) else None
     if not isinstance(error, dict):
@@ -102,48 +141,62 @@ def _short_error(message: str) -> str:
 
 
 def _from_entry(entry: dict[str, Any]) -> AccountUsage | None:
-    provider = _PROVIDER_BY_SOURCE_ID.get(str(entry.get("sourceId") or ""))
+    raw_source_id = entry.get("sourceId")
+    provider = _PROVIDER_BY_SOURCE_ID.get(raw_source_id) if isinstance(raw_source_id, str) else None
     report = entry.get("report")
     if provider is None or not isinstance(report, dict) or report.get("status") != "available":
         return None
 
-    windows = [
-        window
-        for raw in report.get("windows") or []
-        if isinstance(raw, dict) and (window := _window(provider, raw)) is not None
-    ]
+    raw_windows = report.get("windows")
+    windows = (
+        [window for raw in raw_windows if isinstance(raw, dict) and (window := _window(provider, raw)) is not None]
+        if isinstance(raw_windows, list)
+        else []
+    )
 
     notes = ["Paseo daemon usage report (five-minute host cache; `paseo usage ls`)."]
-    for balance in report.get("balances") or []:
-        if isinstance(balance, dict):
-            note = _balance_note(balance)
-            if note:
-                notes.append(note)
+    raw_balances = report.get("balances")
+    if isinstance(raw_balances, list):
+        for balance in raw_balances:
+            if isinstance(balance, dict):
+                note = _balance_note(balance)
+                if note:
+                    notes.append(note)
 
     account_field = entry.get("account")
+    account_label = _clean_text(account_field.get("label")) or None if isinstance(account_field, dict) else None
+    plan_label = _clean_text(report.get("planLabel")) or None
     return AccountUsage(
         source="paseo",
         provider=provider,
-        account=account_field.get("label") if isinstance(account_field, dict) else None,
-        plan=report.get("planLabel"),
+        account=account_label,
+        plan=plan_label,
         billing_kind=BillingKind.SUBSCRIPTION_WINDOW if windows else BillingKind.UNKNOWN,
         windows=windows,
         notes=notes,
-        collected_at=parse_dt(entry.get("successfulAt")) or parse_dt(entry.get("fetchedAt")),
+        collected_at=_safe_parse_dt(entry.get("successfulAt")) or _safe_parse_dt(entry.get("fetchedAt")),
         raw={key: value for key, value in entry.items() if key != "icon"},  # icon is a large SVG
     )
 
 
 def _window(provider: str, raw: dict[str, Any]) -> QuotaWindow | None:
-    used = coerce_float(raw.get("usedPct"))
-    remaining = coerce_float(raw.get("remainingPct"))
+    used = _finite_float(raw.get("usedPct"))
+    remaining = _finite_float(raw.get("remainingPct"))
     if remaining is None and used is not None:
-        remaining = max(0.0, 100.0 - used)
+        try:
+            computed = 100.0 - used
+        except (TypeError, ValueError, OverflowError):
+            computed = math.nan
+        if math.isfinite(computed):
+            remaining = _finite_float(min(100.0, max(0.0, computed)))
     if used is None and remaining is None:
         return None
 
-    window_id = str(raw.get("id") or "")
-    label = _label(provider, window_id, str(raw.get("label") or window_id or "quota"))
+    # Keep raw str window_id intact for _window_kind / safe_model_scope so control chars fail closed.
+    raw_window_id = raw.get("id")
+    window_id = raw_window_id if isinstance(raw_window_id, str) else ""
+    fallback_label = _clean_text(raw.get("label"), max_len=64) or _clean_text(window_id, max_len=64) or "quota"
+    label = _label(provider, window_id, fallback_label)
     if provider == "copilot" and not keep_copilot_report_window(label):
         return None
     return QuotaWindow(
@@ -151,7 +204,7 @@ def _window(provider: str, raw: dict[str, Any]) -> QuotaWindow | None:
         used_percent=used,
         remaining_percent=remaining,
         window_minutes=WINDOW_NOMINAL_MINUTES.get(_window_kind(window_id)),
-        resets_at=parse_dt(raw.get("resetsAt")),
+        resets_at=_safe_parse_dt(raw.get("resetsAt")),
         rolling=provider in _ROLLING_WINDOW_PROVIDERS,
         raw=raw,
     )
@@ -167,6 +220,8 @@ def _window_kind(window_id: str) -> str | None:
 
 
 def _label(provider: str, window_id: str, label: str) -> str:
+    clean_label = _clean_text(label, max_len=64)
+    clean_id = _clean_text(window_id, max_len=64)
     if provider == "claude":
         model = window_id.removeprefix("weekly_model_")
         if model != window_id:
@@ -180,18 +235,20 @@ def _label(provider: str, window_id: str, label: str) -> str:
         if kind == "monthly":
             return "Claude Code monthly"
         # Upstream text reaches the terminal: drop control characters, cap the length.
-        return f"Claude Code {''.join(c for c in label if c.isprintable())[:64]}"
+        return f"Claude Code {clean_label}"
     if provider == "copilot":
-        return f"GitHub Copilot {label}"
-    return f"{provider.replace('-', ' ').title()} {label or window_id}"
+        return f"GitHub Copilot {clean_label}"
+    return f"{provider.replace('-', ' ').title()} {clean_label or clean_id}"
 
 
 def _balance_note(balance: dict[str, Any]) -> str | None:
-    unit = str(balance.get("unit") or "").strip()
-    remaining = coerce_float(balance.get("remaining"))
+    balance_id = _clean_text(balance.get("id"), max_len=64) or "unknown"
+    unit = _clean_text(balance.get("unit"), max_len=32)
+    suffix = f" {unit}" if unit else ""
+    remaining = _finite_float(balance.get("remaining"))
     if remaining is not None:
-        return f"paseo balance {balance.get('id')}: {remaining:g} {unit} left"
-    used = coerce_float(balance.get("used"))
+        return f"paseo balance {balance_id}: {remaining:g}{suffix} left"
+    used = _finite_float(balance.get("used"))
     if used is not None:
-        return f"paseo balance {balance.get('id')}: {used:g} {unit} used"
+        return f"paseo balance {balance_id}: {used:g}{suffix} used"
     return None
