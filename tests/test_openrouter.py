@@ -39,7 +39,7 @@ def test_collect_openrouter_returns_prepaid_account(monkeypatch):
 
     assert len(accounts) == 1
     assert accounts[0].provider == "openrouter"
-    assert accounts[0].source == "openrouter_api"
+    assert accounts[0].source == "openrouter"
     assert accounts[0].billing_kind == BillingKind.PREPAID_BALANCE
     assert accounts[0].balance_usd == 39.5
     assert "sk-or-example" not in str(accounts[0])
@@ -60,6 +60,7 @@ def test_collect_openrouter_handles_negative_or_malformed_values(monkeypatch):
 
     monkeypatch.setattr(requests, "get", fake_get)
     accounts = collect_openrouter(environ={"AIUSE_OPENROUTER_MANAGEMENT_KEY": "sk-or-example"})
+    assert accounts[0].source == "openrouter"
     assert accounts[0].balance_usd == 0.0
 
     class FakeMissingData:
@@ -76,23 +77,66 @@ def test_collect_openrouter_handles_negative_or_malformed_values(monkeypatch):
         collect_openrouter(environ={"AIUSE_OPENROUTER_MANAGEMENT_KEY": "sk-or-example"})
 
 
-def test_collect_openrouter_handles_401_403(monkeypatch):
-    class FakeResponse401:
-        status_code = 401
+@pytest.mark.parametrize("bad_value", [True, False, float("nan"), float("inf"), float("-inf"), 10**400])
+@pytest.mark.parametrize("field", ["total_credits", "total_usage"])
+def test_collect_openrouter_rejects_bool_and_non_finite_values(monkeypatch, field, bad_value):
+    payload = {"total_credits": 50.0, "total_usage": 10.0}
+    payload[field] = bad_value
+
+    class FakeResponse:
+        status_code = 200
+
+        def json(self):
+            return {"data": payload}
+
+        def raise_for_status(self):
+            pass
+
+    monkeypatch.setattr(requests, "get", lambda *args, **kwargs: FakeResponse())
+    with pytest.raises(CollectorError, match="missing numeric total_credits"):
+        collect_openrouter(environ={"AIUSE_OPENROUTER_MANAGEMENT_KEY": "sk-or-example"})
+
+
+@pytest.mark.parametrize("negative_value", [-0.01, -5.0])
+@pytest.mark.parametrize("field", ["total_credits", "total_usage"])
+def test_collect_openrouter_rejects_negative_values(monkeypatch, field, negative_value):
+    payload = {"total_credits": 50.0, "total_usage": 10.0}
+    payload[field] = negative_value
+
+    class FakeResponse:
+        status_code = 200
+
+        def json(self):
+            return {"data": payload}
+
+        def raise_for_status(self):
+            pass
+
+    monkeypatch.setattr(requests, "get", lambda *args, **kwargs: FakeResponse())
+    with pytest.raises(CollectorError, match="negative total_credits or total_usage"):
+        collect_openrouter(environ={"AIUSE_OPENROUTER_MANAGEMENT_KEY": "sk-or-example"})
+
+
+@pytest.mark.parametrize("status", [401, 403])
+def test_collect_openrouter_handles_401_403(monkeypatch, status):
+    class FakeResponseAuthError:
+        status_code = status
 
         def json(self):
             return {}
 
         def raise_for_status(self):
-            raise requests.HTTPError("401 Client Error")
+            raise requests.HTTPError(f"{status} Client Error")
 
     def fake_get(*args, **kwargs):
-        return FakeResponse401()
+        return FakeResponseAuthError()
 
     monkeypatch.setattr(requests, "get", fake_get)
 
     accounts = collect_openrouter(environ={"AIUSE_OPENROUTER_MANAGEMENT_KEY": "sk-or-example"})
     assert len(accounts) == 1
+    assert accounts[0].provider == "openrouter"
+    assert accounts[0].source == "openrouter"
     assert accounts[0].error is not None
     assert "rejected the key" in accounts[0].error
     assert "sk-or-example" not in str(accounts[0])

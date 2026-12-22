@@ -140,6 +140,8 @@ PROVIDER_SOURCE_PRIORITY: dict[str, tuple[str, ...]] = {
     "omp": ("codexbar", "omp_agent_db", "acp"),
     # Native /user/balance is DeepSeek's own number; CodexBar cross-checks (#16).
     "deepseek": ("deepseek", "codexbar", "caut", "openusage_ai", "openusage_sh", "tokscale", "acp"),
+    # Native /api/v1/credits is OpenRouter's Management API; other sources cross-check.
+    "openrouter": ("openrouter", "codexbar", "caut", "openusage_ai", "openusage_sh", "tokscale", "hermes", "acp"),
     "rfab": ("rfab", "acp"),
     # Native walk of every authuser index; CodexBar stops at the first applied credit.
     "googledeveloper": ("google_developer", "codexbar", "acp"),

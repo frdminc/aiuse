@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 import shutil
 import subprocess
@@ -45,7 +46,7 @@ def collect_openrouter(
             # Key exists but is invalid/unauthorized. Let user know.
             return [
                 AccountUsage(
-                    source="openrouter_api",
+                    source="openrouter",
                     provider="openrouter",
                     error="OpenRouter API rejected the key (HTTP 401/403). Ensure it is a Management Key, not a routing key.",
                     billing_kind=BillingKind.PREPAID_BALANCE,
@@ -65,29 +66,42 @@ def collect_openrouter(
         raise CollectorError("OpenRouter API response missing 'data' object")
 
     payload = data["data"]
-    total_credits = payload.get("total_credits")
-    total_usage = payload.get("total_usage")
+    total_credits = _finite_number(payload.get("total_credits"))
+    total_usage = _finite_number(payload.get("total_usage"))
 
-    if not isinstance(total_credits, (int, float)) or not isinstance(total_usage, (int, float)):
+    if total_credits is None or total_usage is None:
         raise CollectorError("OpenRouter API response missing numeric total_credits or total_usage")
 
-    remaining_credits = float(total_credits) - float(total_usage)
+    if total_credits < 0 or total_usage < 0:
+        raise CollectorError("OpenRouter API response has negative total_credits or total_usage")
+
+    remaining_credits = total_credits - total_usage
     if remaining_credits < 0:
         remaining_credits = 0.0
 
     return [
         AccountUsage(
-            source="openrouter_api",
+            source="openrouter",
             provider="openrouter",
             billing_kind=BillingKind.PREPAID_BALANCE,
             balance_usd=remaining_credits,
             notes=[
                 "Live data fetched directly from OpenRouter Management API.",
-                f"OpenRouter prepaid credits: ${float(total_credits):.2f} funded, ${float(total_usage):.2f} spent.",
+                f"OpenRouter prepaid credits: ${total_credits:.2f} funded, ${total_usage:.2f} spent.",
             ],
             raw=payload,
         )
     ]
+
+
+def _finite_number(value: object) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        number = float(value)
+    except OverflowError:
+        return None
+    return number if math.isfinite(number) else None
 
 
 def _resolve_key(env: Mapping[str, str], timeout: float, *, allow_secretspec: bool = True) -> str | None:

@@ -968,3 +968,79 @@ def test_drop_reset_passed_windows_strips_cached_pre_reset_5h_window():
     # so it does not fire a false 24pp discrepancy warning against openusage_ai's 0%.
     assert [w.label for w in stale_codexbar.windows] == ["7d"]
     assert not any(c.status == "warning" and "percentage points" in c.message for c in checks)
+
+
+def test_openrouter_native_pinning_priority_and_registry_parity(monkeypatch):
+    import requests
+
+    from aiuse.collectors.openrouter import collect_openrouter
+    from aiuse.collectors.runner import (
+        DEFAULT_SOURCE_PRIORITY,
+        PROVIDER_SOURCE_PRIORITY,
+        SOURCE_LABELS,
+        _source_name,
+    )
+    from aiuse.usage_sources import QUOTA_COVERAGE
+
+    class FakeResponse:
+        status_code = 200
+
+        def json(self):
+            return {"data": {"total_credits": 50.0, "total_usage": 10.5}}
+
+        def raise_for_status(self):
+            pass
+
+    monkeypatch.setattr(requests, "get", lambda *args, **kwargs: FakeResponse())
+    accounts = collect_openrouter(environ={"AIUSE_OPENROUTER_MANAGEMENT_KEY": "sk-or-example"})
+    assert len(accounts) == 1
+    native = accounts[0]
+    source_id = native.source
+
+    # 3. Label and registry parity across runner and usage_sources.
+    assert source_id == "openrouter"
+    assert _source_name(source_id) == "OpenRouter (native)"
+    assert source_id in DEFAULT_SOURCE_PRIORITY
+    assert source_id in SOURCE_LABELS
+    assert source_id in PROVIDER_SOURCE_PRIORITY["openrouter"]
+    assert source_id in QUOTA_COVERAGE["openrouter"]
+
+    # 1. [usage_sources] pin selects the native collect_openrouter row without a false missing error.
+    codexbar_live = AccountUsage(
+        source="codexbar",
+        provider="openrouter",
+        billing_kind=BillingKind.PREPAID_BALANCE,
+        balance_usd=37.0,
+    )
+    pinned, _pinned_checks = _select_and_cross_check(
+        [codexbar_live, native],
+        cswap_authoritative=True,
+        usage_sources={"openrouter": "openrouter"},
+    )
+    assert [(a.source, a.error, a.balance_usd) for a in pinned] == [("openrouter", None, 39.5)]
+
+    # 2a. Blend mode: live native row beats an error-only codexbar row.
+    codexbar_err = AccountUsage(
+        source="codexbar",
+        provider="openrouter",
+        billing_kind=BillingKind.PREPAID_BALANCE,
+        error="codexbar failed",
+    )
+    selected_over_err, _ = _select_and_cross_check(
+        [codexbar_err, native],
+        cswap_authoritative=True,
+    )
+    assert [(a.source, a.balance_usd) for a in selected_over_err] == [("openrouter", 39.5)]
+
+    # 2b. Blend mode: live native row beats live codexbar and live hermes rows.
+    hermes_live = AccountUsage(
+        source="hermes",
+        provider="openrouter",
+        billing_kind=BillingKind.PREPAID_BALANCE,
+        balance_usd=38.0,
+    )
+    selected_blend, _ = _select_and_cross_check(
+        [codexbar_live, hermes_live, native],
+        cswap_authoritative=True,
+    )
+    assert [(a.source, a.balance_usd) for a in selected_blend] == [("openrouter", 39.5)]
