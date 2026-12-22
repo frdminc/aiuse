@@ -13,6 +13,7 @@ usage API reports percent used directly.
 
 from __future__ import annotations
 
+import math
 import os
 from collections.abc import Mapping
 from datetime import datetime, timezone
@@ -151,7 +152,7 @@ def _fetch_usage(api_key: str, timeout: float) -> Any | None:
         raise CollectorError(f"OpenCode Go usage returned HTTP {response.status_code}")
     try:
         return response.json()
-    except ValueError as exc:
+    except (ValueError, RecursionError) as exc:
         raise CollectorError("OpenCode Go usage response was not JSON") from exc
 
 
@@ -205,7 +206,14 @@ def _account_from_usage(payload: Any, *, account: str) -> AccountUsage | None:
 def _usage_percent(value: Any) -> float | None:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    return min(100.0, max(0.0, float(value)))
+    try:
+        parsed = float(value)
+    except (OverflowError, ValueError):
+        return None
+    if not math.isfinite(parsed):
+        return None
+    clamped = min(100.0, max(0.0, parsed))
+    return 0.0 if clamped == 0.0 else clamped
 
 
 def _fetch_go_status(workspace: str, cookie: str, timeout: float) -> Any:
@@ -280,6 +288,16 @@ def _expired_account(*, from_usage_api: bool = False) -> AccountUsage:
     )
 
 
+def _safe_micro_cents_to_usd(value: Any) -> float | None:
+    try:
+        parsed = micro_cents_to_usd(value)
+    except (OverflowError, ValueError, TypeError):
+        return None
+    if parsed is None or not math.isfinite(parsed):
+        return None
+    return 0.0 if parsed == 0.0 else parsed
+
+
 def _windows_from_access(access: Mapping[str, Any]) -> list[QuotaWindow]:
     meters = access.get("meters")
     if not isinstance(meters, Mapping):
@@ -290,11 +308,23 @@ def _windows_from_access(access: Mapping[str, Any]) -> list[QuotaWindow]:
         meter = meters.get(key)
         if not isinstance(meter, Mapping):
             continue
-        limit = micro_cents_to_usd(meter.get("limitMicroCents"))
-        used = micro_cents_to_usd(meter.get("usedMicroCents"))
+        limit = _safe_micro_cents_to_usd(meter.get("limitMicroCents"))
+        used = _safe_micro_cents_to_usd(meter.get("usedMicroCents"))
         if limit is None or used is None or limit <= 0:
             continue
-        percent = min(100.0, max(0.0, used / limit * 100.0))
+        if used <= 0.0:
+            percent = 0.0
+        elif used >= limit:
+            percent = 100.0
+        else:
+            percent = (used / limit) * 100.0
+            if not math.isfinite(percent):
+                continue
+            percent = min(100.0, max(0.0, percent))
+            if percent == 0.0:
+                percent = 0.0
+        rem = max(0.0, 100.0 - percent)
+        remaining_percent = 0.0 if rem == 0.0 else rem
         resets_at = _parse_timestamp(meter.get("resetsAt")) or (period_end if key == "month" else None)
         if key == "month" and resets_at is not None:
             starts_at = _parse_timestamp(access.get("startsAt"))
@@ -306,7 +336,7 @@ def _windows_from_access(access: Mapping[str, Any]) -> list[QuotaWindow]:
             QuotaWindow(
                 label=label,
                 used_percent=percent,
-                remaining_percent=max(0.0, 100.0 - percent),
+                remaining_percent=remaining_percent,
                 resets_at=resets_at,
                 window_minutes=minutes,
                 raw={"meter": key, "limit_usd": limit, "used_usd": used},
