@@ -1,10 +1,24 @@
 """Regression tests for cswap's canonical schema-v1 Claude data."""
 
+import math
+import sys
 import time
+from datetime import datetime, timezone
 
 import pytest
 
-from aiuse.collectors.cswap import _account_from_item
+from aiuse.collectors.cswap import (
+    _account_from_item,
+    _finite_float,
+    _finite_int,
+    _hydrate_from_cache,
+    _hydrate_from_item,
+    _load_usage_cache,
+    _named_window,
+    _safe_fromtimestamp,
+    _usage_credits_from_spend,
+    _window_from_block,
+)
 from aiuse.models import BillingKind
 
 
@@ -457,3 +471,232 @@ def test_plan_label_comes_from_cswap_plan_block():
     assert _account_from_item({**item, "plan": {"planDisplayName": "Ultra"}}, 2).plan == "Ultra"
     assert _account_from_item({**item, "plan": None}, 2).plan is None
     assert _account_from_item({k: v for k, v in item.items() if k != "plan"}, 2).plan is None
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        None,
+        True,
+        False,
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+        "nan",
+        "inf",
+        "-inf",
+        "1e500",
+        10**400,
+        "bad",
+    ],
+)
+def test_finite_float_rejects_invalid_and_normalizes_negative_zero(bad):
+    assert _finite_float(bad) is None
+    neg_zero = _finite_float(-0.0)
+    assert neg_zero == 0.0
+    assert neg_zero is not None and math.copysign(1.0, neg_zero) == 1.0
+    neg_zero_str = _finite_float("-0.0")
+    assert neg_zero_str == 0.0
+    assert neg_zero_str is not None and math.copysign(1.0, neg_zero_str) == 1.0
+
+
+def test_finite_int_and_safe_fromtimestamp_guards():
+    for bad in (None, True, False, float("nan"), float("inf"), float("-inf"), "1e500", "bad"):
+        assert _finite_int(bad) is None
+    huge = 10**400
+    assert _finite_int(huge) == huge
+    assert type(_finite_int(huge)) is int
+    assert _finite_int(12.9) == 12
+    assert _finite_int(-0.0) == 0
+
+    for bad_ts in (float("nan"), float("inf"), float("-inf"), 1e20, -1e20, 1e308, -1e308):
+        assert _safe_fromtimestamp(bad_ts) is None
+    assert _safe_fromtimestamp(-0.0) == datetime(1970, 1, 1, 0, 0, tzinfo=timezone.utc)
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [True, False, float("nan"), float("inf"), float("-inf"), 10**400, "nan", "inf", "-inf"],
+)
+def test_named_window_rejects_bool_nonfinite_and_huge_int(bad):
+    assert _named_window({"fiveHour": bad}, ("fiveHour",), "Claude Code 5-hour") == []
+
+
+def test_named_window_normalizes_negative_zero():
+    windows = _named_window({"fiveHour": -0.0}, ("fiveHour",), "Claude Code 5-hour")
+    assert len(windows) == 1
+    assert windows[0].used_percent == 0.0
+    assert windows[0].used_percent is not None
+    assert math.copysign(1.0, windows[0].used_percent) == 1.0
+
+
+def test_window_from_block_ratio_overflow_huge_ints_and_negative_zero():
+    # Float ratio overflow: 1e308 / 1.0 * 100 -> inf, must not leak inf.
+    assert _window_from_block("Claude Code 5-hour", {"used": 1e308, "limit": 1.0}) is None
+    # Huge exact int ratios succeed when finite and return None on float overflow.
+    equal_huge = _window_from_block("Claude Code 5-hour", {"used": 10**400, "limit": 10**400})
+    assert equal_huge is not None
+    assert equal_huge.used_percent == 100.0
+    assert equal_huge.remaining_percent == 0.0
+    assert _window_from_block("Claude Code 5-hour", {"used": 10**400, "limit": 1}) is None
+    # Underflow to -0.0 is normalized to +0.0.
+    underflow = _window_from_block("Claude Code 5-hour", {"used": -1, "limit": 10**400})
+    assert underflow is not None
+    assert underflow.used_percent == 0.0
+    assert underflow.used_percent is not None
+    assert math.copysign(1.0, underflow.used_percent) == 1.0
+    float_underflow = _window_from_block("Claude Code 5-hour", {"used": -1e-320, "limit": 1e100})
+    assert float_underflow is not None
+    assert float_underflow.used_percent == 0.0
+    assert float_underflow.used_percent is not None
+    assert math.copysign(1.0, float_underflow.used_percent) == 1.0
+    # Booleans and non-finite pct/used/limit/windowMinutes are rejected.
+    assert _window_from_block("Claude Code 5-hour", {"used": True, "limit": 100}) is None
+    assert _window_from_block("Claude Code 5-hour", {"used": 10, "limit": True}) is None
+    for bad in (True, False, float("nan"), float("inf"), float("-inf"), 10**400):
+        assert _window_from_block("Claude Code 5-hour", {"pct": bad}) is None
+    neg_zero = _window_from_block("Claude Code 5-hour", {"pct": -0.0})
+    assert neg_zero is not None
+    assert neg_zero.used_percent == 0.0
+    assert neg_zero.used_percent is not None
+    assert math.copysign(1.0, neg_zero.used_percent) == 1.0
+    bad_win = _window_from_block("Claude Code 5-hour", {"pct": 10, "windowMinutes": True})
+    assert bad_win is not None and bad_win.window_minutes is None
+    inf_win = _window_from_block("Claude Code 5-hour", {"pct": 10, "windowMinutes": float("inf")})
+    assert inf_win is not None and inf_win.window_minutes is None
+
+
+def test_spend_credits_guards_invalid_values_negative_zero_and_overflow():
+    for bad in (True, False, float("nan"), float("inf"), float("-inf"), 10**400):
+        assert _usage_credits_from_spend({"spend": {"used": bad, "limit": bad, "pct": bad}}) is None
+
+    neg_zero = _usage_credits_from_spend({"spend": {"used": -0.0, "limit": -0.0, "pct": -0.0}})
+    assert neg_zero is not None
+    for val in (neg_zero.used, neg_zero.limit, neg_zero.used_percent, neg_zero.remaining):
+        assert val == 0.0 and math.copysign(1.0, val) == 1.0
+
+    diff_overflow = _usage_credits_from_spend({"spend": {"used": -1e308, "limit": 1e308}})
+    assert diff_overflow is not None
+    assert diff_overflow.remaining is None
+
+    pct_overflow = _usage_credits_from_spend({"spend": {"pct": -1e308, "limit": 1e308}})
+    assert pct_overflow is not None
+    assert pct_overflow.remaining is None
+
+
+def test_usage_age_seconds_and_hydrated_age_guards():
+    now = datetime(2026, 10, 21, 14, 0, tzinfo=timezone.utc)
+    for bad_age in (True, False, float("nan"), float("inf"), float("-inf"), 10**400, -5):
+        account = _account_from_item(
+            {
+                "number": 1,
+                "email": "a@example.com",
+                "usageStatus": "ok",
+                "usageFetchedAt": "not-a-date",
+                "usageAgeSeconds": bad_age,
+                "usage": {"fiveHour": {"pct": 10}},
+            },
+            1,
+            now=now,
+        )
+        assert account.collected_at is None
+        assert not any("s old)" in n for n in account.notes)
+
+    neg_zero_age = _account_from_item(
+        {
+            "number": 1,
+            "email": "a@example.com",
+            "usageStatus": "ok",
+            "usageFetchedAt": "not-a-date",
+            "usageAgeSeconds": -0.0,
+            "usage": {"fiveHour": {"pct": 10}},
+        },
+        1,
+        now=now,
+    )
+    assert neg_zero_age.collected_at == now
+    assert any("(0s old)" in n for n in neg_zero_age.notes)
+
+    huge_age = _account_from_item(
+        {
+            "number": 1,
+            "email": "a@example.com",
+            "usageStatus": "ok",
+            "usageAgeSeconds": 1e308,
+            "usage": {"fiveHour": {"pct": 10}},
+        },
+        1,
+        now=now,
+    )
+    assert huge_age.collected_at is None
+
+    hydrated_overflow = _account_from_item(
+        {
+            "number": 1,
+            "email": "a@example.com",
+            "usageStatus": "unavailable",
+            "usage": None,
+            "lastGoodUsage": {"sevenDay": {"pct": 100.0, "resetsAt": "2099-01-02T00:00:00Z"}},
+            "lastGoodAgeSeconds": 1e308,
+        },
+        1,
+        now=now,
+    )
+    assert hydrated_overflow.error is None
+    assert hydrated_overflow.collected_at is None
+
+    for bad_age in (True, float("nan"), float("inf"), 10**400):
+        hydrated = _hydrate_from_item({"lastGoodUsage": {"fiveHour": {"pct": 5}}, "lastGoodAgeSeconds": bad_age})
+        assert hydrated is not None and hydrated[1] is None
+
+
+@pytest.mark.parametrize(
+    "bad_fetched_at",
+    [True, False, float("nan"), float("inf"), float("-inf"), 10**400, -sys.float_info.max],
+)
+def test_hydrate_from_cache_rejects_invalid_and_overflowing_fetched_at(bad_fetched_at):
+    cache = {
+        "accounts": {
+            "2": {
+                "email": "a@example.com",
+                "lastGood": {"seven_day": {"pct": 100.0}},
+                "fetchedAt": bad_fetched_at,
+            }
+        }
+    }
+    hydrated = _hydrate_from_cache(cache, number=2, email="a@example.com")
+    assert hydrated is not None
+    _, age_s, fetched_iso = hydrated
+    assert age_s is None
+    assert fetched_iso is None
+
+
+def test_hydrate_from_cache_out_of_range_and_negative_zero_timestamps():
+    for ts in (1e20, -1e20):
+        cache = {"accounts": {"2": {"lastGood": {"seven_day": {"pct": 100.0}}, "fetchedAt": ts}}}
+        hydrated = _hydrate_from_cache(cache, number=2, email=None)
+        assert hydrated is not None
+        assert hydrated[1] is None
+        assert hydrated[2] is None
+
+    cache_zero = {"accounts": {"2": {"lastGood": {"seven_day": {"pct": 100.0}}, "fetchedAt": -0.0}}}
+    hydrated_zero = _hydrate_from_cache(cache_zero, number=2, email=None)
+    assert hydrated_zero is not None
+    assert hydrated_zero[2] == "1970-01-01T00:00:00Z"
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        ('{"n": ' + "9" * 5000 + "}").encode("utf-8"),
+        b"\xff\xfe\x00invalid-utf8",
+        ("[" * 2000 + "]" * 2000).encode("utf-8"),
+    ],
+)
+def test_load_usage_cache_handles_huge_int_non_utf8_and_deep_nesting(tmp_path, monkeypatch, payload):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "xdg"))
+    cache_path = tmp_path / "xdg" / "claude-swap" / "cache" / "usage.json"
+    cache_path.parent.mkdir(parents=True)
+    cache_path.write_bytes(payload)
+    assert _load_usage_cache() is None

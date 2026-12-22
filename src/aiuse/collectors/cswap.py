@@ -17,9 +17,11 @@ still correct for reporting.
 from __future__ import annotations
 
 import json
+import math
 import os
 import time
 from datetime import datetime, timezone
+from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
@@ -31,11 +33,67 @@ from aiuse.models import (
     classify_window_minutes,
     parse_dt,
 )
-from aiuse.models import coerce_float as _number
-from aiuse.models import coerce_int as _int_or_none
 from aiuse.timefmt import format_clock
 
 from .base import CollectorError, CollectorNotInstalled, run_json, which
+
+
+def _finite_float(value: Any) -> float | None:
+    """Parse ``value`` as a finite float, rejecting booleans and normalizing ``-0.0``."""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(parsed):
+        return None
+    return 0.0 if parsed == 0.0 else parsed
+
+
+def _finite_int(value: Any) -> int | None:
+    """Parse ``value`` as an int, preserving exact ints and rejecting booleans/non-finite values."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    parsed = _finite_float(value)
+    return int(parsed) if parsed is not None else None
+
+
+def _safe_fromtimestamp(ts: float) -> datetime | None:
+    """Convert a finite POSIX timestamp to a UTC ``datetime``, or ``None`` if out of range."""
+    if not math.isfinite(ts):
+        return None
+    try:
+        return datetime.fromtimestamp(ts, tz=timezone.utc)
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
+def _ratio_percent(raw_used: Any, raw_limit: Any) -> float | None:
+    """Compute ``(raw_used / raw_limit) * 100`` as a finite float, or ``None``."""
+    if raw_used is None or raw_limit is None or isinstance(raw_used, bool) or isinstance(raw_limit, bool):
+        return None
+    if isinstance(raw_used, int) and isinstance(raw_limit, int):
+        if raw_limit <= 0:
+            return None
+        try:
+            ratio = float(Fraction(raw_used, raw_limit) * 100)
+        except OverflowError:
+            return None
+    else:
+        used_num = _finite_float(raw_used)
+        limit_num = _finite_float(raw_limit)
+        if used_num is None or limit_num is None or limit_num <= 0:
+            return None
+        try:
+            ratio = (used_num / limit_num) * 100.0
+        except OverflowError:
+            return None
+    if not math.isfinite(ratio):
+        return None
+    return 0.0 if ratio == 0.0 else ratio
 
 
 def collect_cswap(*, timeout: float = 90.0) -> list[AccountUsage]:
@@ -86,12 +144,9 @@ def _account_from_item(
     billing_kind = BillingKind.SUBSCRIPTION_WINDOW
     usage_credits: UsageCredits | None = None
     collected_at: datetime | None = parse_dt(item.get("usageFetchedAt"))
-    if collected_at is None and item.get("usageAgeSeconds") is not None:
-        age = _number(item.get("usageAgeSeconds"))
-        if age is not None and age >= 0:
-            collected_at = datetime.fromtimestamp(
-                (now or datetime.now(timezone.utc)).timestamp() - age, tz=timezone.utc
-            )
+    usage_age = _finite_float(item.get("usageAgeSeconds"))
+    if collected_at is None and usage_age is not None and usage_age >= 0:
+        collected_at = _safe_fromtimestamp((now or datetime.now(timezone.utc)).timestamp() - usage_age)
 
     if item.get("alias"):
         notes.append(f"cswap alias: {item['alias']}")
@@ -101,8 +156,8 @@ def _account_from_item(
         notes.append(f"Claude organization: {item['organizationName']}")
     if item.get("usageFetchedAt"):
         freshness = f"Quota fetched at {item['usageFetchedAt']}"
-        if item.get("usageAgeSeconds") is not None:
-            freshness += f" ({float(item['usageAgeSeconds']):.0f}s old)"
+        if usage_age is not None and usage_age >= 0:
+            freshness += f" ({usage_age:.0f}s old)"
         notes.append(freshness + ".")
 
     if usage_status != "ok":
@@ -166,7 +221,7 @@ def _account_from_item(
                 if collected_at is None:
                     collected_at = parse_dt(fetched_at)
                     if collected_at is None and age_s is not None and age_s >= 0:
-                        collected_at = datetime.fromtimestamp(now_dt.timestamp() - age_s, tz=timezone.utc)
+                        collected_at = _safe_fromtimestamp(now_dt.timestamp() - age_s)
                 if age_s is not None:
                     notes.append(
                         f"Using cswap's last-known quota from {recovery_source} "
@@ -244,18 +299,22 @@ def _usage_credits_from_spend(usage: dict[str, Any]) -> UsageCredits | None:
     spend = usage.get("spend")
     if not isinstance(spend, dict):
         return None
-    used = _number(spend.get("used"))
-    limit = _number(spend.get("limit"))
-    pct = _number(spend.get("pct") if spend.get("pct") is not None else spend.get("usedPercent"))
+    used = _finite_float(spend.get("used"))
+    limit = _finite_float(spend.get("limit"))
+    pct = _finite_float(spend.get("pct") if spend.get("pct") is not None else spend.get("usedPercent"))
     currency = str(spend.get("currency") or "USD")
     resets = parse_dt(spend.get("resetsAt") or spend.get("resets_at") or spend.get("resetAt") or spend.get("reset_at"))
     if used is None and limit is None and pct is None and resets is None:
         return None
     remaining: float | None = None
     if used is not None and limit is not None:
-        remaining = max(0.0, limit - used)
+        raw_remaining = limit - used
+        if math.isfinite(raw_remaining):
+            remaining = max(0.0, raw_remaining)
     elif pct is not None and limit is not None:
-        remaining = max(0.0, limit * (1.0 - pct / 100.0))
+        raw_remaining = limit * (1.0 - pct / 100.0)
+        if math.isfinite(raw_remaining):
+            remaining = max(0.0, raw_remaining)
     return UsageCredits(
         used=used,
         limit=limit,
@@ -298,11 +357,12 @@ def _named_window(usage: dict[str, Any], keys: tuple[str, ...], label: str) -> l
             if window and window.window_minutes is None:
                 window.window_minutes = _NOMINAL_MINUTES.get(label)
             return [window] if window else []
-        if isinstance(block, (int, float)):
+        pct = _finite_float(block)
+        if pct is not None:
             return [
                 QuotaWindow(
                     label=label,
-                    used_percent=float(block),
+                    used_percent=pct,
                     window_minutes=_NOMINAL_MINUTES.get(label),
                 )
             ]
@@ -318,7 +378,7 @@ def _window_from_block(
     # cswap schema v1 uses `pct`; the other spellings keep compatibility with
     # older/future adapters without weakening cswap's authority. Cache lastGood
     # uses the internal snake_case shape (`pct` + `resets_at`).
-    used = _number(
+    used = _finite_float(
         block.get("pct")
         if block.get("pct") is not None
         else block.get("usedPercent")
@@ -326,14 +386,13 @@ def _window_from_block(
         else block.get("utilization")
     )
     if used is None and "used" in block and "limit" in block:
-        raw_used = _number(block.get("used"))
-        limit = _number(block.get("limit"))
-        if raw_used is not None and limit is not None and limit > 0:
-            used = (raw_used / limit) * 100
+        used = _ratio_percent(block.get("used"), block.get("limit"))
 
-    remaining = _number(block.get("remainingPercent"))
+    remaining = _finite_float(block.get("remainingPercent"))
     if remaining is None and used is not None:
-        remaining = max(0.0, 100.0 - used)
+        raw_remaining = 100.0 - used
+        if math.isfinite(raw_remaining):
+            remaining = max(0.0, raw_remaining)
 
     resets = parse_dt(block.get("resetsAt") or block.get("resets_at") or block.get("resetAt") or block.get("reset_at"))
     # Prefer a live countdown from resets_at. Cached lastGood freezes countdown
@@ -352,7 +411,7 @@ def _window_from_block(
         used_percent=used,
         remaining_percent=remaining,
         resets_at=resets,
-        window_minutes=_int_or_none(block.get("windowMinutes") or block.get("window_minutes")),
+        window_minutes=_finite_int(block.get("windowMinutes") or block.get("window_minutes")),
         reset_description=description,
         raw=block,
     )
@@ -375,7 +434,7 @@ def _countdown_from_reset(resets_at: datetime, *, now: datetime | None = None) -
 
 
 def _generic_label(block: dict[str, Any], index: int) -> str:
-    minutes = _int_or_none(block.get("windowMinutes") or block.get("window_minutes"))
+    minutes = _finite_int(block.get("windowMinutes") or block.get("window_minutes"))
     kind = classify_window_minutes(minutes)
     if kind == "5h":
         return "Claude Code 5-hour"
@@ -407,7 +466,7 @@ def _hydrate_from_item(item: dict[str, Any]) -> tuple[dict[str, Any], float | No
 
     fetched_at = item.get("lastGoodFetchedAt")
     fetched_iso = str(fetched_at) if fetched_at is not None else None
-    age_s = _number(item.get("lastGoodAgeSeconds"))
+    age_s = _finite_float(item.get("lastGoodAgeSeconds"))
     if age_s is not None:
         age_s = max(0.0, age_s)
     elif fetched_iso:
@@ -453,7 +512,7 @@ def _load_usage_cache() -> dict[str, Any] | None:
             continue
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError, RecursionError, ValueError):
             continue
         if isinstance(data, dict):
             return data
@@ -492,11 +551,13 @@ def _hydrate_from_cache(
     fetched_at = row.get("fetchedAt") if row.get("fetchedAt") is not None else row.get("fetched_at")
     age_s: float | None = None
     fetched_iso: str | None = None
-    if isinstance(fetched_at, (int, float)):
-        age_s = max(0.0, time.time() - float(fetched_at))
-        try:
-            fetched_iso = datetime.fromtimestamp(float(fetched_at), tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        except (OverflowError, OSError, ValueError):
-            fetched_iso = None
+    fetched_ts = _finite_float(fetched_at) if isinstance(fetched_at, (int, float)) else None
+    if fetched_ts is not None:
+        dt = _safe_fromtimestamp(fetched_ts)
+        if dt is not None:
+            fetched_iso = dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+            delta = time.time() - fetched_ts
+            if math.isfinite(delta):
+                age_s = max(0.0, delta)
 
     return last_good, age_s, fetched_iso
