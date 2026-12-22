@@ -5,9 +5,11 @@ from __future__ import annotations
 import json
 from datetime import timedelta
 
+import pytest
+
 from aiuse.collectors import codexbar, openusage
 from aiuse.collectors.base import CollectorError
-from aiuse.collectors.throttle import QueryGate, min_intervals, throttle_dir
+from aiuse.collectors.throttle import QueryGate, TimeoutBackoff, _format_duration, min_intervals, throttle_dir
 from aiuse.config import DEFAULT_CONFIG, validate_config
 from aiuse.models import utcnow
 
@@ -310,3 +312,95 @@ def test_openusage_records_leave_the_streak_alone():
         gate.state["empty_streak"] = 2
         gate.record("openusage_ai", store=False)
     assert _streak("antigravity") == 2
+
+
+def _write_timeout_entry(backoff: TimeoutBackoff, provider: str, entry: dict[str, object]) -> None:
+    backoff.directory.mkdir(parents=True, exist_ok=True)
+    backoff._path.write_text(json.dumps({provider: entry}), encoding="utf-8")
+
+
+def test_timeout_backoff_caps_huge_count(tmp_path):
+    backoff = TimeoutBackoff("codexbar", base=60, cap=600, directory=tmp_path)
+    assert backoff._window(10000) == 600.0
+    last = utcnow() - timedelta(seconds=10)
+    _write_timeout_entry(backoff, "demo", {"timed_out_at": last.isoformat(), "count": 10000, "timeout": 30.0})
+    assert backoff.blocked_until("demo") == last + timedelta(seconds=600)
+    message = backoff.blocked("demo")
+    assert message is not None
+    assert "10000 times in a row" in message
+
+    huge = TimeoutBackoff("codexbar", base=1e300, cap=1e305, directory=tmp_path)
+    assert huge._window(100) == 1e305
+
+
+@pytest.mark.parametrize(
+    "bad_count",
+    ["bad", True, False, None, float("inf"), float("nan"), -5, {}],
+)
+def test_timeout_backoff_coerces_malformed_count(tmp_path, bad_count):
+    backoff = TimeoutBackoff("codexbar", base=60, cap=600, directory=tmp_path)
+    last = utcnow() - timedelta(seconds=5)
+    _write_timeout_entry(backoff, "demo", {"timed_out_at": last.isoformat(), "count": bad_count, "timeout": 30.0})
+
+    assert backoff.blocked_until("demo") == last + timedelta(seconds=60)
+    message = backoff.blocked("demo")
+    assert message is not None
+    assert "once" in message
+
+    backoff.record_timeout("demo", 30.0)
+    recorded = json.loads(backoff._path.read_text(encoding="utf-8"))
+    assert recorded["demo"]["count"] == 1
+
+
+@pytest.mark.parametrize(
+    "bad_timeout",
+    [True, float("nan"), float("inf"), -10, 10**400, "bad"],
+)
+def test_timeout_backoff_ignores_malformed_timeout(tmp_path, bad_timeout):
+    backoff = TimeoutBackoff("codexbar", base=60, cap=600, directory=tmp_path)
+    last = utcnow() - timedelta(seconds=5)
+    _write_timeout_entry(backoff, "demo", {"timed_out_at": last.isoformat(), "count": 1, "timeout": bad_timeout})
+
+    message = backoff.blocked("demo")
+    assert message is not None
+    assert message.startswith("skipped: query timed out once,")
+
+
+def test_timeout_backoff_handles_timedelta_overflow(tmp_path):
+    backoff = TimeoutBackoff("codexbar", base=1e20, cap=1e20, directory=tmp_path)
+    last = utcnow() - timedelta(seconds=5)
+    _write_timeout_entry(backoff, "demo", {"timed_out_at": last.isoformat(), "count": 1, "timeout": 30.0})
+
+    assert backoff.blocked_until("demo") is None
+    assert backoff.blocked("demo") is None
+
+
+@pytest.mark.parametrize("bad_seconds", [float("nan"), float("inf"), float("-inf")])
+def test_format_duration_guards_non_finite_values(bad_seconds):
+    assert _format_duration(bad_seconds) == "0s"
+
+
+def test_empty_streak_rejects_bool():
+    gate = QueryGate("antigravity", min_interval=900, wait=0)
+    gate.state = {"empty_streak": True}
+    assert gate.empty_streak == 0
+    gate.state = {"empty_streak": False}
+    assert gate.empty_streak == 0
+
+
+def test_state_readers_handle_huge_int_json_and_recursion_error(tmp_path, monkeypatch):
+    gate = QueryGate("antigravity", min_interval=900, wait=0, directory=tmp_path)
+    backoff = TimeoutBackoff("codexbar", base=60, cap=600, directory=tmp_path)
+    huge_int_json = '{"x": ' + ("1" * 5000) + "}"
+
+    gate._state_path.write_text(huge_int_json, encoding="utf-8")
+    backoff._path.write_text(huge_int_json, encoding="utf-8")
+    assert gate._read_state() == {}
+    assert backoff._read() == {}
+
+    def raise_recursion(_text):
+        raise RecursionError("maximum recursion depth exceeded")
+
+    monkeypatch.setattr(json, "loads", raise_recursion)
+    assert gate._read_state() == {}
+    assert backoff._read() == {}

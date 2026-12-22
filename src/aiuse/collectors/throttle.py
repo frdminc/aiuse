@@ -76,6 +76,8 @@ def min_intervals(config: Mapping[str, Any] | None) -> dict[str, float]:
 
 
 def _format_duration(seconds: float) -> str:
+    if not math.isfinite(seconds):
+        return "0s"
     seconds = max(0, int(round(seconds)))
     if seconds < 60:
         return f"{seconds}s"
@@ -84,6 +86,21 @@ def _format_duration(seconds: float) -> str:
         return f"{minutes}m{secs:02d}s" if secs else f"{minutes}m"
     hours, minutes = divmod(minutes, 60)
     return f"{hours}h{minutes:02d}m"
+
+
+def _coerce_count(raw: Any, default: int, *, minimum: int = 0) -> int:
+    """Coerce a persisted counter to an int >= ``minimum``, else ``default``."""
+    if raw is None or isinstance(raw, bool):
+        return default
+    if isinstance(raw, int):
+        return raw if raw >= minimum else default
+    if isinstance(raw, float) and not math.isfinite(raw):
+        return default
+    try:
+        value = int(raw)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    return max(minimum, value)
 
 
 class QueryGate:
@@ -132,8 +149,11 @@ class QueryGate:
 
     @property
     def empty_streak(self) -> int:
+        raw = self.state.get("empty_streak")
+        if isinstance(raw, bool):
+            return 0
         try:
-            return max(0, int(self.state.get("empty_streak") or 0))
+            return max(0, int(raw or 0))
         except (TypeError, ValueError, OverflowError):
             return 0
 
@@ -184,7 +204,7 @@ class QueryGate:
     def _read_state(self) -> dict[str, Any]:
         try:
             data = json.loads(self._state_path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError, RecursionError, ValueError):
             return {}
         return data if isinstance(data, dict) else {}
 
@@ -349,7 +369,7 @@ class TimeoutBackoff:
     def _read(self) -> dict[str, Any]:
         try:
             data = json.loads(self._path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError, RecursionError, ValueError):
             return {}
         return data if isinstance(data, dict) else {}
 
@@ -381,7 +401,14 @@ class TimeoutBackoff:
             os.close(fd)
 
     def _window(self, count: int) -> float:
-        return min(self.cap, self.base * (2 ** max(0, count - 1)))
+        steps = min(max(0, count - 1), _MAX_BACKOFF_STEPS)
+        try:
+            window = self.base * (2**steps)
+        except OverflowError:
+            return self.cap
+        if not math.isfinite(window):
+            return self.cap
+        return min(self.cap, window)
 
     def blocked_until(self, provider: str) -> datetime | None:
         """When ``provider``'s timeout backoff ends, or None when it has none (a future timestamp is skew)."""
@@ -393,11 +420,11 @@ class TimeoutBackoff:
         last = parse_dt(entry.get("timed_out_at"))
         if last is None or last > utcnow():
             return None
+        count = _coerce_count(entry.get("count"), 1, minimum=1)
         try:
-            count = int(entry.get("count") or 1)
-        except (TypeError, ValueError):
-            count = 1
-        return last + timedelta(seconds=self._window(count))
+            return last + timedelta(seconds=self._window(count))
+        except OverflowError:
+            return None
 
     def blocked(self, provider: str) -> str | None:
         """Why ``provider`` is skipped right now, or None when it may be queried."""
@@ -409,13 +436,24 @@ class TimeoutBackoff:
         last = parse_dt(entry.get("timed_out_at"))
         if last is None:
             return None
-        count = int(entry.get("count") or 1)
+        count = _coerce_count(entry.get("count"), 1, minimum=1)
         now = utcnow()
-        until = last + timedelta(seconds=self._window(count))
+        try:
+            until = last + timedelta(seconds=self._window(count))
+        except OverflowError:
+            return None
         if last > now or now >= until:
             return None
         timeout = entry.get("timeout")
-        took = f" ({_format_duration(float(timeout))})" if isinstance(timeout, (int, float)) else ""
+        took = ""
+        if isinstance(timeout, (int, float)) and not isinstance(timeout, bool):
+            timeout_val: float | None
+            try:
+                timeout_val = float(timeout)
+            except (TypeError, ValueError, OverflowError):
+                timeout_val = None
+            if timeout_val is not None and math.isfinite(timeout_val) and timeout_val >= 0:
+                took = f" ({_format_duration(timeout_val)})"
         times = "once" if count == 1 else f"{count} times in a row"
         return (
             f"skipped: query timed out{took} {times}, last {_format_duration((now - last).total_seconds())} ago; "
@@ -427,7 +465,7 @@ class TimeoutBackoff:
             return
 
         def bump(previous: Any) -> dict[str, Any]:
-            count = int(previous.get("count") or 0) + 1 if isinstance(previous, dict) else 1
+            count = _coerce_count(previous.get("count"), 0, minimum=0) + 1 if isinstance(previous, dict) else 1
             return {"timed_out_at": utcnow().isoformat(), "count": count, "timeout": float(timeout)}
 
         self._update(provider.lower(), bump)
