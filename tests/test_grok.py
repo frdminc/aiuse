@@ -1,13 +1,17 @@
 import json
+import math
 from datetime import datetime, timedelta, timezone
 
 import pytest
 
 from aiuse.collectors.base import CollectorError
 from aiuse.collectors.grok import (
+    _fetch_billing,
+    _finite_float,
     _plan_window,
     _prepaid_balance_usd,
     _product_usage_note,
+    _read_auth,
     _refresh_oidc_token,
     collect_grok,
 )
@@ -360,3 +364,136 @@ def test_refresh_oidc_token_rejects_non_https_issuer():
     )
     with pytest.raises(CollectorError):
         raise CollectorError("Grok billing HTTP 401")
+
+
+class _FakeRawResp:
+    def __init__(self, body: bytes):
+        self._body = body
+
+    def read(self) -> bytes:
+        return self._body
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_args):
+        return False
+
+
+_INVALID_NUMERIC_VALUES = [
+    True,
+    False,
+    float("nan"),
+    float("inf"),
+    float("-inf"),
+    "nan",
+    "inf",
+    "-inf",
+    10**400,
+]
+
+_VALID_OIDC_ENTRY = {
+    "refresh_token": "old-refresh",
+    "oidc_issuer": "https://auth.x.ai",
+    "oidc_client_id": "client-1",
+}
+
+
+@pytest.mark.parametrize("bad_value", _INVALID_NUMERIC_VALUES)
+def test_finite_float_rejects_invalid_values(bad_value):
+    assert _finite_float(bad_value) is None
+
+
+def test_finite_float_normalizes_negative_zero_and_keeps_negative():
+    zero = _finite_float(-0.0)
+    assert zero is not None
+    assert zero == 0.0
+    assert math.copysign(1.0, zero) == 1.0
+    str_zero = _finite_float("-0.0")
+    assert str_zero is not None
+    assert str_zero == 0.0
+    assert math.copysign(1.0, str_zero) == 1.0
+    assert _finite_float(-12.5) == -12.5
+
+
+@pytest.mark.parametrize("bad_value", _INVALID_NUMERIC_VALUES)
+def test_prepaid_balance_usd_rejects_invalid_values(bad_value):
+    assert _prepaid_balance_usd({"val": bad_value}) is None
+
+
+def test_prepaid_balance_usd_normalizes_negative_zero_and_preserves_negative():
+    zero = _prepaid_balance_usd({"val": -0.0})
+    assert zero is not None
+    assert zero == 0.0
+    assert math.copysign(1.0, zero) == 1.0
+    assert _prepaid_balance_usd({"val": -500}) == -5.0
+    underflow_zero = _prepaid_balance_usd({"val": -1e-323})
+    assert underflow_zero is not None
+    assert underflow_zero == 0.0
+    assert math.copysign(1.0, underflow_zero) == 1.0
+
+
+@pytest.mark.parametrize("bad_value", _INVALID_NUMERIC_VALUES)
+def test_plan_window_rejects_invalid_percent(bad_value):
+    window = _plan_window({"creditUsagePercent": bad_value, "currentPeriod": _WEEKLY_PERIOD})
+    assert window is not None
+    assert window.used_percent is None
+    assert window.remaining_percent is None
+    assert (
+        _plan_window({"creditUsagePercent": bad_value, "currentPeriod": {"type": "USAGE_PERIOD_TYPE_WEEKLY"}}) is None
+    )
+
+
+def test_plan_window_normalizes_negative_zero_percent():
+    window = _plan_window({"creditUsagePercent": -0.0, "currentPeriod": _WEEKLY_PERIOD})
+    assert window is not None
+    assert window.used_percent is not None
+    assert window.used_percent == 0.0
+    assert math.copysign(1.0, window.used_percent) == 1.0
+    assert window.remaining_percent == 100.0
+
+
+@pytest.mark.parametrize("bad_value", _INVALID_NUMERIC_VALUES)
+def test_product_usage_note_skips_invalid_percent(bad_value):
+    assert _product_usage_note({"productUsage": [{"product": "GrokBuild", "usagePercent": bad_value}]}) is None
+
+
+def test_product_usage_note_normalizes_negative_zero():
+    assert _product_usage_note({"productUsage": [{"product": "GrokBuild", "usagePercent": -0.0}]}) == (
+        "Plan pools: GrokBuild 0% used"
+    )
+
+
+@pytest.mark.parametrize("bad_expires_in", [*_INVALID_NUMERIC_VALUES, -0.0, 1e20, 1e12])
+def test_refresh_oidc_token_omits_expires_at_for_invalid_or_overflow_expires_in(monkeypatch, bad_expires_in):
+    payload = json.dumps({"access_token": "fresh-token", "expires_in": bad_expires_in}).encode("utf-8")
+    monkeypatch.setattr("urllib.request.urlopen", lambda _req, timeout=15.0: _FakeRawResp(payload))
+
+    updated = _refresh_oidc_token(_VALID_OIDC_ENTRY, 5.0)
+
+    assert updated is not None
+    assert updated["key"] == "fresh-token"
+    assert "expires_at" not in updated
+
+
+@pytest.mark.parametrize("raw_bytes", [b"\xff\xfe", b'{"n": ' + b"9" * 5000 + b"}"])
+def test_read_auth_returns_none_on_invalid_utf8_or_huge_json_int(tmp_path, monkeypatch, raw_bytes):
+    (tmp_path / "auth.json").write_bytes(raw_bytes)
+    monkeypatch.setenv("GROK_HOME", str(tmp_path))
+
+    assert _read_auth() is None
+
+
+@pytest.mark.parametrize("raw_bytes", [b"\xff\xfe", b'{"n": ' + b"9" * 5000 + b"}"])
+def test_refresh_oidc_token_returns_none_on_invalid_utf8_or_huge_json_int(monkeypatch, raw_bytes):
+    monkeypatch.setattr("urllib.request.urlopen", lambda _req, timeout=15.0: _FakeRawResp(raw_bytes))
+
+    assert _refresh_oidc_token(_VALID_OIDC_ENTRY, 5.0) is None
+
+
+@pytest.mark.parametrize("raw_bytes", [b"\xff\xfe", b'{"n": ' + b"9" * 5000 + b"}"])
+def test_fetch_billing_raises_collector_error_on_invalid_utf8_or_huge_json_int(monkeypatch, raw_bytes):
+    monkeypatch.setattr("urllib.request.urlopen", lambda _req, timeout=15.0: _FakeRawResp(raw_bytes))
+
+    with pytest.raises(CollectorError):
+        _fetch_billing("token", 5.0)

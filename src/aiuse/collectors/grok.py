@@ -14,6 +14,7 @@ CodexBar is disabled.
 from __future__ import annotations
 
 import json
+import math
 import os
 import tempfile
 import urllib.error
@@ -23,7 +24,7 @@ from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
-from aiuse.models import AccountUsage, BillingKind, QuotaWindow, UsageCredits, coerce_float, parse_dt, utcnow
+from aiuse.models import AccountUsage, BillingKind, QuotaWindow, UsageCredits, parse_dt, utcnow
 
 from .base import CollectorError
 
@@ -84,6 +85,18 @@ def collect_grok(*, timeout: float = 15.0) -> list[AccountUsage]:
     ]
 
 
+def _finite_float(value: Any) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(parsed):
+        return None
+    return 0.0 if parsed == 0.0 else parsed
+
+
 def _plan_window(config: dict[str, Any]) -> QuotaWindow | None:
     """The plan period as a window, when the billing payload describes one."""
     period = config.get("currentPeriod")
@@ -91,7 +104,7 @@ def _plan_window(config: dict[str, Any]) -> QuotaWindow | None:
         return None
     period_type = str(period.get("type") or "")
     label, minutes = _PERIOD_SHAPES.get(period_type, ("plan", None))
-    used_percent = coerce_float(config.get("creditUsagePercent"))
+    used_percent = _finite_float(config.get("creditUsagePercent"))
     resets_at = parse_dt(period.get("end"))
     if used_percent is None and resets_at is None:
         return None
@@ -115,7 +128,7 @@ def _product_usage_note(config: dict[str, Any]) -> str | None:
         if not isinstance(item, dict):
             continue
         name = str(item.get("product") or "").strip()
-        percent = coerce_float(item.get("usagePercent"))
+        percent = _finite_float(item.get("usagePercent"))
         if name and percent is not None:
             parts.append(f"{name} {percent:.0f}% used")
     if not parts:
@@ -138,7 +151,7 @@ def _read_auth() -> dict[str, Any] | None:
         return None
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, RecursionError, ValueError):
         return None
     return payload if isinstance(payload, dict) else None
 
@@ -238,7 +251,16 @@ def _refresh_oidc_token(entry: dict[str, Any], timeout: float) -> dict[str, Any]
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:  # nosec B310  # nosemgrep
             payload = json.loads(resp.read().decode("utf-8"))
-    except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, json.JSONDecodeError, UnicodeDecodeError):
+    except (
+        urllib.error.HTTPError,
+        urllib.error.URLError,
+        TimeoutError,
+        OSError,
+        json.JSONDecodeError,
+        UnicodeDecodeError,
+        RecursionError,
+        ValueError,
+    ):
         return None
     if not isinstance(payload, dict):
         return None
@@ -250,9 +272,14 @@ def _refresh_oidc_token(entry: dict[str, Any], timeout: float) -> dict[str, Any]
     new_refresh = payload.get("refresh_token")
     if isinstance(new_refresh, str) and new_refresh.strip():
         updated["refresh_token"] = new_refresh.strip()
-    expires_in = coerce_float(payload.get("expires_in"))
+    expires_in = _finite_float(payload.get("expires_in"))
     if expires_in is not None and expires_in > 0:
-        updated["expires_at"] = (utcnow() + timedelta(seconds=expires_in)).isoformat().replace("+00:00", "Z")
+        try:
+            expires_at = utcnow() + timedelta(seconds=expires_in)
+        except OverflowError:
+            pass
+        else:
+            updated["expires_at"] = expires_at.isoformat().replace("+00:00", "Z")
     return updated
 
 
@@ -291,14 +318,13 @@ def _email_from_auth() -> str | None:
 def _prepaid_balance_usd(raw: Any) -> float | None:
     if not isinstance(raw, dict):
         return None
-    val = raw.get("val")
-    if val is None:
+    cents = _finite_float(raw.get("val"))
+    if cents is None:
         return None
-    try:
-        cents = float(val)
-    except (TypeError, ValueError):
+    balance = cents / _PREPAID_SCALE
+    if not math.isfinite(balance):
         return None
-    return cents / _PREPAID_SCALE
+    return 0.0 if balance == 0.0 else balance
 
 
 def _fetch_billing(token: str, timeout: float) -> dict[str, Any]:
@@ -319,9 +345,11 @@ def _fetch_billing(token: str, timeout: float) -> dict[str, Any]:
         raise CollectorError(f"Grok billing request failed: {exc.reason}") from exc
     except TimeoutError as exc:
         raise CollectorError("Grok billing request timed out") from exc
+    except UnicodeDecodeError as exc:
+        raise CollectorError("Grok billing returned invalid UTF-8") from exc
     try:
         payload = json.loads(body)
-    except json.JSONDecodeError as exc:
+    except (json.JSONDecodeError, RecursionError, ValueError) as exc:
         raise CollectorError("Grok billing returned non-JSON") from exc
     if not isinstance(payload, dict):
         raise CollectorError("Grok billing JSON is not an object")
