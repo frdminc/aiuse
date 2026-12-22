@@ -22,11 +22,12 @@ the ``qwencloud`` collector reads (canonical providers ``alibaba`` vs
 from __future__ import annotations
 
 import json
+import math
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from aiuse.models import AccountUsage, BillingKind, QuotaWindow, coerce_float
+from aiuse.models import AccountUsage, BillingKind, QuotaWindow
 
 from .base import CollectorError, run_json, which
 
@@ -80,15 +81,21 @@ def _account_from_payload(payload: Any, *, plan: str) -> AccountUsage | None:
         return None
     windows: list[QuotaWindow] = []
     for pct_key, reset_key, label, minutes in _WINDOWS:
-        used_fraction = coerce_float(payload.get(pct_key))
-        if used_fraction is None:
-            # The 5-hour field is omitted when the plan has no 5h limit.
+        used_fraction = _finite_float(payload.get(pct_key))
+        if used_fraction is None or used_fraction < 0:
+            # The 5-hour field is omitted when the plan has no 5h limit; skip invalid or negative values.
             continue
+        used_percent = used_fraction * 100.0
+        if not math.isfinite(used_percent):
+            continue
+        used_percent = 0.0 if used_percent == 0.0 else used_percent
+        remaining_percent = max(0.0, 100.0 - used_percent)
+        remaining_percent = 0.0 if remaining_percent == 0.0 else remaining_percent
         windows.append(
             QuotaWindow(
                 label=label,
-                used_percent=used_fraction * 100.0,
-                remaining_percent=max(0.0, 100.0 - used_fraction * 100.0),
+                used_percent=used_percent,
+                remaining_percent=remaining_percent,
                 resets_at=_epoch_ms(payload.get(reset_key)),
                 window_minutes=minutes,
                 raw={key: payload[key] for key in (pct_key, reset_key) if key in payload},
@@ -106,11 +113,26 @@ def _account_from_payload(payload: Any, *, plan: str) -> AccountUsage | None:
     )
 
 
+def _finite_float(value: Any) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(parsed):
+        return None
+    return 0.0 if parsed == 0.0 else parsed
+
+
 def _epoch_ms(value: Any) -> datetime | None:
-    milliseconds = coerce_float(value)
+    milliseconds = _finite_float(value)
     if milliseconds is None or milliseconds <= 0:
         return None
-    return datetime.fromtimestamp(milliseconds / 1000.0, tz=timezone.utc)
+    try:
+        return datetime.fromtimestamp(milliseconds / 1000.0, tz=timezone.utc)
+    except (OverflowError, OSError, ValueError):
+        return None
 
 
 def _looks_unauthenticated(message: str) -> bool:

@@ -1,4 +1,5 @@
 import json
+import math
 
 import pytest
 
@@ -168,3 +169,97 @@ def test_collect_raises_when_both_plans_error(monkeypatch):
     except Exception as exc:  # noqa: BLE001
         assert "HTTP 500" in str(exc)
         assert not isinstance(exc, AssertionError)
+
+
+_INVALID_NUMERIC_VALUES = [
+    True,
+    False,
+    float("nan"),
+    float("inf"),
+    float("-inf"),
+    "nan",
+    "inf",
+    "-Infinity",
+    10**400,
+    "1e400",
+]
+
+
+@pytest.mark.parametrize("bad_pct", _INVALID_NUMERIC_VALUES)
+def test_invalid_percentage_values_are_skipped(bad_pct):
+    assert _account_from_payload({"per1WeekPercentage": bad_pct}, plan="Token Plan") is None
+
+
+@pytest.mark.parametrize("bad_pct", [-0.01, "-0.5", -1, -1e-320])
+def test_negative_percentage_values_are_rejected(bad_pct):
+    assert _account_from_payload({"per1WeekPercentage": bad_pct}, plan="Token Plan") is None
+
+
+@pytest.mark.parametrize("zero_value", [-0.0, "-0.0"])
+def test_negative_zero_percentage_normalizes_to_positive_zero(zero_value):
+    account = _account_from_payload({"per1WeekPercentage": zero_value}, plan="Token Plan")
+    assert account is not None
+    window = account.windows[0]
+    assert window.used_percent == 0.0
+    assert math.copysign(1.0, window.used_percent) == 1.0
+    assert window.remaining_percent == 100.0
+    assert math.copysign(1.0, window.remaining_percent) == 1.0
+
+
+def test_full_usage_remaining_percent_is_positive_zero():
+    account = _account_from_payload({"per1WeekPercentage": 1.0}, plan="Token Plan")
+    assert account is not None
+    window = account.windows[0]
+    assert window.used_percent == 100.0
+    assert window.remaining_percent == 0.0
+    assert math.copysign(1.0, window.remaining_percent) == 1.0
+
+
+def test_overflowing_percentage_skips_window_without_breaking_sibling():
+    account = _account_from_payload(
+        {
+            "per5HourPercentage": 1e307,
+            "per5HourResetTime": 1788000000000,
+            "per1WeekPercentage": 0.25,
+            "per1WeekResetTime": 1788016260000,
+        },
+        plan="Coding Plan",
+    )
+    assert account is not None
+    assert [w.label for w in account.windows] == ["alibaba weekly"]
+    assert account.windows[0].used_percent == 25.0
+    assert account.windows[0].remaining_percent == 75.0
+
+
+@pytest.mark.parametrize("bad_reset", [*_INVALID_NUMERIC_VALUES, -0.0, "-0.0", -1000, 1e20, 1e308])
+def test_epoch_ms_rejects_invalid_and_overflowing_values(bad_reset):
+    assert _epoch_ms(bad_reset) is None
+    account = _account_from_payload(
+        {"per1WeekPercentage": 0.25, "per1WeekResetTime": bad_reset},
+        plan="Token Plan",
+    )
+    assert account is not None
+    assert account.windows[0].resets_at is None
+
+
+@pytest.mark.parametrize("bad_reset", [1e20, 1e308, 10**400, True, float("nan"), float("inf")])
+def test_collect_bailian_handles_invalid_and_huge_epoch_ms(monkeypatch, bad_reset):
+    def fake_run_json(argv, **_kwargs):
+        if "token-plan" in argv:
+            return {
+                "per5HourPercentage": 1e307,
+                "per5HourResetTime": bad_reset,
+                "per1WeekPercentage": 0.1,
+                "per1WeekResetTime": bad_reset,
+            }
+        return {}
+
+    monkeypatch.setattr("aiuse.collectors.bailian.which", lambda _cmd: "/opt/homebrew/bin/bl")
+    monkeypatch.setattr("aiuse.collectors.bailian.run_json", fake_run_json)
+    accounts = collect_bailian()
+    assert len(accounts) == 1
+    assert len(accounts[0].windows) == 1
+    window = accounts[0].windows[0]
+    assert window.label == "alibaba weekly"
+    assert window.used_percent == pytest.approx(10.0)
+    assert window.resets_at is None
