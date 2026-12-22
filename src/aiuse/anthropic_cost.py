@@ -57,12 +57,37 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         raise CostReportError("redirect refused")
 
 
-def _http_get(url: str, headers: Mapping[str, str], timeout: float) -> tuple[int, bytes]:
-    request = urllib.request.Request(url, headers=dict(headers), method="GET")
-    opener = urllib.request.build_opener(_NoRedirect)
+def _safe_timeout(timeout: object, default: float = TIMEOUT_SECONDS, maximum: float = 3600.0) -> float:
+    """Return a finite positive timeout clamped to ``maximum`` seconds."""
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
+        return default
     try:
-        with opener.open(request, timeout=timeout) as response:  # nosec B310  # nosemgrep
-            return response.status, response.read(_MAX_BODY)
+        value = float(timeout)
+    except OverflowError:
+        return default
+    if not math.isfinite(value) or value <= 0:
+        return default
+    return min(value, maximum)
+
+
+def _http_get(url: str, headers: Mapping[str, str], timeout: float) -> tuple[int, bytes]:
+    try:
+        parsed = urllib.parse.urlparse(url)
+        scheme = parsed.scheme
+        hostname = parsed.hostname
+    except ValueError:
+        raise CostReportError("unsupported URL") from None
+    if scheme not in ("http", "https") or not hostname:
+        raise CostReportError("unsupported URL")
+    http_timeout = _safe_timeout(timeout, default=TIMEOUT_SECONDS, maximum=3600.0)
+    try:
+        request = urllib.request.Request(url, headers=dict(headers), method="GET")
+        opener = urllib.request.build_opener(_NoRedirect)
+        with opener.open(request, timeout=http_timeout) as response:  # nosec B310  # nosemgrep
+            body = response.read(_MAX_BODY + 1)
+            if len(body) > _MAX_BODY:
+                raise CostReportError("cost report response exceeds 4 MiB limit")
+            return response.status, body
     except urllib.error.HTTPError as exc:
         return exc.code, b""
     except CostReportError:
@@ -89,11 +114,15 @@ def fetch_spend_usd(
     fetch = fetch or _http_get
     buckets = 0
     headers = {"x-api-key": api_key, "anthropic-version": "2023-06-01", "accept": "application/json"}
-    start = starting_at.astimezone(co.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    try:
+        start = starting_at.astimezone(co.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    except (OverflowError, ValueError):
+        raise CostReportError("invalid starting_at timestamp") from None
     cents = 0.0
     pre_cents = 0.0
     post_cents = 0.0
     page: str | None = None
+    seen_pages: set[str] = set()
     for _ in range(MAX_PAGES):
         params = {"starting_at": start, "bucket_width": "1d", "limit": "31"}
         if page:
@@ -103,12 +132,27 @@ def fetch_spend_usd(
             raise CostReportError(f"cost_report returned HTTP {status}")
         try:
             doc = json.loads(body.decode("utf-8"))
-            for bucket in doc["data"]:
+            if not isinstance(doc, dict):
+                raise ValueError("expected object")
+            data = doc.get("data")
+            if not isinstance(data, list):
+                raise ValueError("expected data list")
+            for bucket in data:
+                if not isinstance(bucket, dict):
+                    raise ValueError("expected bucket object")
+                results = bucket.get("results")
+                if not isinstance(results, list):
+                    raise ValueError("expected results list")
                 buckets += 1
                 bucket_end = co.parse_dt(bucket.get("ending_at")) if after is not None else None
                 is_pre = after is not None and bucket_end is not None and bucket_end <= after
-                for result in bucket["results"]:
-                    amount = float(result["amount"])
+                for result in results:
+                    if not isinstance(result, dict):
+                        raise ValueError("expected result object")
+                    raw_amount = result["amount"]
+                    if isinstance(raw_amount, bool):
+                        raise ValueError("bad amount")
+                    amount = float(raw_amount)
                     if not math.isfinite(amount) or amount < 0:
                         raise ValueError("bad amount")
                     cents += amount
@@ -116,8 +160,20 @@ def fetch_spend_usd(
                         pre_cents += amount
                     else:
                         post_cents += amount
-            page = doc.get("next_page") if doc.get("has_more") else None
-        except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
+                    if not (math.isfinite(cents) and math.isfinite(pre_cents) and math.isfinite(post_cents)):
+                        raise ValueError("amount overflow")
+            has_more = doc.get("has_more")
+            if type(has_more) is not bool:
+                raise ValueError("bad has_more")
+            if has_more:
+                next_page = doc.get("next_page")
+                if not isinstance(next_page, str) or not next_page.strip() or next_page in seen_pages:
+                    raise CostReportError("cost_report returned invalid or repeated pagination cursor")
+                seen_pages.add(next_page)
+                page = next_page
+            else:
+                page = None
+        except (ValueError, KeyError, TypeError, AttributeError, OverflowError, RecursionError):
             raise CostReportError("cost_report response was not the documented shape") from None
         if not page:
             if buckets == 0:
@@ -129,7 +185,12 @@ def fetch_spend_usd(
 
 
 def compute_remaining(total: float, spent: float) -> float:
-    return max(0.0, min(total, total - spent))
+    if not math.isfinite(total) or not math.isfinite(spent):
+        return 0.0
+    remaining = max(0.0, min(total, total - spent))
+    if not math.isfinite(remaining) or remaining == 0.0:
+        return 0.0
+    return remaining
 
 
 def refresh(

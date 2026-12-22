@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import http.server
 import json
+import math
 import threading
 import urllib.parse
-from datetime import UTC, datetime, timedelta
+import urllib.request
+from datetime import UTC, datetime, timedelta, timezone
 
 import pytest
 
@@ -385,3 +387,227 @@ def test_pre_override_spend_anchors_to_override_remaining_when_purchased_credits
     entry = co.load_overrides(now=NOW)["omp"]
     assert entry["source"] == "admin-api"
     assert entry["remaining_usd"] == pytest.approx(95.57)
+
+
+# --- HTTP, pagination, shape, numeric, and timestamp hardening ----------------------------------
+
+
+class _FakeResponse:
+    def __init__(self, body: bytes, status: int = 200):
+        self._body = body
+        self.status = status
+        self.read_sizes: list[int | None] = []
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+    def read(self, size: int | None = None) -> bytes:
+        self.read_sizes.append(size)
+        return self._body if size is None else self._body[:size]
+
+
+class _FakeOpener:
+    def __init__(self, response: _FakeResponse):
+        self._response = response
+        self.timeouts: list[object] = []
+
+    def open(self, request, timeout=None):
+        self.timeouts.append(timeout)
+        return self._response
+
+
+def test_http_get_rejects_response_exceeding_max_body(monkeypatch):
+    resp = _FakeResponse(b"x" * (ac._MAX_BODY + 1))
+    opener = _FakeOpener(resp)
+    monkeypatch.setattr(urllib.request, "build_opener", lambda *a: opener)
+    with pytest.raises(ac.CostReportError, match="exceeds 4 MiB limit"):
+        ac._http_get(ac.COST_REPORT_URL, {"x-api-key": FAKE_KEY}, 5.0)
+    assert resp.read_sizes == [ac._MAX_BODY + 1]
+
+
+def test_http_get_accepts_response_at_exact_max_body(monkeypatch):
+    payload = b"y" * ac._MAX_BODY
+    resp = _FakeResponse(payload)
+    opener = _FakeOpener(resp)
+    monkeypatch.setattr(urllib.request, "build_opener", lambda *a: opener)
+    status, body = ac._http_get(ac.COST_REPORT_URL, {"x-api-key": FAKE_KEY}, 5.0)
+    assert status == 200 and body == payload
+    assert resp.read_sizes == [ac._MAX_BODY + 1]
+
+
+@pytest.mark.parametrize(
+    "bad_url",
+    [
+        "file:///etc/passwd",
+        "ftp://example.com/cost_report",
+        "javascript:alert(1)",
+        "https:///no-host",
+        "http://:8080/no-host",
+        "",
+        "https://[::1/bad",
+    ],
+)
+def test_http_get_rejects_unsupported_urls(monkeypatch, bad_url):
+    monkeypatch.setattr(urllib.request, "build_opener", lambda *a: pytest.fail("opener should not be built"))
+    with pytest.raises(ac.CostReportError, match="unsupported URL"):
+        ac._http_get(bad_url, {"x-api-key": FAKE_KEY}, 5.0)
+
+
+@pytest.mark.parametrize(
+    ("raw_timeout", "expected"),
+    [
+        (7.5, 7.5),
+        (3600.0, 3600.0),
+        (5000.0, 3600.0),
+        (0, ac.TIMEOUT_SECONDS),
+        (-5.0, ac.TIMEOUT_SECONDS),
+        (float("nan"), ac.TIMEOUT_SECONDS),
+        (float("inf"), ac.TIMEOUT_SECONDS),
+        (float("-inf"), ac.TIMEOUT_SECONDS),
+        (True, ac.TIMEOUT_SECONDS),
+        (False, ac.TIMEOUT_SECONDS),
+        (None, ac.TIMEOUT_SECONDS),
+        ("15", ac.TIMEOUT_SECONDS),
+        (10**400, ac.TIMEOUT_SECONDS),
+    ],
+)
+def test_http_get_sanitizes_and_clamps_timeout(monkeypatch, raw_timeout, expected):
+    opener = _FakeOpener(_FakeResponse(b"{}"))
+    monkeypatch.setattr(urllib.request, "build_opener", lambda *a: opener)
+    status, body = ac._http_get(ac.COST_REPORT_URL, {"x-api-key": FAKE_KEY}, raw_timeout)
+    assert (status, body) == (200, b"{}")
+    assert opener.timeouts == [expected]
+
+
+@pytest.mark.parametrize(
+    "doc",
+    [
+        [],
+        "not-a-dict",
+        123,
+        None,
+        {"has_more": False},
+        {"data": {}, "has_more": False},
+        {"data": "nope", "has_more": False},
+        {"data": None, "has_more": False},
+        {"data": [[]], "has_more": False},
+        {"data": ["bad"], "has_more": False},
+        {"data": [None], "has_more": False},
+        {"data": [{}], "has_more": False},
+        {"data": [{"results": {}}], "has_more": False},
+        {"data": [{"results": "nope"}], "has_more": False},
+        {"data": [{"results": None}], "has_more": False},
+        {"data": [{"results": [[]]}], "has_more": False},
+        {"data": [{"results": ["bad"]}], "has_more": False},
+        {"data": [{"results": [None]}], "has_more": False},
+    ],
+)
+def test_fetch_spend_rejects_malformed_shapes(doc):
+    with pytest.raises(ac.CostReportError, match="documented shape"):
+        ac.fetch_spend_usd(FAKE_KEY, GRANTED, fetch=Canned((200, doc)))
+
+
+@pytest.mark.parametrize(
+    "raw_amount",
+    [True, False, 10**400, "1e400", "NaN", "inf", "-inf", "-1", -0.01, "abc", None],
+)
+def test_fetch_spend_rejects_invalid_and_overflowing_amounts(raw_amount):
+    payload = json.dumps({"data": [{"results": [{"amount": raw_amount}]}], "has_more": False}).encode("utf-8")
+    with pytest.raises(ac.CostReportError, match="documented shape"):
+        ac.fetch_spend_usd(FAKE_KEY, GRANTED, fetch=Canned((200, payload)))
+
+
+@pytest.mark.parametrize("after", [None, NOW])
+@pytest.mark.parametrize("ending_at", ["2026-10-18T00:00:00Z", "2026-10-21T00:00:00Z"])
+def test_fetch_spend_rejects_overflowing_sum(after, ending_at):
+    doc = {
+        "data": [
+            {
+                "starting_at": "2026-10-17T00:00:00Z",
+                "ending_at": ending_at,
+                "results": [{"amount": "1e308"}, {"amount": "1e308"}],
+            }
+        ],
+        "has_more": False,
+    }
+    with pytest.raises(ac.CostReportError, match="documented shape"):
+        ac.fetch_spend_usd(FAKE_KEY, GRANTED, fetch=Canned((200, doc)), after=after)
+
+
+def test_fetch_spend_negative_zero_amount_normalizes_to_positive_zero():
+    spent = ac.fetch_spend_usd(FAKE_KEY, GRANTED, fetch=Canned((200, _page(["-0.0"]))))
+    assert isinstance(spent, float)
+    assert spent == 0.0 and math.copysign(1.0, spent) == 1.0
+
+
+@pytest.mark.parametrize("has_more", [None, 1, 0, "true", "false", [], {}])
+def test_fetch_spend_rejects_non_bool_has_more(has_more):
+    doc = {"data": [{"results": [{"amount": "100"}]}], "has_more": has_more}
+    with pytest.raises(ac.CostReportError, match="documented shape"):
+        ac.fetch_spend_usd(FAKE_KEY, GRANTED, fetch=Canned((200, doc)))
+
+
+def test_fetch_spend_rejects_missing_has_more():
+    doc = {"data": [{"results": [{"amount": "100"}]}]}
+    with pytest.raises(ac.CostReportError, match="documented shape"):
+        ac.fetch_spend_usd(FAKE_KEY, GRANTED, fetch=Canned((200, doc)))
+
+
+@pytest.mark.parametrize("bad_cursor", [None, "", "   ", 123, True, ["p2"], {}])
+def test_fetch_spend_rejects_missing_or_invalid_next_page_when_has_more(bad_cursor):
+    doc: dict[str, object] = {"data": [{"results": [{"amount": "100"}]}], "has_more": True}
+    if bad_cursor is not None:
+        doc["next_page"] = bad_cursor
+    with pytest.raises(ac.CostReportError, match="invalid or repeated pagination cursor"):
+        ac.fetch_spend_usd(FAKE_KEY, GRANTED, fetch=Canned((200, doc)))
+    doc_explicit_none = {"data": [{"results": [{"amount": "100"}]}], "has_more": True, "next_page": None}
+    with pytest.raises(ac.CostReportError, match="invalid or repeated pagination cursor"):
+        ac.fetch_spend_usd(FAKE_KEY, GRANTED, fetch=Canned((200, doc_explicit_none)))
+
+
+def test_fetch_spend_rejects_repeated_next_page_cursor():
+    fetch = Canned(
+        (200, _page(["100"], next_page="p1")),
+        (200, _page(["200"], next_page="p1")),
+    )
+    with pytest.raises(ac.CostReportError, match="repeated pagination cursor"):
+        ac.fetch_spend_usd(FAKE_KEY, GRANTED, fetch=fetch)
+
+    fetch_cycle = Canned(
+        (200, _page(["100"], next_page="p1")),
+        (200, _page(["200"], next_page="p2")),
+        (200, _page(["300"], next_page="p1")),
+    )
+    with pytest.raises(ac.CostReportError, match="repeated pagination cursor"):
+        ac.fetch_spend_usd(FAKE_KEY, GRANTED, fetch=fetch_cycle)
+
+
+def test_fetch_spend_rejects_overflowing_starting_at():
+    overflow_dt = datetime.min.replace(tzinfo=timezone(timedelta(hours=1)))
+    with pytest.raises(ac.CostReportError, match="invalid starting_at timestamp"):
+        ac.fetch_spend_usd(FAKE_KEY, overflow_dt, fetch=Canned())
+
+
+@pytest.mark.parametrize(
+    ("total", "spent"),
+    [
+        (-0.0, 0.0),
+        (0.0, -0.0),
+        (-0.0, -0.0),
+        (100.0, 100.0),
+        (100.0, 150.0),
+        (float("nan"), 10.0),
+        (100.0, float("nan")),
+        (float("inf"), 10.0),
+        (float("-inf"), 10.0),
+        (100.0, float("inf")),
+        (100.0, float("-inf")),
+    ],
+)
+def test_compute_remaining_normalizes_negative_zero_and_non_finite(total, spent):
+    result = ac.compute_remaining(total, spent)
+    assert result == 0.0
+    assert math.copysign(1.0, result) == 1.0
