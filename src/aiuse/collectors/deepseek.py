@@ -18,6 +18,7 @@ its currency in the notes, never converted into ``balance_usd``.
 
 from __future__ import annotations
 
+import math
 import os
 import shutil
 import subprocess
@@ -36,6 +37,18 @@ _KEY_ENV = "AIUSE_DEEPSEEK_API_KEY"
 _KEY_SECRET = "DEEPSEEK_API_KEY"
 _SECRETSPEC_TIMEOUT = 5.0
 _USER_AGENT = "aiuse DeepSeek collector"
+
+
+def _finite_float(value: Any) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        val = coerce_float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if val is None or not math.isfinite(val):
+        return None
+    return 0.0 if val == 0.0 else val
 
 
 def collect_deepseek(
@@ -65,14 +78,15 @@ def collect_deepseek(
                 )
             ]
         response.raise_for_status()
-        data = response.json()
+        try:
+            data = response.json()
+        except (ValueError, RecursionError) as exc:
+            raise CollectorError("DeepSeek API returned invalid JSON") from exc
     except requests.HTTPError as exc:
         status = exc.response.status_code if exc.response is not None else "unknown"
         raise CollectorError(f"DeepSeek API returned HTTP {status}") from exc
     except requests.RequestException as exc:
         raise CollectorError(f"DeepSeek API request failed: {exc.__class__.__name__}") from exc
-    except ValueError as exc:
-        raise CollectorError("DeepSeek API returned invalid JSON") from exc
 
     return [_account_from_payload(data)]
 
@@ -85,13 +99,13 @@ def _account_from_payload(data: Any) -> AccountUsage:
         if not isinstance(info, dict):
             continue
         currency = str(info.get("currency") or "").strip().upper()
-        total = coerce_float(info.get("total_balance"))
+        total = _finite_float(info.get("total_balance"))
         if not currency or total is None:
             continue
         by_currency[currency] = {
             "total": total,
-            "granted": coerce_float(info.get("granted_balance")),
-            "topped_up": coerce_float(info.get("topped_up_balance")),
+            "granted": _finite_float(info.get("granted_balance")),
+            "topped_up": _finite_float(info.get("topped_up_balance")),
         }
     if not by_currency:
         raise CollectorError("DeepSeek API response has no numeric total_balance")
@@ -126,7 +140,7 @@ def _account_from_payload(data: Any) -> AccountUsage:
     )
 
 
-def _resolve_key(env: Mapping[str, str], timeout: float, *, allow_secretspec: bool = True) -> str | None:
+def _resolve_key(env: Mapping[str, str], timeout: Any, *, allow_secretspec: bool = True) -> str | None:
     """Return an explicit API key or a SecretSpec value without exposing either."""
     explicit = str(env.get(_KEY_ENV) or "").strip()
     if explicit:
@@ -137,6 +151,17 @@ def _resolve_key(env: Mapping[str, str], timeout: float, *, allow_secretspec: bo
     if executable is None:
         return None
     manifest = str(resolve_manifest_path(env))
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
+        secretspec_timeout = _SECRETSPEC_TIMEOUT
+    else:
+        try:
+            t = float(timeout)
+        except OverflowError:
+            secretspec_timeout = _SECRETSPEC_TIMEOUT
+        else:
+            secretspec_timeout = (
+                _SECRETSPEC_TIMEOUT if not math.isfinite(t) or t <= 0 else min(max(t, 0.1), _SECRETSPEC_TIMEOUT)
+            )
     try:
         result = subprocess.run(
             [executable, "get", "--file", manifest, "--reason", "aiuse DeepSeek balance collection", _KEY_SECRET],
@@ -144,7 +169,7 @@ def _resolve_key(env: Mapping[str, str], timeout: float, *, allow_secretspec: bo
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             text=True,
-            timeout=min(max(timeout, 0.1), _SECRETSPEC_TIMEOUT),
+            timeout=secretspec_timeout,
             check=False,
         )
     except (OSError, subprocess.SubprocessError):
