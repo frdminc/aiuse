@@ -825,3 +825,163 @@ def test_invalid_active_profile_blocks_explicit_models_override_and_preserves_an
     )
     assert [row.source for row in rows] == ["omp_agent_db"]
     assert "INVALID_SENTINEL" not in json.dumps([row.to_dict() for row in rows], default=str)
+
+
+def test_sqlite_uri_special_chars_and_timeout(tmp_path, monkeypatch):
+    import aiuse.collectors.omp_agent_db as collector
+
+    special = tmp_path / "dir?q#frag%25"
+    special.mkdir()
+    path = _db(special, [(11, "anthropic", "api_key", None)])
+    seen: list[tuple[str, bool, float | None]] = []
+    real_connect = sqlite3.connect
+
+    def spy_connect(database, *args, **kwargs):
+        seen.append((str(database), bool(kwargs.get("uri")), kwargs.get("timeout")))
+        return real_connect(database, *args, **kwargs)
+
+    monkeypatch.setattr(collector.sqlite3, "connect", spy_connect)
+    pool = _pool(_collect(path))
+    assert pool["usable_now"] is True
+    assert seen == [(f"{path.resolve().as_uri()}?mode=ro", True, 5.0)]
+    assert "%3F" in seen[0][0] and "%23" in seen[0][0] and "%2525" in seen[0][0]
+
+
+@pytest.mark.parametrize("blocked_until_ms", [10**18, -(10**18)])
+def test_out_of_range_blocked_until_ms_sets_null_available_at(tmp_path, monkeypatch, blocked_until_ms):
+    import aiuse.collectors.omp_agent_db as collector
+
+    if blocked_until_ms > 0:
+        path = _db(tmp_path, [(11, "anthropic", "api_key", None)], [(11, blocked_until_ms)])
+    else:
+        path = _db(tmp_path, [(11, "anthropic", "api_key", None)])
+        monkeypatch.setattr(collector, "_inspect", lambda _path, _now_ms: (1, 0, blocked_until_ms))
+    pool = _pool(_collect(path))
+    assert pool["usable_now"] is False
+    assert pool["available_at"] is None
+    assert "rate-limit blocked" in pool["api_key_pool"]["reason"]
+
+
+def test_now_timestamp_overflow_gives_unusable_row(tmp_path):
+    class OverflowingDatetime(datetime):
+        def timestamp(self) -> float:
+            raise OverflowError("SECRET_NOW_ERROR")
+
+    path = _db(tmp_path, [(11, "anthropic", "api_key", None)])
+    bad_now = OverflowingDatetime(2026, 11, 7, 12, 0, tzinfo=UTC)
+    (row,) = collect_omp_agent_db(
+        db_path=path, models_yml_path=tmp_path / "missing-models.yml", now=bad_now, omp_binary="/usr/bin/omp"
+    )
+    pool = _pool(row)
+    assert pool["usable_now"] is False
+    assert pool["available_at"] is None
+    assert "OverflowError" in pool["api_key_pool"]["reason"]
+    assert "SECRET_NOW_ERROR" not in json.dumps(row.to_dict(), default=str)
+
+
+@pytest.mark.parametrize("bad_sql", ["'not-a-number'", "9e999"])
+def test_malformed_sqlite_blocked_until_ms_fails_closed(tmp_path, bad_sql):
+    import aiuse.collectors.omp_agent_db as collector
+
+    path = _db(tmp_path, [(11, "anthropic", "api_key", None)], [(11, _ms(NOW + timedelta(minutes=5)))])
+    with sqlite3.connect(path) as conn:
+        conn.execute(f"INSERT INTO auth_credential_blocks VALUES (11, 'anthropic:api_key', '', {bad_sql}, 0)")
+    with pytest.raises(ValueError):
+        collector._inspect(path, _ms(NOW))
+    pool = _pool(_collect(path))
+    assert pool["usable_now"] is False
+    assert pool["available_at"] is None
+    assert "unreadable: ValueError" in pool["api_key_pool"]["reason"]
+
+
+@pytest.mark.parametrize(
+    "bad_end",
+    [True, False, "not-a-number", float("nan"), float("inf"), float("-inf")],
+)
+def test_malformed_cursor_blocked_until_ms_fails_closed(tmp_path, monkeypatch, bad_end):
+    import aiuse.collectors.omp_agent_db as collector
+
+    class StubConn:
+        def execute(self, _sql, _params):
+            return self
+
+        def fetchall(self):
+            return [(11, bad_end)]
+
+        def close(self):
+            pass
+
+    path = _db(tmp_path, [(11, "anthropic", "api_key", None)])
+    monkeypatch.setattr(collector.sqlite3, "connect", lambda *args, **kwargs: StubConn())
+    with pytest.raises(ValueError):
+        collector._inspect(path, _ms(NOW))
+    pool = _pool(_collect(path))
+    assert pool["usable_now"] is False
+    assert pool["available_at"] is None
+    assert "unreadable: ValueError" in pool["api_key_pool"]["reason"]
+
+
+def test_nul_bytes_in_paths_fail_closed(tmp_path, monkeypatch):
+    import os
+
+    import aiuse.collectors.omp_agent_db as collector
+
+    nul_db = f"{tmp_path}/bad\x00agent.db"
+    nul_models = f"{tmp_path}/bad\x00models.yml"
+    nul_config = Path(f"{tmp_path}/bad\x00config.yml")
+
+    with pytest.raises(CollectorNotInstalled):
+        collect_omp_agent_db(
+            db_path=nul_db, models_yml_path=tmp_path / "missing.yml", now=NOW, omp_binary="/usr/bin/omp"
+        )
+
+    with pytest.raises(CollectorNotInstalled):
+        collect_omp_agent_db(
+            db_path=tmp_path / "missing.db", models_yml_path=nul_models, now=NOW, omp_binary="/usr/bin/omp"
+        )
+
+    base_env = {k: v for k, v in os.environ.items() if k not in {"AIUSE_OMP_MODELS_YML", "PI_CODING_AGENT_DIR"}}
+    monkeypatch.setattr(collector.os, "environ", {**base_env, "AIUSE_OMP_MODELS_YML": nul_models})
+    with pytest.raises(CollectorNotInstalled):
+        collect_omp_agent_db(db_path=tmp_path / "missing.db", now=NOW, omp_binary="/usr/bin/omp")
+
+    monkeypatch.setattr(collector.os, "environ", {**base_env, "PI_CONFIG_DIR": "bad\x00dir", "OMP_PROFILE": "default"})
+    with pytest.raises(CollectorNotInstalled):
+        collect_omp_agent_db(db_path=tmp_path / "missing.db", now=NOW, omp_binary="/usr/bin/omp")
+
+    mapping, reason = collector._read_mapping(nul_config, label="omp config.yml")
+    assert mapping is None
+    assert reason == "omp config.yml unreadable: ValueError"
+    assert collector._openai_config_reason(nul_config) == "omp config.yml unreadable: ValueError"
+
+
+def test_path_home_runtime_error_skips_openai_route(tmp_path, monkeypatch):
+    def no_home() -> Path:
+        raise RuntimeError("Could not determine home directory.")
+
+    monkeypatch.setattr(Path, "home", no_home)
+    monkeypatch.delenv("AIUSE_OMP_MODELS_YML", raising=False)
+    monkeypatch.delenv("OMP_PROFILE", raising=False)
+    monkeypatch.delenv("PI_PROFILE", raising=False)
+
+    with pytest.raises(CollectorNotInstalled):
+        collect_omp_agent_db(db_path=tmp_path / "absent.db", omp_binary="/usr/bin/omp", now=NOW)
+
+    db = _db(tmp_path, [(11, "anthropic", "api_key", None)])
+    rows = collect_omp_agent_db(db_path=db, omp_binary="/usr/bin/omp", now=NOW)
+    assert [row.source for row in rows] == ["omp_agent_db"]
+    assert _pool(rows[0])["usable_now"] is True
+
+
+def test_db_path_is_file_oserror_is_skipped(tmp_path, monkeypatch):
+    db = tmp_path / "agent.db"
+    real_is_file = Path.is_file
+
+    def fail_for_db(self: Path) -> bool:
+        if self == db:
+            raise OSError("permission denied")
+        return real_is_file(self)
+
+    monkeypatch.setattr(Path, "is_file", fail_for_db)
+    with pytest.raises(CollectorNotInstalled):
+        collect_omp_agent_db(db_path=db, models_yml_path=tmp_path / "missing.yml", omp_binary="/usr/bin/omp", now=NOW)

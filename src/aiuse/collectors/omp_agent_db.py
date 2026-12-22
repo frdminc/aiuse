@@ -19,6 +19,7 @@ selected: the queries name only ``provider``, ``credential_type``,
 
 from __future__ import annotations
 
+import math
 import os
 import re
 import sqlite3
@@ -60,7 +61,7 @@ class _MetadataLoader(yaml.SafeLoader):
 
 def _inspect(path: Path, now_ms: int) -> tuple[int, int, int | None]:
     """(enabled api_key count, unblocked count, earliest block end among blocked keys)."""
-    with closing(sqlite3.connect(f"file:{path.resolve()}?mode=ro", uri=True)) as conn:
+    with closing(sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, timeout=5.0)) as conn:
         rows = conn.execute(
             """
             SELECT c.id,
@@ -73,7 +74,15 @@ def _inspect(path: Path, now_ms: int) -> tuple[int, int, int | None]:
             """,
             (now_ms,),
         ).fetchall()
-    blocked_ends = [int(end) for _, end in rows if end is not None]
+    blocked_ends: list[int] = []
+    for _, end in rows:
+        if end is None:
+            continue
+        if isinstance(end, bool) or not isinstance(end, (int, float)):
+            raise ValueError("invalid blocked_until_ms value")
+        if isinstance(end, float) and not math.isfinite(end):
+            raise ValueError("invalid blocked_until_ms value")
+        blocked_ends.append(int(end))
     unblocked = len(rows) - len(blocked_ends)
     return len(rows), unblocked, min(blocked_ends) if blocked_ends else None
 
@@ -128,7 +137,7 @@ def _read_mapping(path: Path, *, label: str) -> tuple[dict | None, str | None]:
             os.close(fd)
     except FileNotFoundError:
         return None, None
-    except OSError as exc:
+    except (OSError, ValueError) as exc:
         return None, f"{label} unreadable: {type(exc).__name__}"
     if len(raw) > _CONFIG_READ_LIMIT_BYTES:
         return None, f"{label} exceeds 256 KiB read cap"
@@ -192,12 +201,17 @@ def collect_omp_agent_db(
     rows: list[AccountUsage] = []
 
     path = resolve_omp_agent_db(db_path)
-    if path.is_file():
+    try:
+        db_exists = path.is_file()
+    except (OSError, ValueError):
+        db_exists = False
+    if db_exists:
         rows.append(_anthropic_row(path, now=moment, omp_binary=binary))
 
     try:
         models_path: Path | None = resolve_omp_models_yml(models_yml_path)
-    except ValueError:  # omp rejects this active profile; never inspect its derived/override path.
+    except (ValueError, OSError, RuntimeError):
+        # Invalid active profile, unset HOME, or unreadable/malformed path: never inspect derived/override path.
         models_path = None
     if binary and models_path is not None and _has_openai_api_key(models_path):
         rows.append(
@@ -212,22 +226,30 @@ def collect_omp_agent_db(
 
 
 def _anthropic_row(path: Path, *, now: datetime, omp_binary: str | None) -> AccountUsage:
-    now_ms = int(now.timestamp() * 1000)
     available_at: datetime | None = None
     try:
-        enabled, unblocked, first_block_end = _inspect(path, now_ms)
-    except (sqlite3.Error, OSError) as exc:
-        enabled, unblocked, first_block_end = 0, 0, None
-        reason = f"omp agent database unreadable: {type(exc).__name__}"
+        now_ms = int(now.timestamp() * 1000)
+    except (OSError, OverflowError, ValueError) as exc:
+        enabled = 0
+        reason = f"omp agent database timestamp unreadable: {type(exc).__name__}"
     else:
-        if not enabled:
-            reason = "no enabled Anthropic api_key credential in omp (oauth logins spend the Claude plan windows)"
-        elif unblocked == 0:
-            assert first_block_end is not None
-            available_at = datetime.fromtimestamp(first_block_end / 1000, tz=timezone.utc)
-            reason = "every enabled Anthropic api_key credential is rate-limit blocked"
+        try:
+            enabled, unblocked, first_block_end = _inspect(path, now_ms)
+        except (sqlite3.Error, OSError, OverflowError, ValueError) as exc:
+            enabled, unblocked, first_block_end = 0, 0, None
+            reason = f"omp agent database unreadable: {type(exc).__name__}"
         else:
-            reason = ""
+            if not enabled:
+                reason = "no enabled Anthropic api_key credential in omp (oauth logins spend the Claude plan windows)"
+            elif unblocked == 0:
+                assert first_block_end is not None
+                try:
+                    available_at = datetime.fromtimestamp(first_block_end / 1000, tz=timezone.utc)
+                except (OSError, OverflowError, ValueError):
+                    available_at = None
+                reason = "every enabled Anthropic api_key credential is rate-limit blocked"
+            else:
+                reason = ""
     if not reason and not omp_binary:
         reason = "omp binary not on PATH"
 
