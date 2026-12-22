@@ -20,6 +20,7 @@ not need that header.
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import shutil
@@ -268,17 +269,28 @@ def _workspace_id(value: str) -> str | None:
 
 
 def micro_cents_to_usd(value: Any) -> float | None:
-    """Convert OpenCode's string/number micro-cents into dollars."""
+    """Convert OpenCode's string/number micro-cents into finite dollars.
+
+    Negative finite values are preserved because OpenCode reports overdrawn
+    prepaid balances as negative ``balanceMicroCents``.
+    """
     if isinstance(value, bool) or value is None:
         return None
     if isinstance(value, (int, float)):
-        return float(value) / _BALANCE_SCALE
-    if isinstance(value, str):
         try:
-            return float(value.strip()) / _BALANCE_SCALE
+            parsed = float(value)
+        except OverflowError:
+            return None
+    elif isinstance(value, str):
+        try:
+            parsed = float(value.strip())
         except ValueError:
             return None
-    return None
+    else:
+        return None
+    if not math.isfinite(parsed):
+        return None
+    return parsed / _BALANCE_SCALE
 
 
 def _balance_usd(status: Any) -> float | None:

@@ -1,7 +1,9 @@
 from types import SimpleNamespace
 
+import pytest
+
 from aiuse.collectors.base import CollectorError
-from aiuse.collectors.opencode_zen import collect_opencode_zen
+from aiuse.collectors.opencode_zen import collect_opencode_zen, micro_cents_to_usd
 from aiuse.models import BillingKind
 
 _ORGS = [{"id": "work_example", "name": "Default"}]
@@ -159,3 +161,100 @@ def test_collect_opencode_zen_accepts_the_legacy_workspace_prefix(monkeypatch):
     monkeypatch.setattr("aiuse.collectors.opencode_zen._fetch_console", fake_fetch)
 
     assert collect_opencode_zen(environ={"AIUSE_OPENCODE_ZEN_COOKIE": "session=example"})
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        True,
+        False,
+        None,
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+        "NaN",
+        "inf",
+        "-inf",
+        " -Infinity ",
+        "1e309",
+        "-1e309",
+        10**400,
+        "",
+        "not-a-number",
+    ],
+)
+def test_micro_cents_to_usd_rejects_bool_and_non_finite_values(raw):
+    assert micro_cents_to_usd(raw) is None
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        (0, 0.0),
+        (0.0, 0.0),
+        ("0", 0.0),
+        (" 0 ", 0.0),
+        (123456789, 1.23456789),
+        ("123456789", 1.23456789),
+        (-3795383, -0.03795383),
+        ("-3795383", -0.03795383),
+        (-100_000_000.0, -1.0),
+        (" -50000000 ", -0.5),
+    ],
+)
+def test_micro_cents_to_usd_scales_finite_zero_positive_and_negative_values(raw, expected):
+    assert micro_cents_to_usd(raw) == expected
+
+
+@pytest.mark.parametrize(
+    "bad_balance",
+    [
+        True,
+        False,
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+        "NaN",
+        "inf",
+        "-inf",
+        " -Infinity ",
+    ],
+)
+def test_collect_opencode_zen_rejects_bool_and_non_finite_balance(monkeypatch, bad_balance):
+    def fake_fetch(path, _cookie, _timeout, *, org=None, label="", allow_missing=False):
+        assert path == "/billing/status"
+        assert org == "work_selected"
+        return {"billingMode": "prepaid", "balanceMicroCents": bad_balance}
+
+    monkeypatch.setattr("aiuse.collectors.opencode_zen._fetch_console", fake_fetch)
+
+    with pytest.raises(CollectorError, match="did not include a balance"):
+        collect_opencode_zen(
+            environ={
+                "AIUSE_OPENCODE_ZEN_COOKIE": "session=example",
+                "AIUSE_OPENCODE_ZEN_WORKSPACE_ID": "work_selected",
+            }
+        )
+
+
+def test_collect_opencode_zen_omits_non_finite_available_usd_and_keeps_negative_balance(monkeypatch):
+    def fake_fetch(path, _cookie, _timeout, *, org=None, label="", allow_missing=False):
+        assert path == "/billing/status"
+        return {
+            "billingMode": "prepaid",
+            "balanceMicroCents": "-3795383",
+            "availableMicroCents": " -Infinity ",
+        }
+
+    monkeypatch.setattr("aiuse.collectors.opencode_zen._fetch_console", fake_fetch)
+
+    accounts = collect_opencode_zen(
+        environ={
+            "AIUSE_OPENCODE_ZEN_COOKIE": "session=example",
+            "AIUSE_OPENCODE_ZEN_WORKSPACE_ID": "work_selected",
+        }
+    )
+
+    assert len(accounts) == 1
+    assert accounts[0].balance_usd == -0.03795383
+    assert "available_usd" not in accounts[0].raw
