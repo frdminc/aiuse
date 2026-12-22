@@ -54,8 +54,18 @@ History: N snapshots in …/snapshots (learning auto/waiting|auto/on|on|off)
 ```
 
 When learning is waiting or disabled, the section explains that instead of listing
-rates. Action-plan and per-window detail lines note `blended with history (N samples)`
-when pace used learned rates.
+rates. When pace uses learned rates (`pace.learned_sample_count > 0`), the live
+renderer marks it differently by surface
+([`src/aiuse/report.py`](../src/aiuse/report.py)):
+
+- Action-plan burn lines (`_action_plan_line`, under `THIS WEEK`, `THIS WEEKEND`,
+  and `LATER THIS MONTH`) append `(history-blended)` after the signed `pace`
+  percentage.
+- Action-plan conserve lines (`_conserve_line`, under `CONSERVE`) append
+  `(history n=N)`.
+- Non-compact forecast fragments (`_forecast_fragment(..., compact=False)`)
+  append `hist n=N` (current headline and priority-ladder callers pass
+  `compact=True`, so they omit it).
 
 Full `aiuse --json` also includes a top-level `history` object (learned rates,
 late-cycle leftovers, chronic underuse) — see [`json-contract.md`](json-contract.md).
@@ -83,6 +93,28 @@ learning a rate, so it is **not** gated by `learn_from_history` (including
 `false`); it only needs snapshots to exist. A collection that has no such window
 reads no files; otherwise it opens only the newest snapshots inside the window's
 own length, newest first, and stops at the first decision.
+
+## Sampler cadence carry-forward
+
+Since `5.11.3` (PR `#96`), when a full sampled collect skips a provider for
+sampler cadence/backoff, `save_snapshot()` in
+[`src/aiuse/analysis/history.py`](../src/aiuse/analysis/history.py) keeps the
+provider visible without polluting history:
+
+- `_carried_accounts()` copies the newest row per account from the previous
+  `latest.json`, preferring any newer non-error burst-tier partial sample (with
+  windows) recorded since that `latest.json`.
+- Each carried row is written to `latest.json` with `carried_forward: true` and
+  its original `collected_at`, so `age_seconds` and `fresh`/`stale` judge its
+  real age. Rows older than `carry_max_age_seconds` (default `14400.0`s; the
+  sampler passes `2 * sampling.max_empty_probe_interval`, default 4 hours) are
+  dropped instead of carried.
+- Timestamped snapshot files under `~/.cache/aiuse/snapshots/` strip every row
+  with `carried_forward` (updating `account_count`, `accounts`, and
+  `snapshot.accounts`). Because history readers date rows by the file's
+  `collected_at`, carried rows never count as fresh measurements.
+
+See [`json-contract.md`](json-contract.md) for the additive contract details.
 
 ## Scheduling
 
