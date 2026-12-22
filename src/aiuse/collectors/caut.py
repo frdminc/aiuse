@@ -6,6 +6,8 @@ schema is ``caut.v1`` (envelope with ``data`` rows per provider).
 
 from __future__ import annotations
 
+import math
+import re
 from typing import Any
 
 from aiuse.models import (
@@ -13,9 +15,6 @@ from aiuse.models import (
     BillingKind,
     QuotaWindow,
     keep_copilot_report_window,
-)
-from aiuse.models import (
-    coerce_float as _f,
 )
 
 from .base import CollectorError, CollectorNotInstalled, run_json, which
@@ -25,12 +24,60 @@ from .codexbar import PREPAID_HINTS, _billing_kind, _slot_label, _window
 # (as of caut 0.1.0 / 2026-07). Others return "unsupported source … Auto".
 # See docs/collectors-caut-openusage.md.
 _DEFAULT_CAUT_PROVIDERS = "both"  # claude + codex only
+_DEFAULT_CAUT_TIMEOUT = 90.0
+_MAX_CAUT_TIMEOUT = 3600.0
+_CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029\ud800-\udfff]")
+
+
+def _finite_float(value: Any) -> float | None:
+    """Convert numeric values to a finite float, rejecting bool/NaN/Inf/overflow."""
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        return None
+    try:
+        number = float(value)
+    except (OverflowError, TypeError, ValueError):
+        return None
+    if not math.isfinite(number):
+        return None
+    return 0.0 if number == 0.0 else number
+
+
+def _safe_timeout(
+    timeout: Any,
+    default: float = _DEFAULT_CAUT_TIMEOUT,
+    maximum: float = _MAX_CAUT_TIMEOUT,
+) -> float:
+    """Return a finite positive timeout bounded by ``maximum`` (else ``default``)."""
+    value = _finite_float(timeout)
+    if value is None or value <= 0.0:
+        return default
+    return min(value, maximum)
+
+
+def _clean_text(value: Any) -> str | None:
+    """Return a stripped non-empty string with control chars and lone surrogates removed."""
+    if not isinstance(value, str):
+        return None
+    cleaned = _CONTROL_CHAR_RE.sub("", value).strip()
+    return cleaned or None
+
+
+def _validate_providers(providers: Any) -> str:
+    """Validate and normalize the ``providers`` CLI selector."""
+    if not isinstance(providers, str):
+        return _DEFAULT_CAUT_PROVIDERS
+    if _CONTROL_CHAR_RE.search(providers):
+        raise CollectorError("caut providers contains invalid control characters")
+    cleaned = providers.strip()
+    if cleaned.startswith("-"):
+        raise CollectorError("caut providers must not start with '-'")
+    return cleaned or _DEFAULT_CAUT_PROVIDERS
 
 
 def collect_caut(
     *,
     providers: str = _DEFAULT_CAUT_PROVIDERS,
-    timeout: float = 90.0,
+    timeout: float = _DEFAULT_CAUT_TIMEOUT,
 ) -> list[AccountUsage]:
     """Shell out to ``caut usage --json``.
 
@@ -65,17 +112,25 @@ def collect_caut(
 
 
 def _fetch_caut_accounts(*, providers: str, timeout: float) -> list[AccountUsage]:
+    safe_providers = _validate_providers(providers)
+    safe_timeout = _safe_timeout(timeout)
     argv = ["caut", "usage", "--json"]
     # caut default is already "both"; only pass --provider when non-default.
-    if providers and providers not in ("", "both"):
-        argv.extend(["--provider", providers])
+    if safe_providers != _DEFAULT_CAUT_PROVIDERS:
+        argv.extend(["--provider", safe_providers])
 
-    payload = run_json(argv, timeout=timeout)
+    payload = run_json(argv, timeout=safe_timeout)
     if not isinstance(payload, dict):
         raise CollectorError("caut returned non-object JSON")
 
-    errors_raw = payload.get("errors") or []
-    global_errors = [_format_caut_error(e) for e in errors_raw if e]
+    errors_raw = payload.get("errors")
+    if isinstance(errors_raw, list):
+        error_items: list[Any] = errors_raw
+    elif isinstance(errors_raw, (str, dict)):
+        error_items = [errors_raw]
+    else:
+        error_items = []
+    global_errors = [formatted for e in error_items if e and (formatted := _format_caut_error(e))]
     # Drop expected "unsupported source … Auto" noise when probing many providers.
     useful_errors = [e for e in global_errors if "unsupported source" not in e.lower()]
 
@@ -102,8 +157,13 @@ def _fetch_caut_accounts(*, providers: str, timeout: float) -> list[AccountUsage
 
 def _format_caut_error(err: Any) -> str:
     if isinstance(err, dict):
-        return str(err.get("message") or err)
-    return str(err)
+        msg = _clean_text(err.get("message"))
+        if msg is not None:
+            return msg
+        if not err or ("message" in err and len(err) == 1):
+            return ""
+        return _clean_text(str(err)) or ""
+    return _clean_text(err) or ""
 
 
 def _row_has_live_quota(account: AccountUsage) -> bool:
@@ -116,12 +176,10 @@ def _row_has_live_quota(account: AccountUsage) -> bool:
 
 def _from_row(row: dict[str, Any]) -> AccountUsage:
     """Map one caut.v1 provider row into AccountUsage (CodexBar-shaped usage)."""
-    provider = str(row.get("provider") or "unknown").lower()
-    source_tag = str(row.get("source") or "unknown")
-    err = row.get("error")
-    if isinstance(err, dict):
-        err = err.get("message") or str(err)
-    if isinstance(err, str) and err:
+    provider = (_clean_text(row.get("provider")) or "unknown").lower()
+    source_tag = _clean_text(row.get("source")) or "unknown"
+    err = _format_caut_error(row.get("error"))
+    if err:
         return AccountUsage(
             source="caut",
             provider=provider,
@@ -151,30 +209,33 @@ def _from_row(row: dict[str, Any]) -> AccountUsage:
     credits_remaining = None
     credits = row.get("credits")
     if isinstance(credits, dict):
-        credits_remaining = _f(credits.get("remaining"))
-        if credits_remaining is not None and provider.lower() in PREPAID_HINTS:
+        credits_remaining = _finite_float(credits.get("remaining"))
+        if credits_remaining is not None and provider in PREPAID_HINTS:
             balance_usd = credits_remaining
 
     notes: list[str] = [f"Live data fetched by caut via {source_tag}."]
-    warning = row.get("authWarning")
+    warning = _clean_text(row.get("authWarning"))
     if warning:
-        notes.append(str(warning))
+        notes.append(warning)
         # caut 0.1.0 often prints this even when oauth filled rate-limit windows.
-        if "auth missing" in str(warning).lower() and windows:
+        if "auth missing" in warning.lower() and windows:
             notes.append(
                 "caut authWarning present but quota windows were returned "
                 "(upstream credential-path quirk; ignore if remaining % looks sane)."
             )
-        elif "auth missing" in str(warning).lower() and not windows:
+        elif "auth missing" in warning.lower() and not windows:
             notes.append(
                 "caut has no Claude credential file it understands — try "
                 "`claude auth login`, or rely on cswap/OpenUsage for Claude."
             )
 
-    plan = None
     identity_value = usage.get("identity")
     identity = identity_value if isinstance(identity_value, dict) else {}
-    plan = usage.get("loginMethod") or identity.get("loginMethod") or row.get("plan")
+    plan = (
+        _clean_text(usage.get("loginMethod"))
+        or _clean_text(identity.get("loginMethod"))
+        or _clean_text(row.get("plan"))
+    )
 
     billing = _billing_kind(provider, usage, windows)
     if billing == BillingKind.PREPAID_BALANCE and balance_usd is None and credits_remaining is not None:
@@ -189,7 +250,7 @@ def _from_row(row: dict[str, Any]) -> AccountUsage:
         source="caut",
         provider=provider,
         account=_account_from_row(row),
-        plan=str(plan) if plan else None,
+        plan=plan,
         billing_kind=billing,
         windows=windows,
         balance_usd=balance_usd,
@@ -200,14 +261,17 @@ def _from_row(row: dict[str, Any]) -> AccountUsage:
 
 
 def _account_from_row(row: dict[str, Any]) -> str | None:
-    account = row.get("account")
+    account = _clean_text(row.get("account"))
     if account:
-        return str(account)
+        return account
     usage = row.get("usage")
     if isinstance(usage, dict):
         identity = usage.get("identity")
-        if isinstance(identity, dict) and identity.get("accountEmail"):
-            return str(identity["accountEmail"])
-        if usage.get("accountEmail"):
-            return str(usage["accountEmail"])
+        if isinstance(identity, dict):
+            email = _clean_text(identity.get("accountEmail"))
+            if email:
+                return email
+        email = _clean_text(usage.get("accountEmail"))
+        if email:
+            return email
     return None
