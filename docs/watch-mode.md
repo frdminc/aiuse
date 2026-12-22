@@ -1,7 +1,7 @@
 # Watch mode: opt-in full-screen monitor
 
 **Date:** 2026-08-18
-**Status:** Implemented on `main` after 3.0.23 (refines [Issue #14](https://github.com/frdminc/aiuse/issues/14)).
+**Status:** Shipped in v3.0.24 (interactive keys `u` / `a` shipped in v3.3.7; refines [Issue #14](https://github.com/frdminc/aiuse/issues/14)).
 Library: **Rich `Live(screen=True)`** (2026-08-19).
 **Related:** [`pretty-display.md`](pretty-display.md), [`collector-concurrency.md`](collector-concurrency.md), [`companion-stack.md`](companion-stack.md), [`scheduling.md`](scheduling.md), [Issue #14](https://github.com/frdminc/aiuse/issues/14)
 
@@ -32,36 +32,37 @@ a different beast from the default stdout report that
 `aiuse watch` as a word command, matching `doctor` / `serve` / `trust` /
 `suggest` / `status` / `schema`. Flags:
 
-| Flag                       | Default | Notes                                                                                                                                                                                                                                                                                                                                                            |
-| -------------------------- | ------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `-i`, `--interval SECONDS` | `600`   | Refresh cadence; `>0`. Suffixes `10m` / `90s` accepted.                                                                                                                                                                                                                                                                                                          |
-| `--once`                   | off     | Collect + render a single frame and exit (scripts / tmux status).                                                                                                                                                                                                                                                                                                |
-| `--all-providers`          | off     | **Operator-only** one-shot sweep (the `a` key as a switch): every provider incl. `[disabled_services]`, `[hidden_pools]`, `analysis.excluded_pools`, disabled collectors, and ceiling/total rows (`show_total_rows`), refreshes with the watch interval, **nothing recorded**. Press `a` to return to the normal filtered view. Add `--once` for a single frame. |
-| `-q` / `--quiet`           | off     | Suppress the capacity / detail blurb inside the board.                                                                                                                                                                                                                                                                                                           |
-| `--no-color`               | off     | Honor `NO_COLOR` as everywhere.                                                                                                                                                                                                                                                                                                                                  |
-| `-t` / `--timeout`         | config  | Per-collector timeout for the run.                                                                                                                                                                                                                                                                                                                               |
-| `--no-tui`                 | —       | Error: watch requires a TTY; do not silently fall back.                                                                                                                                                                                                                                                                                                          |
+| Flag                       | Default         | Notes                                                                                                                                                                                                                                                                                                                                                                                                                                               |
+| -------------------------- | --------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `-i`, `--interval SECONDS` | `600`           | Refresh cadence; `>0` (hard floor `5s`, warns `< 30s` unless `--once`). Suffixes `90s` / `10m` / `1h` accepted.                                                                                                                                                                                                                                                                                                                                     |
+| `--once`                   | off             | Collect + render a single frame and exit `0` (scripts / tmux status; no TTY required).                                                                                                                                                                                                                                                                                                                                                              |
+| `--all-providers`          | off             | **Operator-only** one-shot sweep (the `a` key as a switch): every provider incl. `[disabled_services]`, `[hidden_pools]`, `analysis.excluded_pools`, non-deprecated collectors (`openai_cost` stays off; deprecated collectors keep their configured state), and ceiling/total rows (`show_total_rows`), refreshes with the watch interval, **nothing recorded**. Press `a` to return to the normal filtered view. Add `--once` for a single frame. |
+| `-q` / `--quiet`           | off             | Suppress the `render_stderr_meta` block (collection time/build, capacity blurb, collector errors) inside the board; the AI line stays.                                                                                                                                                                                                                                                                                                              |
+| `--no-color`               | off             | Honor `NO_COLOR` as everywhere.                                                                                                                                                                                                                                                                                                                                                                                                                     |
+| `-t` / `--timeout`         | config (`45` s) | Per-collector timeout for the run (CLI overrides `[timeouts]`).                                                                                                                                                                                                                                                                                                                                                                                     |
+| `--no-tui`                 | —               | Error (exit `2`): `aiuse watch requires the styled board; --no-tui is incompatible`.                                                                                                                                                                                                                                                                                                                                                                |
 
-`--json` / `--alerts-only` / `--for-chat` / `--flatten` are incompatible with
-`watch` → exit `2` with a clear message.
+`--json` / `--format json` / `--for-chat` / `--format chat` / `--alerts-only` /
+`--flatten` (and `--no-tui`) are incompatible with `watch` → exit `2` with a
+clear message.
 
 ## Architecture
 
 ```
 aiuse watch
- └─ enter alternate screen (Rich Live, screen=True) or Textual app
+ └─ enter alternate screen (Rich Live, screen=True, auto_refresh=False, transient=True)
      ├─ tick loop (interval)
-     │    ├─ run_collectors (concurrent collectors, ≤90s)  ← cancellable child process
-     │    ├─ render_clock_matrix_parts(snapshot, alerts)  ← same table + legend as plain aiuse
-     │    └─ redraw board (header, centered block, then the table last)
-     ├─ key poll: q / Esc / Ctrl-C → terminate collection group, restore, exit 0
+     │    ├─ run_collectors (concurrent collectors, 45s default; 90s cswap/caam/openusage_sh)  ← cancellable child process
+     │    ├─ render_clock_matrix_parts(alerts, snapshot=snapshot)  ← same table + legend as plain aiuse
+     │    └─ redraw board (header, table, then footer block: AI line, legend, meta)
+     ├─ key poll: q / Q / Esc / Ctrl-C → terminate collection group, restore, exit 0 (u now, a all)
      └─ SIGINT handler → same restore + exit 0
 ```
 
 ### Collection scheduling
 
-Collect is **wall-clock 5–20s warm, up to 90s cold** (`cswap` and `openusage_sh`
-use a 90s budget, the other collectors 45s; see
+Collect is **wall-clock 5–20s warm, up to 90s cold** (`cswap`, `caam`, and
+`openusage_sh` use a 90s budget, the default for other collectors is 45s; see
 [`collector-concurrency.md`](collector-concurrency.md)). Rules:
 
 1. **Never overlap collections.** The next tick starts only after the previous
@@ -74,13 +75,13 @@ use a 90s budget, the other collectors 45s; see
    made `q` close the screen but left Python waiting for slow CodexBar calls.
 3. **Staleness is shown.** The header is one line:
    `aiuse watch · now: 9:02:07pm · last: 9:02:07pm · next in M:SS · q/esc quit · u now · a all`.
-4. **Floor the interval.** Warn if `< 30s` (sub-collect-time intervals starve
-   the six external tools). Hard floor at `5s` to prevent abuse.
+4. **Floor the interval.** Warn if `< 30s` (unless `--once`; sub-collect-time
+   intervals starve the external tools). Hard floor at `5s` to prevent abuse.
 5. **Honor `persist_snapshots`.** If snapshot persistence is enabled in config,
    each watch tick also densifies History (same as the hourly LaunchAgent), so
    watching = denser history for free.
 
-### Library choice (design fork — decide before coding)
+### Library choice (historical design fork — decided 2026-08-19)
 
 | Option                                                   | New deps                         | Fit  | Notes                                                                                                                                                                                               |
 | -------------------------------------------------------- | -------------------------------- | ---- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -114,7 +115,7 @@ stdout report.
   footer below the table means a short terminal clips only that footer block at
   the bottom instead of cutting off account rows (plain `aiuse` terminal output
   keeps its header at the top).
-- Columns: `## TUI ACCT SCOPE PACE 5H WEEK MONTH OTHER`. `OTHER` appears
+- Columns: `## POOL ACCT SCOPE PACE 5H WEEK MONTH OTHER`. `OTHER` appears
   only when a row has a note for it: omp's `$left` grant, a wallet
   (`$1.64`), `Fable-cap`. A reading older than the freshness threshold follows
   it as a yellow stamp such as `10/29 9:02pm`.
@@ -140,7 +141,7 @@ stdout report.
   the clock columns align. The one exception: a row the operator gated for AI
   (omp) shows `(AI: Do not use without asking operator)` centered across its
   empty 5H and WEEK cells instead of arrows
-  ([`omp-cloud-credits.md`](omp-cloud-credits.md#operator-gate)).
+  ([`omp-cloud-credits.md`](omp-cloud-credits.md)).
 - `render_stderr_meta` content (collection time and collecting build, capacity blurb, collector errors),
   the AI line, and the matrix legend go **inside the screen, below the table**, not to stderr (stderr would
   corrupt the alternate-screen layout). Only the top `aiuse watch` bar stays above the table, so a short
@@ -156,10 +157,10 @@ stdout report.
 
 ## Exit behavior
 
-- `q`, `Esc`, `Ctrl-C` (SIGINT) → terminate any active collection process
+- `q`, `Q`, `Esc`, `Ctrl-C` (SIGINT) → terminate any active collection process
   group, restore terminal (disable raw mode, leave alternate screen), and exit
   `0`. Watch is a UI; it never returns collect exit codes.
-- Non-TTY stdout (`!stdout.isatty()` and not `FORCE_COLOR`) → exit `2` with
+- Non-TTY stdout (`!stdout.isatty()`, unless `--once`) → exit `2` with
   `aiuse watch requires an interactive terminal` on stderr. (Suggest
   `aiuse --json` or the hourly LaunchAgent for non-interactive monitoring.)
 - A terminal Rich classifies as dumb (for example `TERM=dumb`) → exit `2` with
@@ -186,16 +187,21 @@ stdout report.
 ## Docs / acceptance (adapted from Issue #14)
 
 - [ ] README: `aiuse watch` in the usage section + one screenshot / asciinema.
+      (`aiuse watch` usage, flag table, and operator-only warning are on `main`;
+      screenshot / asciinema capture remains open.)
 - [ ] [`companion-stack.md`](companion-stack.md): "compose with CodexBar /
       OpenUsage for a true always-on menubar; `aiuse watch` is the in-terminal
-      board."
-- [ ] [`pretty-display.md`](pretty-display.md): amended with the watch-mode
-      exception (done in this commit).
-- [ ] [`scheduling.md`](scheduling.md): note that watching densifies History
-      when `persist_snapshots` is on.
-- [ ] `completions/aiuse.bash` + `aiuse.zsh`: add `watch` and `--interval`.
-- [ ] [`json-contract.md`](json-contract.md): `watch` does not emit JSON; note
-      that scripts wanting data should use `aiuse --json` or `aiuse serve`.
+      board." (Table row is on `main`; dedicated "In-terminal board" section is
+      pending — open draft PR [#116](https://github.com/frdminc/aiuse/pull/116).)
+- [x] [`pretty-display.md`](pretty-display.md): amended with the watch-mode
+      exception (on `main`).
+- [x] [`scheduling.md`](scheduling.md): note that watching densifies History
+      when `persist_snapshots` is on (on `main`).
+- [x] `completions/aiuse.bash` + `aiuse.zsh`: add `watch` and `--interval`
+      (on `main`).
+- [x] [`json-contract.md`](json-contract.md): `watch` does not emit JSON; note
+      that scripts wanting data should use `aiuse --json` or `aiuse serve`
+      (on `main`).
 
 ## Estimate
 
@@ -221,28 +227,31 @@ The board stays read-only except for three one-shot keys (header shows
    the interval, and passes `max_age=0` so the on-disk snapshot is _not_
    reused — `u` always means a fresh collect. It runs through the normal
    pipeline, so like any watch refresh it records a sample (when persistence
-   is on) and the scheduled sampler then skips its own. Ignored while a
-   refresh is already collecting (its result is about to land anyway).
+   is on) and the scheduled sampler then skips its own. Denied with a board
+   note while a refresh is already collecting (its result is about to land
+   anyway).
 2. **`a` — one-time all-providers sweep.** Collects **every** provider once —
-   `[disabled_services]` cleared, every collector re-enabled, CodexBar pointed
-   at `all` of its providers (`all_providers_config()`). CodexBar's own
+   `[disabled_services]` cleared, every non-deprecated collector re-enabled
+   (except `openai_cost`, kept off so a screen-only sweep does not save credit
+   readings; deprecated collectors keep their configured state), CodexBar
+   pointed at `all` of its providers (`all_providers_config()`). CodexBar's own
    disabled list is not the enabled widget cache: the sweep also live-queries
    a CodexBar provider aiuse knows when CodexBar has it turned off, so a
    service hidden by default (opencode) still appears here and stays hidden on
-   the normal board. The sweep runs in a second worker
-   process beside the regular cycle. The result replaces the board with a
-   header marker `ALL · hidden+total · screen only` until the next regular frame
-   lands. **Nothing is recorded**: no snapshot, token ledger, sampler state,
-   or burst partials (`collect_watch_frame(persist=False)`). The
+   the normal board. The sweep runs in a second worker process (queued behind
+   any active refresh so no collects overlap). The result replaces the board
+   with a header marker `ALL · hidden+total · screen only` until the next
+   regular frame lands. **Nothing is recorded**: no snapshot, token ledger,
+   sampler state, or burst partials (`collect_watch_frame(persist=False)`). The
    cross-process `QueryGate` / timeout-backoff throttle still applies — the
    sweep must not hammer a vendor the gate is protecting. Bedrock's Cost
    Explorer hold is not waived either ([`bedrock-quota.md`](bedrock-quota.md)).
-3. **`q` / Esc / Ctrl-C** — unchanged quit.
+3. **`q` / `Q` / Esc / Ctrl-C** — unchanged quit.
 
 ### Manual-command throttling (2026-10-10, same day)
 
 `u` and `a` are **manual commands against every vendor**, so impatience must
-not reach the vendors (operator rule). Four constraints, enforced in
+not reach the vendors (operator rule). Three constraints, enforced in
 `_gate_manual()`:
 
 1. **No collect overlaps another — of any kind** (operator pick 2026-10-10:
@@ -256,7 +265,7 @@ not reach the vendors (operator rule). Four constraints, enforced in
    queries every provider, which is a superset of what `u` would fetch, so
    the press is treated as impatience or a forgotten wait: denied with a
    board note (`u: rolled into the all-providers run (42s in)`, or
-   `covered by the all-providers run (8s ago)` once it finished). Past 90s
+   `u: covered by the all-providers run (8s ago)` once it finished). Past 90s
    with the sweep still running, `u` still waits (no overlap).
 3. **One firing per 2 minutes, shared across both keys** (ratified by the
    operator 2026-10-10). `_gate_manual` anchors a shared cooldown at the
@@ -292,10 +301,10 @@ before that fingerprint is reused only when its `disabled_services` map still
 matches. `aiuse serve` does the same check on each request.
 
 The header shows the current time, `last:` (when the data on the board was
-collected, which can be earlier than the last redraw), and a `sampler:` line
-with the scheduled sampler's previous run, next due run and tier.
+collected, which can be earlier than the last redraw), and a `sampler` header
+segment with the scheduled sampler's previous run, next due run and tier.
 
 During a burst the sampler reads the burning providers every few minutes into
 partial samples while full snapshots stay 15 minutes apart. The board overlays
 those newer readings on the full snapshot, so the providers that are moving are
-at most a few minutes old; the `sampler:` line shows when the last one was taken.
+at most a few minutes old; the `sampler` header segment shows when the last one was taken.
