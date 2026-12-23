@@ -172,7 +172,11 @@ How it works (`src/aiuse/collectors/throttle.py`):
    after CodExBar recovered (the operator re-enabled antigravity in CodExBar,
    so its app polls on its own clock and had fresh data), and the row showed
    nothing until the latch expired — 1h bounds that blindness while still
-   probing a dead client at most hourly.
+   probing a dead client at most hourly. A signed-out agy makes CodexBar
+   answer offline data with a `diagnostic` (`source: "offline"`); aiuse counts
+   that as "no usable data" for this streak and shows an error row carrying
+   the diagnostic ("Run `agy` in a terminal to sign in, then retry"), never
+   an ok 0% window ([codexbar-debugging.md](codexbar-debugging.md#offline-rows-and-a-closed-codexbarapp)).
 
 Not covered, and why:
 

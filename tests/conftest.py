@@ -74,6 +74,20 @@ def no_real_google_session(tmp_path, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def no_real_codexbar_process_probe(monkeypatch):
+    """Never run ``pgrep`` for CodexBar.app (or depend on whether it is open).
+
+    The "CodexBar.app is not running" collector error only fires on a Mac with
+    the app installed; with the probe pinned to "running" every end-to-end run
+    behaves the same on a developer's Mac, a headless host and CI. Tests of the
+    complaint inject their own process check.
+    """
+    from aiuse.collectors import codexbar
+
+    monkeypatch.setattr(codexbar, "_codexbar_app_running", lambda **_kwargs: True)
+
+
+@pytest.fixture(autouse=True)
 def deterministic_terminal_width(monkeypatch):
     """Pin ``$COLUMNS`` so renderer output does not depend on the dev's terminal.
 

@@ -46,7 +46,7 @@ from .caam import collect_caam
 from .caut import collect_caut
 from .clinepass import collect_clinepass
 from .codexbar import DEFAULT_TIMEOUT_BACKOFF_SECONDS as DEFAULT_CODEXBAR_TIMEOUT_BACKOFF
-from .codexbar import collect_codexbar
+from .codexbar import codexbar_not_running_error, collect_codexbar
 from .copilot import collect_copilot
 from .cswap import collect_cswap
 from .deepseek import collect_deepseek
@@ -270,6 +270,7 @@ def _run_collectors(
     collectors_cfg = config.get("collectors") or {}
     snapshot = Snapshot(collected_at=utcnow(), aiuse_version=__version__)
     intervals = min_intervals(config)
+    codexbar_http: tuple[str | None, str | None] = (None, None)
     disabled_services = _disabled_services(config)
     # This run's --include/--exclude also keep a collector from running, but are
     # not reported as operator disables: the flags are the operator's, this run only.
@@ -307,6 +308,10 @@ def _run_collectors(
         include_disabled = bool((codexbar_cfg or {}).get("include_disabled", False))
         http_url = (codexbar_cfg or {}).get("http_url")
         http_token = (codexbar_cfg or {}).get("http_token")
+        codexbar_http = (
+            http_url if isinstance(http_url, str) else None,
+            http_token if isinstance(http_token, str) else None,
+        )
         jobs.append(
             (
                 "codexbar",
@@ -324,8 +329,8 @@ def _run_collectors(
                     cache_path=cache_path,
                     all_accounts_providers=all_accounts,
                     include_disabled=include_disabled,
-                    http_url=http_url if isinstance(http_url, str) else None,
-                    http_token=http_token if isinstance(http_token, str) else None,
+                    http_url=codexbar_http[0],
+                    http_token=codexbar_http[1],
                     config=config,
                 ),
             )
@@ -494,6 +499,11 @@ def _run_collectors(
             raise
         else:
             pool.shutdown(wait=True)
+
+    if any(name == "codexbar" for name, _ in jobs) and "codexbar" not in snapshot.uninstalled_tools:
+        not_running = codexbar_not_running_error(http_url=codexbar_http[0], http_token=codexbar_http[1])
+        if not_running:
+            snapshot.collector_errors.append(f"codexbar: {not_running}")
 
     snapshot.disabled_services = disabled_services
     _drop_out_of_scope(snapshot, config, disabled_providers, provider_filter)

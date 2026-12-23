@@ -45,3 +45,30 @@ What worked and what did not, from the PR 5142 and PR 5146 proof work:
 - **A plugin or CLI fix is provable without the GUI.** Run the downloaded `cli/codexbar usage --provider <id> --format json` next to the installed `codexbar` and show both outputs, with emails and IPs redacted. That is what ClawSweeper accepted as the proof shape for PR 5146.
 - **Launch a second instance with `open-clean -n <app>`** (never bare `open`); the installed app keeps running. Quit the test instance by its pid with `kill <pid>`, found through System Events by application file path, never by a process-name pattern.
 - **Driving Settings > Debug from an agent failed.** The status item menu works (`click menu bar item 1 of menu bar 2`, then the `Settings...` item), but the Settings window disappears as soon as another app, such as Paseo, takes focus, `entire contents` then finds no window, and neither a coordinate `click at`, a JXA CGEvent click nor an AXRow `select` changed the sidebar row. Every attempt also steals the operator's focus. Ask the operator for UI screenshots instead of retrying.
+
+## Offline rows and a closed CodexBar.app
+
+Two states look like "nothing wrong" and are not (2026-12-22):
+
+- **Offline data only.** When CodexBar cannot reach a provider it answers
+  `source: "offline"`, `loginMethod: "offline"`, windows marked
+  `usageKnown: false` and a `diagnostic`. For antigravity on a signed-out agy
+  CLI:
+  `Live Antigravity usage is unavailable; showing offline data. Antigravity CLI is signed out. Run agy in a terminal to sign in, then retry.`
+  aiuse treats such a row as an **error row**, never as an ok window with 0%
+  used: the board shows `error ?? antigravity` with the reason (the "Live X
+  usage is unavailable" lead-in dropped, `agy` in code style), `--json` carries
+  it as the row's `error`, and `--available` never routes it. An offline answer
+  also counts as "no usable data" for the antigravity empty-answer backoff
+  ([antigravity-pools.md](antigravity-pools.md)). Fix the cause (for antigravity,
+  run `agy` in a terminal and sign in); the next collect recovers the row.
+- **CodexBar.app not running.** The app holds browser cookies (grok.com,
+  cursor) that `codexbar` and `CodexBarCLI serve` cannot read, so with it
+  closed those rows come from the CLI and can be stale or missing. When the
+  codexbar collector is enabled and installed, `/Applications/CodexBar.app`
+  (or `~/Applications`) exists on macOS, `pgrep -x CodexBar` finds no process
+  and the configured `[collectors.codexbar] http_url` (if any) fails `/health`,
+  aiuse adds one entry to `collector_errors` (the `Collector errors:` block and
+  `--json`): `codexbar: CodexBar.app is not running; launch it (rows that need
+its browser cookies may be stale or missing)`. It never fires on Linux,
+  headless hosts, a CLI-only install, or when the probe itself fails.

@@ -6,8 +6,10 @@ import json
 import math
 import os
 import re
+import subprocess
 import sys
 import time
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextvars import ContextVar, copy_context
 from datetime import UTC, datetime
@@ -452,6 +454,68 @@ def collect_codexbar(
         )
     finally:
         _CODEXBAR_HTTP.reset(reset)
+
+
+# CodexBar.app holds browser cookies (grok.com, cursor, ...) and the menu bar
+# cache that CodexBarCLI cannot read; with it closed those rows fall back to the
+# CLI and go stale or missing. Process name of the app's own executable.
+CODEXBAR_APP_PATHS: tuple[Path, ...] = (
+    Path("/Applications/CodexBar.app"),
+    Path.home() / "Applications" / "CodexBar.app",
+)
+CODEXBAR_APP_PROCESS = "CodexBar"
+CODEXBAR_NOT_RUNNING_MESSAGE = (
+    "CodexBar.app is not running; launch it (rows that need its browser cookies may be stale or missing)"
+)
+
+
+def _codexbar_app_running(*, timeout: float = 3.0) -> bool:
+    """True when the CodexBar.app process is running (``pgrep -x``, exact name).
+
+    Anything but a clean "no such process" answer (pgrep missing, a timeout,
+    an odd exit) counts as running: aiuse only complains on positive evidence.
+    """
+    try:
+        proc = subprocess.run(
+            ["pgrep", "-x", CODEXBAR_APP_PROCESS],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return True
+    return proc.returncode != 1
+
+
+def codexbar_not_running_error(
+    *,
+    http_url: str | None = None,
+    http_token: str | None = None,
+    platform: str | None = None,
+    app_paths: tuple[Path, ...] | None = None,
+    process_running: Callable[[], bool] | None = None,
+    server_up: Callable[[str | None, str | None], bool] | None = None,
+) -> str | None:
+    """The collector error to show when CodexBar.app is installed but not running.
+
+    Only macOS hosts with the app bundle installed can trip it: Linux, headless
+    hosts and a standalone CLI-only install return ``None``, as does a running
+    app or a configured ``http_url`` whose ``/health`` answers (a standalone
+    ``CodexBarCLI serve``). ``process_running`` and ``server_up`` are injectable
+    so tests never shell out or open a socket.
+    """
+    if (platform if platform is not None else sys.platform) != "darwin":
+        return None
+    if not any(path.exists() for path in (app_paths if app_paths is not None else CODEXBAR_APP_PATHS)):
+        return None
+    if (process_running or _codexbar_app_running)():
+        return None
+    if isinstance(http_url, str) and http_url.strip():
+        check = server_up or (lambda url, token: _codexbar_http_if_up(url, token) is not None)
+        if check(http_url, http_token):
+            return None
+    return CODEXBAR_NOT_RUNNING_MESSAGE
 
 
 # CodexBar passes a provider's own error text through unchanged. Some providers
@@ -1368,6 +1432,45 @@ def _run_codexbar_usage(argv: list[str], *, timeout: float) -> Any:
         return CollectorError(str(exc))
 
 
+_LIVE_UNAVAILABLE_PREFIX = re.compile(
+    r"^\s*Live\s+.{1,60}?\s+usage\s+is\s+unavailable;\s*showing\s+offline\s+data\.\s*",
+    re.IGNORECASE,
+)
+
+
+def _row_is_offline(row: dict[str, Any]) -> bool:
+    """True for a CodexBar row built from offline data only (no live provider read).
+
+    CodexBar answers ``source: "offline"`` / ``loginMethod: "offline"`` plus a
+    ``diagnostic`` when it cannot reach the provider (for antigravity: the agy
+    CLI is signed out). Its windows are placeholders, not measurements.
+    """
+    if str(row.get("source") or "").strip().casefold() == "offline":
+        return True
+    usage = row.get("usage")
+    if not isinstance(usage, dict):
+        return False
+    identity = usage.get("identity")
+    methods = [usage.get("loginMethod"), identity.get("loginMethod") if isinstance(identity, dict) else None]
+    return any(str(method or "").strip().casefold() == "offline" for method in methods)
+
+
+def _offline_row_error(provider: str, diagnostic: str | None) -> str:
+    """The message for a provider whose CodexBar row carried no live data.
+
+    CodexBar's ``diagnostic`` reads "Live X usage is unavailable; showing
+    offline data. <reason>". The lead-in is dropped so the row says why, and
+    the ``agy`` command is set in code style.
+    """
+    text = _LIVE_UNAVAILABLE_PREFIX.sub("", diagnostic or "").strip()
+    if not text:
+        name = PROVIDER_DISPLAY_NAMES.get(provider, provider)
+        return f"{name}: CodexBar has no live usage, only offline data"
+    if provider == "antigravity":
+        text = re.sub(r"(?<!`)\bagy\b(?!`)", "`agy`", text)
+    return text
+
+
 def _usable_usage_payload(outcome: Any) -> bool:
     """True when CodexBar returned at least one non-error usage row."""
     if isinstance(outcome, CollectorError):
@@ -1376,7 +1479,7 @@ def _usable_usage_payload(outcome: Any) -> bool:
     for row in rows:
         if not isinstance(row, dict):
             continue
-        if row.get("error"):
+        if row.get("error") or _row_is_offline(row):
             continue
         usage = row.get("usage")
         if isinstance(usage, dict) and usage:
@@ -1440,6 +1543,22 @@ def _openai_api_from_row(row: dict[str, Any]) -> AccountUsage:
     )
 
 
+def _offline_error_row(provider: str, row: dict[str, Any], diagnostic: str | None) -> AccountUsage:
+    usage_value = row.get("usage")
+    usage: dict[str, Any] = usage_value if isinstance(usage_value, dict) else {}
+    identity_value = usage.get("identity")
+    identity: dict[str, Any] = identity_value if isinstance(identity_value, dict) else {}
+    return AccountUsage(
+        source="codexbar",
+        provider=provider,
+        account=_display_account(row.get("account") or usage.get("accountEmail") or identity.get("accountEmail")),
+        error=_offline_row_error(provider, diagnostic),
+        notes=[f"provider message: {diagnostic}"] if diagnostic else [],
+        billing_kind=_billing_kind(provider, None),
+        raw=row,
+    )
+
+
 def _from_row(row: dict[str, Any]) -> AccountUsage:
     provider = str(row.get("provider") or "unknown").lower()
     if provider in ("claudeplatform", "claude-platform"):
@@ -1489,6 +1608,14 @@ def _from_row(row: dict[str, Any]) -> AccountUsage:
     account = _display_account(row.get("account") or usage.get("accountEmail") or identity.get("accountEmail"))
     plan = usage.get("loginMethod") or identity.get("loginMethod")
 
+    # Offline data is not a reading: its windows are placeholders (0% used,
+    # ``usageKnown: false``). Report the diagnostic as an error row so no
+    # surface shows a blank-but-ok row and routing never treats it as headroom.
+    raw_diagnostic = row.get("diagnostic")
+    diagnostic = raw_diagnostic.strip() if isinstance(raw_diagnostic, str) and raw_diagnostic.strip() else None
+    if _row_is_offline(row):
+        return _offline_error_row(provider, row, diagnostic)
+
     rate_labels = row.get("rateWindowLabels")
     rate_labels = rate_labels if isinstance(rate_labels, dict) else None
 
@@ -1498,8 +1625,12 @@ def _from_row(row: dict[str, Any]) -> AccountUsage:
 
     windows: list[QuotaWindow] = []
     extra_windows: list[QuotaWindow] = []
+    unknown_usage_windows = 0
     for extra in usage.get("extraRateWindows") or []:
         if not isinstance(extra, dict) or not isinstance(extra.get("window"), dict):
+            continue
+        if extra.get("usageKnown") is False:
+            unknown_usage_windows += 1
             continue
         extra_id = str(extra.get("id") or "").strip()
         title = str(extra.get("title") or extra_id or "Unnamed CodexBar quota")
@@ -1536,6 +1667,14 @@ def _from_row(row: dict[str, Any]) -> AccountUsage:
             if provider in SUBSCRIPTION_WINDOW_PROVIDERS:
                 window.rolling = True
             windows.append(window)
+
+    if (
+        not windows
+        and (diagnostic or unknown_usage_windows)
+        and not any(usage.get(key) for key in ("providerCost", "openRouterUsage", "openAIAPIUsage"))
+        and not isinstance(row.get("credits"), dict)
+    ):
+        return _offline_error_row(provider, row, diagnostic)
 
     if provider == "copilot":
         windows = [window for window in windows if keep_copilot_report_window(window.label)]

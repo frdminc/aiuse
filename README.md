@@ -354,6 +354,9 @@ label. Several ClinePass accounts, for example, need CodexBar's
 all_accounts = ["clinepass"]
 # http_url = "http://127.0.0.1:10546"
 # http_token = ""
+# On a Mac with CodexBar.app installed but not running (and no http_url
+# answering /health), the run lists "codexbar: CodexBar.app is not running" under
+# Collector errors: its browser-cookie rows may be stale or missing.
 
 # Label = the CodexBar token-account name. Key: env first, then
 # secretspec, then sudo-secretspec.
