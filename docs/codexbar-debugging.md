@@ -61,7 +61,15 @@ Two states look like "nothing wrong" and are not (2026-12-22):
   it as the row's `error`, and `--available` never routes it. An offline answer
   also counts as "no usable data" for the antigravity empty-answer backoff
   ([antigravity-pools.md](antigravity-pools.md)). Fix the cause (for antigravity,
-  run `agy` in a terminal and sign in); the next collect recovers the row.
+  run `agy` in a terminal and sign in). The row does not recover at once:
+  each offline answer adds to the backoff streak, so after the third in a row
+  the next live probe waits the stretched interval (up to 1h), and until then
+  the stored offline answer is reused. Expect a stale error for up to an hour
+  after signing in.
+  A live Antigravity pool that CodexBar knows only the reset of (it sends
+  `usageKnown: false`, `usedPercent: 100` and the reset time) is not offline
+  data: aiuse keeps it as an exhausted window with its reset time, so routing
+  still sees when it returns.
 - **CodexBar.app not running.** The app holds browser cookies (grok.com,
   cursor) that `codexbar` and `CodexBarCLI serve` cannot read, so with it
   closed those rows come from the CLI and can be stale or missing. When the
@@ -71,4 +79,8 @@ Two states look like "nothing wrong" and are not (2026-12-22):
   aiuse adds one entry to `collector_errors` (the `Collector errors:` block and
   `--json`): `codexbar: CodexBar.app is not running; launch it (rows that need
 its browser cookies may be stale or missing)`. It never fires on Linux,
-  headless hosts, a CLI-only install, or when the probe itself fails.
+  headless hosts, a CLI-only install, or when the probe itself fails. The
+  `/health` verdict is the one the collect already got, so no extra request is
+  made. `pgrep` run inside a sandbox that hides other processes can find no
+  `CodexBar` process even though the app is open, which gives a false "not
+  running"; run aiuse outside such a sandbox, or ignore that entry there.

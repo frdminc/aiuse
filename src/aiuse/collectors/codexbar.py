@@ -512,8 +512,7 @@ def codexbar_not_running_error(
     if (process_running or _codexbar_app_running)():
         return None
     if isinstance(http_url, str) and http_url.strip():
-        check = server_up or (lambda url, token: _codexbar_http_if_up(url, token) is not None)
-        if check(http_url, http_token):
+        if (server_up or _codexbar_server_up)(http_url, http_token):
             return None
     return CODEXBAR_NOT_RUNNING_MESSAGE
 
@@ -1319,8 +1318,27 @@ def _usage_query_params(argv: list[str]) -> list[tuple[str, str]]:
     return params
 
 
+# Last ``/health`` verdict per configured URL, so the "CodexBar.app is not
+# running" check reuses the collect's own probe instead of a second request.
+_HTTP_HEALTH_RESULTS: dict[str, bool] = {}
+
+
 def _codexbar_http_if_up(url: str | None, token: str | None) -> _CodexbarHttp | None:
     """The configured server when ``/health`` answers, otherwise the CLI path."""
+    client = _probe_codexbar_http(url, token)
+    if isinstance(url, str) and url.strip():
+        _HTTP_HEALTH_RESULTS[url.strip()] = client is not None
+    return client
+
+
+def _codexbar_server_up(url: str | None, token: str | None) -> bool:
+    """``/health`` verdict for ``url``: this run's cached probe, else a fresh one."""
+    if isinstance(url, str) and url.strip() in _HTTP_HEALTH_RESULTS:
+        return _HTTP_HEALTH_RESULTS[url.strip()]
+    return _codexbar_http_if_up(url, token) is not None
+
+
+def _probe_codexbar_http(url: str | None, token: str | None) -> _CodexbarHttp | None:
     if not isinstance(url, str) or not url.strip():
         return None
     parsed = urlparse(url.strip())
@@ -1455,6 +1473,16 @@ def _row_is_offline(row: dict[str, Any]) -> bool:
     return any(str(method or "").strip().casefold() == "offline" for method in methods)
 
 
+def _has_reset_only_clock(block: dict[str, Any]) -> bool:
+    """True when a ``usageKnown: false`` window still carries a reset time or text.
+
+    A live Antigravity pool with a reset but no ``remainingFraction`` arrives
+    that way: used 100%, resetting at ``resetsAt``. The offline placeholder has
+    neither.
+    """
+    return bool(block.get("resetsAt") or block.get("resetDescription"))
+
+
 def _offline_row_error(provider: str, diagnostic: str | None) -> str:
     """The message for a provider whose CodexBar row carried no live data.
 
@@ -1465,7 +1493,7 @@ def _offline_row_error(provider: str, diagnostic: str | None) -> str:
     text = _LIVE_UNAVAILABLE_PREFIX.sub("", diagnostic or "").strip()
     if not text:
         name = PROVIDER_DISPLAY_NAMES.get(provider, provider)
-        return f"{name}: CodexBar has no live usage, only offline data"
+        return f"{name}: CodexBar reported no known usage for this provider"
     if provider == "antigravity":
         text = re.sub(r"(?<!`)\bagy\b(?!`)", "`agy`", text)
     return text
@@ -1629,7 +1657,9 @@ def _from_row(row: dict[str, Any]) -> AccountUsage:
     for extra in usage.get("extraRateWindows") or []:
         if not isinstance(extra, dict) or not isinstance(extra.get("window"), dict):
             continue
-        if extra.get("usageKnown") is False:
+        unknown_usage = extra.get("usageKnown") is False
+        if unknown_usage and not _has_reset_only_clock(extra["window"]):
+            # Offline placeholder (0% used, no reset): not a reading.
             unknown_usage_windows += 1
             continue
         extra_id = str(extra.get("id") or "").strip()
@@ -1637,6 +1667,11 @@ def _from_row(row: dict[str, Any]) -> AccountUsage:
         if provider == "antigravity":
             title = canonical_gemini_label(title, extra_id or None)
         window = _window(title, _without_placeholder_reset(extra["window"], updated_at), window_id=extra_id or None)
+        if window and unknown_usage:
+            # Live pool with a reset but no remaining fraction (CodexBar sends
+            # usedPercent 100 + the reset): exhausted until it resets, never headroom.
+            window.used_percent = 100.0
+            window.remaining_percent = 0.0
         if window:
             if extra_id == "cursor-grok-bot":
                 window = QuotaWindow(

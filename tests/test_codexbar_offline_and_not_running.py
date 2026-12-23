@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import timedelta
 from pathlib import Path
 
 from aiuse.analysis.selfdescribe import available_pools, enrich_snapshot, pool_entries
@@ -73,7 +74,8 @@ def test_offline_source_alone_is_an_error_even_without_a_diagnostic():
 
     account = _from_row(row)
 
-    assert account.error and "offline data" in account.error
+    assert account.error and "no known usage" in account.error
+    assert "offline" not in account.error.lower()
     assert account.windows == []
 
 
@@ -134,6 +136,81 @@ def test_diagnostic_beside_live_windows_keeps_the_row():
 
     assert account.error is None
     assert len(account.windows) == 2
+
+
+def _reset_only_window(pool_id: str, title: str) -> dict:
+    """A live pool CodexBar knows the reset of but not the remaining fraction."""
+    return {
+        "usageKnown": False,
+        "id": pool_id,
+        "title": title,
+        "window": {"usedPercent": 100, "resetsAt": "2026-12-25T10:00:00Z", "resetDescription": "Resets in 3d"},
+    }
+
+
+def test_live_reset_only_pool_beside_a_known_window_stays_exhausted_with_its_reset():
+    row = _live_antigravity_row()
+    row["usage"]["primary"] = {"usedPercent": 20, "resetDescription": "Resets in 3h"}
+    row["usage"]["secondary"] = None
+    row["usage"]["extraRateWindows"] = [_reset_only_window("antigravity-claude-gpt", "Claude/GPT")]
+
+    account = _from_row(row)
+
+    assert account.error is None
+    assert len(account.windows) == 2
+    pool = next(w for w in account.windows if w.window_id == "antigravity-claude-gpt")
+    assert pool.used_percent == 100.0
+    assert pool.remaining_percent == 0.0
+    assert pool.resets_at is not None
+
+
+def test_live_reset_only_pool_alone_is_a_window_not_an_offline_error():
+    row = {
+        "provider": "antigravity",
+        "source": "oauth",
+        "usage": {
+            "loginMethod": "Google AI Pro",
+            "updatedAt": "2026-12-22T10:00:00Z",
+            "primary": None,
+            "extraRateWindows": [_reset_only_window("antigravity-claude-gpt", "Claude/GPT")],
+        },
+    }
+
+    account = _from_row(row)
+
+    assert account.error is None
+    assert [(w.used_percent, w.remaining_percent) for w in account.windows] == [(100.0, 0.0)]
+    assert account.windows[0].resets_at is not None
+
+
+def test_reset_only_pool_is_unavailable_with_available_at_in_routing():
+    row = {
+        "provider": "antigravity",
+        "source": "oauth",
+        "usage": {
+            "loginMethod": "Google AI Pro",
+            "updatedAt": utcnow().isoformat(),
+            "extraRateWindows": [
+                {
+                    "usageKnown": False,
+                    "id": "antigravity-claude-gpt",
+                    "title": "Claude/GPT",
+                    "window": {
+                        "usedPercent": 100,
+                        "resetsAt": (utcnow() + timedelta(days=3)).isoformat(),
+                    },
+                }
+            ],
+        },
+    }
+    snapshot = Snapshot(collected_at=utcnow(), accounts=[_from_row(row)])
+
+    enriched = enrich_snapshot(snapshot.to_dict(), credit_overrides={})
+
+    assert available_pools(enriched) == []
+    entries = pool_entries(enriched)
+    assert entries and not any(p.get("usable_now") for p in entries)
+    assert any(p.get("available_at") for p in entries)
 
 
 def test_offline_payload_is_not_a_usable_answer_for_backoff():
@@ -252,6 +329,26 @@ def test_pgrep_probe_uses_exact_name_and_fails_open(monkeypatch):
 
     monkeypatch.setattr(codexbar.subprocess, "run", missing)
     assert real_app_probe() is True
+
+
+def test_default_health_check_reuses_the_collects_own_probe(monkeypatch, tmp_path):
+    probes: list[str | None] = []
+
+    def probe(url, token):
+        probes.append(url)
+        return None
+
+    monkeypatch.setattr(codexbar, "_probe_codexbar_http", probe)
+    codexbar._HTTP_HEALTH_RESULTS.clear()
+    url = "http://127.0.0.1:1"
+
+    assert codexbar._codexbar_http_if_up(url, None) is None  # the collect's probe
+    message = codexbar_not_running_error(
+        http_url=url, platform="darwin", app_paths=_app(tmp_path), process_running=lambda: False
+    )
+
+    assert message is not None
+    assert probes == [url]  # no second /health request
 
 
 def _stub_other_collectors(monkeypatch) -> None:
