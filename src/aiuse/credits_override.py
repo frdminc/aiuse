@@ -59,6 +59,7 @@ from aiuse.models import (
     parse_dt,
     provider_cli_binary,
     provider_display_name,
+    rolling_spend_period,
     utcnow,
 )
 
@@ -557,6 +558,38 @@ def _expire_reading(account: dict[str, Any], why: str = "older than 24h") -> Non
         account["notes"] = [*(account.get("notes") or []), note]
 
 
+def _spend_period_text(account: Mapping[str, Any]) -> str | None:
+    """The period CodexBar says a cost meter covers (``Last 30 days``), if any."""
+    candidates: list[Any] = [account.get("plan")]
+    raw = account.get("raw")
+    usage = raw.get("usage") if isinstance(raw, Mapping) else None
+    cost = usage.get("providerCost") if isinstance(usage, Mapping) else None
+    if isinstance(cost, Mapping):
+        candidates.append(cost.get("period"))
+    return next((c for c in candidates if isinstance(c, str) and rolling_spend_period(c)), None)
+
+
+def _drop_rolling_spend_cap(account: dict[str, Any], *, provider: str, spend_limit: float, label: str) -> None:
+    """Keep a rolling-window spend figure spend-only: no cap, percent or headroom.
+
+    Also strips a cap an earlier pass already stamped onto a stored snapshot row.
+    """
+    uc = account.get("usage_credits")
+    if isinstance(uc, dict) and uc.get("limit") is not None and math.isclose(float(uc["limit"]), spend_limit):
+        uc.update(limit=None, remaining=None, used_percent=None)
+    cap_window = f"{provider}-spend-limit"
+    windows = account.get("windows")
+    if isinstance(windows, list):
+        account["windows"] = [w for w in windows if not (isinstance(w, dict) and w.get("window_id") == cap_window)]
+    note = (
+        f"Spend is a rolling {label} organization figure, not billing-month spend: "
+        f"[plans.{provider}] monthly_spend_limit ${spend_limit:g} is not applied, so cap left is unknown. "
+        f"Record a real grant with `aiuse set-credits {provider_display_name(provider)}`."
+    )
+    if note not in (account.get("notes") or []):
+        account["notes"] = [*(account.get("notes") or []), note]
+
+
 def _apply_credit_override_for_provider(
     snap: dict[str, Any],
     overrides: Mapping[str, Mapping[str, Any]] | None,
@@ -766,7 +799,13 @@ def _apply_credit_override_for_provider(
 
         plans = config.get("plans") if isinstance(config, Mapping) else None
         spend_limit = plan_monthly_spend_limit(plans, provider, account.get("account")) if plans else None
-        if spend_limit is not None and spend_limit > 0:
+        rolling_label = rolling_spend_period(_spend_period_text(account)) if spend_limit else None
+        if spend_limit and rolling_label is not None:
+            # A trailing-window figure (CodexBar's "Last 30 days") includes spend from
+            # before the current grant or month began. Dividing it by a monthly cap
+            # invents "100% used, 0 left": show spend only, headroom stays unknown.
+            _drop_rolling_spend_cap(account, provider=provider, spend_limit=spend_limit, label=rolling_label)
+        elif spend_limit is not None and spend_limit > 0:
             used = account.get("spent_usd")
             if used is None and isinstance(account.get("usage_credits"), dict):
                 used = account["usage_credits"].get("used")

@@ -416,14 +416,15 @@ def test_codex_openai_api_row_hides_reset_credits_and_explains_no_reset():
     assert by_scope["codex"].tail_note == "3 limit resets"
     assert by_scope["api-balance"].tail_note is None
     # A Pro plan's API credits refill monthly: never "no reset".
-    assert by_scope["api-balance"].note == "↓ 0 credits · monthly grant, date unset"
+    # Zero on the Codex login is not a measured API wallet (2026-12-22).
+    assert by_scope["api-balance"].note == "credits unverified (Codex login shows 0) · monthly grant, date unset"
 
     text = render_clock_matrix([], snapshot=snap, color=False, width=200)
     api_line = _row_line(text, "api-balance")
     sub_line = next(line for line in text.splitlines() if "openai" in line and "api-balance" not in line)
     assert "3 limit resets" in sub_line
     assert "3 limit resets" not in api_line
-    assert "* [↓ 0 credits · monthly grant, date unset]" in api_line
+    assert "* [credits unverified (Codex login shows 0) · monthly grant, date unset]" in api_line
     assert "no reset" not in api_line
 
 
@@ -506,8 +507,9 @@ def test_empty_codex_openai_api_row_keeps_expiry_as_note():
     rows = _build_matrix_rows([], snap, {})
     row = next(row for row in rows if row.scope == "api-balance")
     assert not row.clocks
-    assert row.note == "↓ 0 credits · expires in ~7d 12h"
-    assert "* [↓ 0 credits · expires in ~7d 12h]" in _row_line(
+    assert row.note == "credits unverified (Codex login shows 0) · expires in ~7d 12h"
+    assert row.queue_score is None, "an unverified zero is not an 'empty' verdict"
+    assert "* [credits unverified (Codex login shows 0) · expires in ~7d 12h]" in _row_line(
         render_clock_matrix([], snapshot=snap, color=False, width=200), "api-balance"
     )
 
@@ -571,12 +573,28 @@ def test_openai_api_balance_and_spend_rows_are_paired_under_one_pool():
     spend, balance = rows[spend_at], rows[spend_at + 1]
     assert spend.service == balance.service == "openai-api"
     assert spend.account == "—"  # CodexBar is the collector, not an account
-    assert balance.note is not None and balance.note.endswith("· same funds as api-spend")
-    assert "same funds as api-balance" in ((spend.tail_note or "") + (spend.note or ""))
+    # The pairing is adjacency, not proof: a zero login count may sit beside a funded API grant.
+    assert balance.note is not None and balance.note.endswith("· maybe same funds as api-spend")
+    assert "maybe same funds as api-balance" in ((spend.tail_note or "") + (spend.note or ""))
+    assert spend.queue_score is None and balance.queue_score is None, "neither row claims 'empty'"
     codex_row = next(row for row in rows if row.scope == "codex")
     assert codex_row.service == "openai"
     text = render_clock_matrix([], snapshot=_funding_snapshot(), color=False, width=220)
     assert "org-payg" not in text and "api-credits" not in text
+
+
+def test_openai_funding_pair_keeps_plain_same_funds_tag_for_a_positive_count():
+    snap = _funding_snapshot()
+    codex = next(a for a in snap.accounts if a.provider == "codex")
+    codex.credits_remaining = 62.55
+    for window in codex.windows:
+        if window.window_id == "codex-api-credits":
+            window.remaining_percent = None
+            window.raw = {"credits_remaining": 62.55}
+    rows = _build_matrix_rows([], snap, {})
+    balance = next(row for row in rows if row.scope == "api-balance")
+    assert balance.note is not None and "62.55 credits" in balance.note
+    assert balance.note.endswith("· same funds as api-spend") and "maybe" not in balance.note
 
 
 def test_openai_funding_rows_are_not_paired_when_the_balance_is_ambiguous():

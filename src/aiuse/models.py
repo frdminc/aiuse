@@ -1032,6 +1032,36 @@ class Snapshot:
 _MONTHLY_API_CREDIT_PLANS = frozenset({"pro", "business"})
 
 
+_ROLLING_SPEND_PERIOD = re.compile(
+    r"\b(?:last|past|previous|trailing)\s+(?P<n>\d+)\s*-?\s*(?P<unit>day|week|d|w)s?\b"
+    r"|\b(?P<n2>\d+)\s*-?\s*(?P<unit2>day|d)s?\b(?:\s+(?:rolling|trailing|window))?"
+    r"|\b(?P<bare>rolling|trailing)\b",
+    re.IGNORECASE,
+)
+
+
+def rolling_spend_period(period: str | None) -> str | None:
+    """Short label (``last 30d``) when a spend figure covers a rolling window.
+
+    CodexBar's OpenAI organization cost meter reports the trailing 30 days
+    (``period: "Last 30 days"``). That is not billing-cycle spend: it counts
+    money spent before the current grant or month began, so it must never be
+    set against a monthly cap or grant as "used" (2026-12-22: $200.14 over 30
+    days read as 100% of a $200 cap with the grant just renewed). ``None`` means
+    the text names no rolling window (a calendar month, or no period at all).
+    """
+    if not isinstance(period, str) or not period.strip():
+        return None
+    match = _ROLLING_SPEND_PERIOD.search(period)
+    if match is None:
+        return None
+    if match.group("bare"):
+        return "rolling"
+    count = match.group("n") or match.group("n2")
+    unit = (match.group("unit") or match.group("unit2") or "d").casefold()
+    return f"last {int(count)}{'w' if unit.startswith('w') else 'd'}"
+
+
 def codex_credits_note(remaining: float | None, plan: str | None) -> str:
     """Matrix/reset text for an unconfigured Codex API-credit balance.
 

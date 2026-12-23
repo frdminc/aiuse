@@ -14,14 +14,14 @@ from aiuse.report import render_clock_matrix
 NOW = datetime(2026, 11, 3, 12, tzinfo=UTC)
 
 
-def row(used=2.8, limit=0):
+def row(used=2.8, limit=0, period="Last 30 days"):
     return {
         "provider": "openai",
         "source": "admin-api",
         "account": "CodexBar",
         "usage": {
             "updatedAt": NOW.isoformat(),
-            "providerCost": {"used": used, "limit": limit, "currencyCode": "USD", "period": "Last 30 days"},
+            "providerCost": {"used": used, "limit": limit, "currencyCode": "USD", "period": period},
             "primary": {"usedPercent": 0},
             "openAIAPIUsage": {"historyDays": 30},
         },
@@ -202,11 +202,12 @@ def test_plan_monthly_spend_limit_and_validation():
     assert any("monthly_spend_limit must be a non-negative number" in i for i in issues_sub)
 
 
-def test_pi_spend_limit_from_config_anchors_payg_meter():
+def test_pi_spend_limit_from_config_anchors_a_billing_month_meter():
     from aiuse.analysis.use_or_lose import analyze_use_or_lose
     from aiuse.serve import _snapshot_from_accounts_dict
 
-    account = cb._from_row(row(used=125.55, limit=0)).to_dict()
+    # A figure for the calendar/billing month is what a monthly cap measures.
+    account = cb._from_row(row(used=125.55, limit=0, period="This month")).to_dict()
     snap = {"collected_at": NOW.isoformat(), "accounts": [account]}
     cfg = {"plans": {"pi": {"monthly_spend_limit": 100.0}}}
 
@@ -235,11 +236,97 @@ def test_pi_spend_limit_from_config_anchors_payg_meter():
     assert "n/a" not in matrix
 
 
+# CodexBar's cached OpenAI organization row on `mac`, 2026-12-22: $200.14 over a
+# ROLLING 30 days, a $200 monthly_spend_limit equal to the Pro API grant size, and
+# a grant that renewed around the 16th.
+MAC_ROW = row(used=200.14, limit=0, period="Last 30 days")
+MAC_CFG = {"plans": {"pi": {"monthly_spend_limit": 200}}}
+
+
+def _mac_snapshot():
+    account = cb._from_row(MAC_ROW).to_dict()
+    return {"collected_at": NOW.isoformat(), "accounts": [account]}
+
+
+@pytest.mark.parametrize(
+    "period,rolling",
+    [
+        ("Last 30 days", "last 30d"),
+        ("last 7 days", "last 7d"),
+        ("Past 30 days", "last 30d"),
+        ("30-day", "last 30d"),
+        ("Last 4 weeks", "last 4w"),
+        ("Rolling", "rolling"),
+        ("This month", None),
+        ("Monthly", None),
+        ("December 2026", None),
+        ("", None),
+        (None, None),
+    ],
+)
+def test_rolling_spend_period_names_only_trailing_windows(period, rolling):
+    from aiuse.models import rolling_spend_period
+
+    assert rolling_spend_period(period) == rolling
+
+
+def test_rolling_30_day_spend_is_not_measured_against_a_monthly_cap():
+    from aiuse.analysis.use_or_lose import analyze_use_or_lose
+    from aiuse.serve import _snapshot_from_accounts_dict
+
+    snap = _mac_snapshot()
+    co.apply_credit_overrides(snap, {}, now=NOW, config=MAC_CFG)
+    acc = snap["accounts"][0]
+    # Spend stays; the cap, the percent and the headroom do not exist.
+    assert acc["spent_usd"] == 200.14
+    assert acc["usage_credits"]["used"] == 200.14
+    assert acc["usage_credits"]["limit"] is None
+    assert acc["usage_credits"]["remaining"] is None
+    assert acc["usage_credits"]["used_percent"] is None
+    assert acc["windows"] == []
+    assert any("not applied" in n and "last 30d" in n for n in acc["notes"])
+
+    snapshot = _snapshot_from_accounts_dict(snap)
+    matrix = render_clock_matrix(analyze_use_or_lose(snapshot, MAC_CFG), snapshot=snapshot, config=MAC_CFG, width=200)
+    line = next(line for line in matrix.splitlines() if "openai-api" in line)
+    assert "↑ $200.14 last 30d" in line
+    for banned in ("cap left", "100u", "0l", "empty"):
+        assert banned not in line
+
+
+def test_rolling_spend_is_unknown_headroom_not_exhausted_in_routing_json():
+    from aiuse.analysis.selfdescribe import available_pools, enrich_snapshot, pool_entries, unavailable_pools
+
+    enriched = enrich_snapshot(_mac_snapshot(), now=NOW, config=MAC_CFG)
+    account = enriched["accounts"][0]
+    # Unknown headroom: no window, no 0% figure, no binding clock, no reset to wait for.
+    assert account["windows"] == []
+    assert account["binding_window"] is None and account["binding_headroom_percent"] is None
+    assert account["available_at"] is None
+    assert account["spent_usd"] == 200.14
+    # No fabricated 0%-left pool for --available / unavailable[] to report as exhausted.
+    for listing in (pool_entries(enriched, now=NOW), available_pools(enriched), unavailable_pools(enriched)):
+        assert [p for p in listing if p.get("provider") == "pi"] == []
+
+
+def test_rolling_spend_strips_a_cap_already_stored_in_a_cached_snapshot():
+    snap = _mac_snapshot()
+    acc = snap["accounts"][0]
+    acc["usage_credits"] = {"used": 200.14, "limit": 200.0, "remaining": 0.0, "currency": "USD", "used_percent": 100.07}
+    acc["windows"] = [{"label": "monthly-spend", "window_id": "pi-spend-limit", "used_percent": 100.07}]
+    co.apply_credit_overrides(snap, {}, now=NOW, config=MAC_CFG)
+    acc = snap["accounts"][0]
+    assert acc["usage_credits"]["limit"] is None and acc["usage_credits"]["used_percent"] is None
+    assert acc["windows"] == []
+    co.apply_credit_overrides(snap, {}, now=NOW, config=MAC_CFG)  # idempotent
+    assert len([n for n in snap["accounts"][0]["notes"] if "not applied" in n]) == 1
+
+
 def test_pi_spend_limit_and_grant_coexist():
     from aiuse.analysis.use_or_lose import analyze_use_or_lose
     from aiuse.serve import _snapshot_from_accounts_dict
 
-    account = cb._from_row(row(used=125.55, limit=0)).to_dict()
+    account = cb._from_row(row(used=125.55, limit=0, period="This month")).to_dict()
     override = {
         "total_usd": 154.0,
         "remaining_usd": 28.45,
@@ -265,3 +352,19 @@ def test_pi_spend_limit_and_grant_coexist():
     assert "openai-api" in matrix
     assert "126u/0l" in matrix
     assert "↓$28.45/$154.00 plan" in matrix
+
+
+def test_rolling_spend_with_a_verified_grant_keeps_the_grant_and_drops_only_the_cap():
+    snap = _mac_snapshot()
+    override = {
+        "total_usd": 200.0,
+        "remaining_usd": 140.0,
+        "observed_at": NOW.isoformat(),
+        "expires_at": (NOW + timedelta(days=24)).isoformat(),
+        "source": "operator-override",
+    }
+    co.apply_credit_overrides(snap, {"pi": override}, now=NOW, config=MAC_CFG)
+    acc = snap["accounts"][0]
+    assert acc["balance_usd"] == 140.0
+    assert [w["window_id"] for w in acc["windows"]] == ["openai-api-credits"]
+    assert acc["usage_credits"] is None

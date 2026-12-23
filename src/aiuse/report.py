@@ -72,6 +72,7 @@ from aiuse.models import (
     parse_dt,
     provider_config_key,
     provider_display_name,
+    rolling_spend_period,
     utcnow,
 )
 from aiuse.timefmt import format_as_of, format_clock, format_stamp, lead_phrase
@@ -796,7 +797,10 @@ def _api_inventory_note(account: AccountUsage) -> str:
         uc = account.usage_credits
         assert uc is not None and uc.used is not None
         limit = float(uc.limit) if uc.limit is not None else None
-        return dollar_meter("up", "PAYG", float(uc.used), limit)
+        # A trailing-window meter says its window (``↑ $200.14 last 30d``): it is
+        # not this month's spend, and no cap is ever read from it.
+        window = rolling_spend_period(account.plan) if limit is None else None
+        return dollar_meter("up", window or "PAYG", float(uc.used), limit)
     if account.balance_usd is not None:
         if account.spent_usd is not None:
             left = dollar_meter("down", "plan", account.balance_usd, _usd_refill_total(account))
@@ -1896,6 +1900,15 @@ def _build_matrix_rows(
                     if rem is None and account.credits_remaining is not None:
                         rem = 0.0 if account.credits_remaining == 0 else float(account.credits_remaining)
                     note = codex_credits_note(rem, account.plan)
+                if pool_id == "codex_openai_api":
+                    unverified = _codex_zero_credits_unverified(note)
+                    if unverified is not None:
+                        # The Codex login's credit count is not the Platform API
+                        # wallet (2026-12-22: "0 credits" beside $100+ of grant).
+                        # A zero here is no "empty" verdict on the API funds.
+                        note = unverified
+                        band = _BAND_NA
+                        priority = _pool_queue_priority(account, band, pool, pricing, now)
             wallet = _overage_remaining_usd(account)
             if wallet is not None and _matrix_row_shows_wallet(account, pool_id):
                 # A wallet is inventory, not a clock: it annotates the row
@@ -2113,6 +2126,24 @@ def _build_matrix_rows(
     return rows
 
 
+_CODEX_ZERO_CREDITS = "↓ 0 credits"
+_CODEX_ZERO_UNVERIFIED = "credits unverified (Codex login shows 0)"
+
+
+def _codex_zero_credits_unverified(note: str | None) -> str | None:
+    """Reword a zero Codex-login credit count as unverified, else ``None``.
+
+    CodexBar's ``codex`` credit figure counts the ChatGPT login's credits. It is
+    not the OpenAI Platform wallet, and no aiuse collector or ``set-credits``
+    path verifies that wallet for ``codex``, so ``0`` proves nothing about
+    API funds (a ChatGPT Pro API grant can sit beside it). A positive count
+    stays as reported. The JSON figure and routing for the login are unchanged.
+    """
+    if note is not None and (note == _CODEX_ZERO_CREDITS or note.startswith(_CODEX_ZERO_CREDITS + " ")):
+        return _CODEX_ZERO_UNVERIFIED + note[len(_CODEX_ZERO_CREDITS) :]
+    return None
+
+
 def _pair_openai_funding(rows: list[_MatrixRow]) -> None:
     """Show the two meters of one OpenAI API wallet as a pair.
 
@@ -2133,7 +2164,10 @@ def _pair_openai_funding(rows: list[_MatrixRow]) -> None:
         return  # several orgs or logins: no way to say which pairs
     bal, sp = balance[0], spend[0]
     bal.service = sp.service
-    tag_bal, tag_sp = f"same funds as {_FUNDING_SPEND}", f"same funds as {_FUNDING_BALANCE}"
+    # The pairing is a guess about where the money sits, never a measurement; an
+    # unverified zero must not read as the spend row's funds being known empty.
+    maybe = "maybe " if (bal.note or "").startswith(_CODEX_ZERO_UNVERIFIED) else ""
+    tag_bal, tag_sp = f"{maybe}same funds as {_FUNDING_SPEND}", f"{maybe}same funds as {_FUNDING_BALANCE}"
     if bal.note:
         bal.note = f"{bal.note} · {tag_bal}"
     else:
