@@ -12,12 +12,27 @@ Releases before 3.9.0 are in the
 
 ## [Unreleased]
 
+### Added
+
+- Complain when CodexBar.app is installed but not running: a Mac with the app
+  bundle, no `CodexBar` process and no answering `http_url` gets one
+  `Collector errors:` entry, since rows that need the app's browser cookies
+  fall back to the CLI and may be stale or missing
+  ([#194](https://github.com/frdminc/aiuse/pull/194)).
+
 ### Fixed
 
 - `aiuse watch --all-providers` (operator-only; `--all` is an abbreviation) no longer re-collects the moment each collect finishes. The
   config-change check now compares the all-providers frame config on both sides,
   so an unchanged config waits out the interval
   ([#195](https://github.com/frdminc/aiuse/pull/195)).
+- Show CodexBar offline data as an error row instead of a healthy blank one.
+  A signed-out Antigravity CLI now reads "Antigravity CLI is signed out. Run
+  `agy` in a terminal to sign in, then retry." and is not routable; any
+  provider that answers offline data with a diagnostic or only
+  `usageKnown: false` windows is treated the same, and counts as "no usable
+  data" for the collection backoff
+  ([#194](https://github.com/frdminc/aiuse/pull/194)).
 
 ## [5.11.4] - 2026-12-19
 
