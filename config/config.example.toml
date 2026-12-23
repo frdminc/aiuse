@@ -355,8 +355,10 @@ enabled = false
 # starts_at = "2026-10-28"
 # ends_at = "2026-11-28"
 
-# OpenAI API (openai-api): declare an organizational monthly budget cap. Anchors the
-# cost meter in the MONTH column so it shows percentage and pace instead of `n/a`.
+# OpenAI API (openai-api): declare an organizational monthly budget cap. Applies only
+# to a cost meter whose period is a calendar/billing month (MONTH column, percentage
+# and pace). CodexBar's rolling "Last 30 days" meter stays spend-only: the cap is
+# not applied to it (docs/pi-openai-credits.md).
 # [plans.openai-api]
 # monthly_spend_limit = 100
 

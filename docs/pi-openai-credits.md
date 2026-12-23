@@ -79,8 +79,11 @@ an organizational budget cap is declared. Declare `monthly_spend_limit` under
 monthly_spend_limit = 100
 ```
 
-This anchors the cost meter against a monthly budget ceiling, displaying in the
-`MONTH` matrix column with accurate percentage and pace instead of staying `n/a`.
+This anchors a cost meter whose period is a calendar or billing month against a
+monthly budget ceiling, displaying in the `MONTH` matrix column with percentage
+and pace. It does **not** apply to CodexBar's rolling "Last 30 days" meter (the only
+spend source for `pi` today): that row stays spend-only with unknown headroom, so a
+truly spent-out account shows no exhaustion signal (see the next section).
 When both a monthly spend limit and a verified credit grant are present, the spend
 limit tracks the monthly budget in the `MONTH` column, while the credit grant tracks
 remaining cash liquidity in the `OTHER` column.
