@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -30,6 +31,23 @@ class CollectorNotInstalled(CollectorError):
 # Keep in sync with ai.config.DEFAULT_SUBPROCESS_TIMEOUT (import avoided to
 # keep this module free of config load side effects for unit tests).
 DEFAULT_RUN_TIMEOUT = 45.0
+_MIN_TIMEOUT = 0.1
+_MAX_TIMEOUT = 3600.0
+
+
+def _safe_timeout(timeout: object, default: float) -> float:
+    """Validate and clamp a subprocess timeout to ``[_MIN_TIMEOUT, _MAX_TIMEOUT]``."""
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
+        return default
+    try:
+        value = float(timeout)
+    except OverflowError:
+        return default
+    if value == 0.0:
+        value = 0.0
+    if not math.isfinite(value) or value <= 0.0:
+        return default
+    return min(max(value, _MIN_TIMEOUT), _MAX_TIMEOUT)
 
 
 def which(cmd: str) -> str | None:
@@ -49,9 +67,12 @@ def which_all(cmd: str, *, extra_paths: tuple[str, ...] = ()) -> list[str]:
     search = [os.path.join(d, cmd) for d in os.environ.get("PATH", "").split(os.pathsep) if d]
     search.extend(os.path.expanduser(p) for p in extra_paths)
     for path in search:
-        if not (os.path.isfile(path) and os.access(path, os.X_OK)):
+        try:
+            if not (os.path.isfile(path) and os.access(path, os.X_OK)):
+                continue
+            real = os.path.realpath(path)
+        except (OSError, ValueError):
             continue
-        real = os.path.realpath(path)
         if real in seen:
             continue
         seen.add(real)
@@ -85,17 +106,22 @@ def probe_output(argv: list[str], *, timeout: float = 5.0) -> str:
     that would open a TUI on /dev/tty fails fast instead of taking over the
     user's terminal.
     """
+    if not argv:
+        return ""
+    effective_timeout = _safe_timeout(timeout, 5.0)
     try:
         proc = subprocess.run(
             argv,
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
-            timeout=timeout,
+            encoding="utf-8",
+            errors="replace",
+            timeout=effective_timeout,
             check=False,
             start_new_session=True,
         )
-    except (OSError, subprocess.SubprocessError):
+    except (OSError, subprocess.SubprocessError, ValueError, OverflowError):
         return ""
     return (proc.stdout or "") + (proc.stderr or "")
 
@@ -107,6 +133,9 @@ def run_json(
     allow_empty: bool = False,
 ) -> Any:
     """Run a command and parse JSON from stdout."""
+    if not argv:
+        raise CollectorError("empty command")
+    effective_timeout = _safe_timeout(timeout, DEFAULT_RUN_TIMEOUT)
     try:
         # Never inherit the caller's TTY on stdin. Tools like ``caut usage``
         # put stdin into raw mode; on timeout/kill that leaves the shell with
@@ -124,14 +153,18 @@ def run_json(
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
-            timeout=timeout,
+            encoding="utf-8",
+            errors="replace",
+            timeout=effective_timeout,
             check=False,
             start_new_session=True,
         )
     except FileNotFoundError as exc:
         raise CollectorError(f"command not found: {argv[0]}") from exc
     except subprocess.TimeoutExpired as exc:
-        raise CollectorTimeout(f"timed out after {timeout}s: {' '.join(argv)}") from exc
+        raise CollectorTimeout(f"timed out after {effective_timeout}s: {' '.join(argv)}") from exc
+    except (OSError, subprocess.SubprocessError, ValueError, OverflowError) as exc:
+        raise CollectorError(f"command failed: {' '.join(argv)}: {exc}") from exc
 
     stdout = (proc.stdout or "").strip()
     stderr = (proc.stderr or "").strip()
@@ -147,6 +180,8 @@ def run_json(
         return json.loads(stdout)
     except json.JSONDecodeError:
         pass
+    except (ValueError, RecursionError) as err:
+        raise CollectorError(f"invalid JSON from {' '.join(argv)}: {err}") from err
 
     # Some tools print banners before JSON, or more than one JSON value.
     # Prefer the candidate that consumes the most of stdout; if one cleanly
@@ -165,6 +200,8 @@ def run_json(
         except json.JSONDecodeError as err:
             last_err = err
             continue
+        except (ValueError, RecursionError) as err:
+            raise CollectorError(f"invalid JSON from {' '.join(argv)}: {err}") from err
         if not stdout[start + end :].strip():
             return obj
         if end > best_consumed:
