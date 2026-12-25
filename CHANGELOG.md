@@ -12,6 +12,13 @@ Releases before 3.9.0 are in the
 
 ## [Unreleased]
 
+### Fixed
+
+- Copilot no longer disappears from the report when the calling shell forces
+  color (`CLICOLOR_FORCE=1`, common in agent shells). Collector commands now run
+  without the color-forcing variables, and color codes are stripped before JSON
+  is parsed.
+
 ## [5.11.5] - 2026-12-23
 
 ### Added
