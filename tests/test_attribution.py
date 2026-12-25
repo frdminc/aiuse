@@ -18,6 +18,12 @@ T0 = datetime(2026, 9, 25, 14, 0, tzinfo=timezone.utc)
 SETTINGS = sampler.sampling_settings({"sampling": {"active_interval": 900, "burst_interval": 180}})
 
 
+@pytest.fixture(autouse=True)
+def _keep_dated_snapshots(monkeypatch):
+    """T0 is a fixed date: without this, 90-day retention deletes it (it did on 2026-12-24)."""
+    monkeypatch.setattr(history, "prune_snapshots", lambda *args, **kwargs: 0)
+
+
 def _snapshot(when: datetime, used: dict[str, float], *, provider: str = "clinepass", source: str = "codexbar"):
     minutes = {"5-hour": 300, "weekly": 10080, "monthly": 43200}
     windows = [
