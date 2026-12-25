@@ -12,6 +12,11 @@ Releases before 3.9.0 are in the
 
 ## [Unreleased]
 
+### Added
+
+- `--available --json` carries `collector_errors`, so a pool whose collector
+  fails by name is no longer silently missing (#197).
+
 ## [5.11.5] - 2026-12-23
 
 ### Added

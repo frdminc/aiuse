@@ -132,6 +132,13 @@ A key like `"cursor:third_party" = true` in `[operator_gated]` applies the
 existing `requires_operator_approval` and `ai_notice` fields to that routing
 family. Provider-wide gate settings still apply to every pool on that provider.
 
+### Additive (2026-12-24, named collector errors, schema stays 1.10)
+
+- `collector_errors` (top level, `--available --json`): the sample's
+  `"<collector>: <message>"` strings, `[]` when none failed. A pool can be
+  absent from both `available` and `unavailable` because its collector cannot
+  see the account (ClinePass HTTP 404); this names the cause.
+
 ### Additive (2026-12-19, sampler cadence skips, schema stays 1.10)
 
 - `accounts[].carried_forward` (cache files): a full sample that skipped a

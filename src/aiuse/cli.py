@@ -1451,6 +1451,7 @@ def _run_available(args: argparse.Namespace) -> int:
                     "available": pools,
                     "excluded": excluded,
                     "unavailable": unavailable,
+                    "collector_errors": snap_dict.get("collector_errors") or [],
                     "hidden_pools": hidden_pools,
                     "disabled_services": snap_dict.get("disabled_services") or {},
                     "agent_notes": snap_dict.get("agent_notes", []),

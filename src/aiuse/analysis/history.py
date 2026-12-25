@@ -190,7 +190,11 @@ def save_snapshot(
         credit_overrides = load_overrides(config)
 
     raw_snapshot = snapshot.to_dict()
+    collector_errors = list(snapshot.collector_errors)
     if carry_providers and not partial:
+        # A skipped provider was not asked, so its last named failure still stands.
+        collector_errors += _carried_errors(set(carry_providers))
+        raw_snapshot["collector_errors"] = collector_errors
         raw_snapshot["accounts"].extend(
             _carried_accounts(set(carry_providers), now=snapshot.collected_at, max_age=carry_max_age_seconds)
         )
@@ -214,11 +218,11 @@ def save_snapshot(
         "completed_at": utcnow().isoformat(),
         "collected_at": snapshot.collected_at.isoformat(),
         "collector_success_count": len({a.source for a in snapshot.accounts}),
-        "collector_failure_count": len(snapshot.collector_errors),
+        "collector_failure_count": len(collector_errors),
         "account_count": len(snap_dict["accounts"]),
         "accounts": snap_dict["accounts"],
         "alerts": [a.to_dict() for a in alerts],
-        "collector_errors": snapshot.collector_errors,
+        "collector_errors": collector_errors,
         "disabled_services": snap_dict.get("disabled_services", {}),
         "config_fingerprint": snap_dict.get("config_fingerprint"),
         "summary_lines": snap_dict["summary_lines"],
@@ -288,6 +292,17 @@ def save_snapshot(
         pass
 
     return filepath
+
+
+def _carried_errors(providers: set[str]) -> list[str]:
+    """latest.json's collector errors that name one of ``providers``."""
+    previous = _read_snapshot_file(snapshot_dir() / "latest.json") or {}
+    wanted = {canonical_provider(p) for p in providers}
+    return [
+        e
+        for e in previous.get("collector_errors") or []
+        if isinstance(e, str) and canonical_provider(e.partition(":")[0]) in wanted
+    ]
 
 
 def _carried_accounts(providers: set[str], *, now: datetime, max_age: float) -> list[dict[str, Any]]:

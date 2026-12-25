@@ -25,7 +25,7 @@ from aiuse.analysis.selfdescribe import (
     enrich_snapshot,
     unavailable_pools,
 )
-from aiuse.models import parse_dt, utcnow
+from aiuse.models import Snapshot, parse_dt, utcnow
 
 NOW = utcnow()
 R_DOCS = Path(__file__).resolve().parents[1] / "docs"
@@ -477,3 +477,15 @@ def test_omp_monthly_spend_cap_note_uses_earlier_reset_and_preserves_grant_and_s
     )
     assert unavailable_pools(ws_snap, now=now) == []
     assert len(available_pools(ws_snap)) == 1
+
+
+def test_envelope_names_collector_errors_and_keeps_them_over_a_cadence_skip(tmp_path, capsys):
+    error = "clinepass: ClinePass: no active plan on this account (HTTP 404)"
+    codex = _account("codex", "me", _window("Codex weekly", 70.0, 3, 10080))
+    _write_cache([codex])
+    latest = history.snapshot_dir() / "latest.json"
+    latest.write_text(json.dumps({**json.loads(latest.read_text()), "collector_errors": [error]}))
+    assert _payload(tmp_path, capsys)["collector_errors"] == [error]
+
+    history.save_snapshot(Snapshot(collected_at=utcnow()), [], carry_providers=["clinepass"])
+    assert json.loads(latest.read_text())["collector_errors"] == [error]
