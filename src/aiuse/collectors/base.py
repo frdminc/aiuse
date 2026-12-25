@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 from collections.abc import Callable
@@ -30,6 +31,14 @@ class CollectorNotInstalled(CollectorError):
 # Keep in sync with ai.config.DEFAULT_SUBPROCESS_TIMEOUT (import avoided to
 # keep this module free of config load side effects for unit tests).
 DEFAULT_RUN_TIMEOUT = 45.0
+
+# Agent shells export these, and they win over NO_COLOR: ``gh api`` then wraps
+# every JSON token in color codes, even when stdout is a pipe.
+_COLOR_FORCING_VARS = ("CLICOLOR_FORCE", "FORCE_COLOR", "GH_FORCE_TTY")
+
+# A CSI sequence. Valid JSON never holds a raw ESC byte, so removing these
+# cannot change a payload.
+_ANSI_CSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 
 
 def which(cmd: str) -> str | None:
@@ -127,13 +136,14 @@ def run_json(
             timeout=timeout,
             check=False,
             start_new_session=True,
+            env={k: v for k, v in os.environ.items() if k not in _COLOR_FORCING_VARS},
         )
     except FileNotFoundError as exc:
         raise CollectorError(f"command not found: {argv[0]}") from exc
     except subprocess.TimeoutExpired as exc:
         raise CollectorTimeout(f"timed out after {timeout}s: {' '.join(argv)}") from exc
 
-    stdout = (proc.stdout or "").strip()
+    stdout = _ANSI_CSI.sub("", proc.stdout or "").strip()
     stderr = (proc.stderr or "").strip()
 
     if not stdout:

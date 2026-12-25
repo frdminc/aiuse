@@ -127,3 +127,28 @@ def test_probe_output_is_detached_and_swallows_failure(monkeypatch):
 
     monkeypatch.setattr("aiuse.collectors.base.subprocess.run", _boom)
     assert probe_output(["tool", "--help"]) == ""
+
+
+def test_forced_color_output_is_parsed(monkeypatch):
+    """``CLICOLOR_FORCE=1`` makes ``gh api`` wrap every JSON token in SGR codes."""
+    stdout = '\x1b[1;38m{\x1b[m\n  \x1b[1;34m"a"\x1b[m\x1b[1;38m:\x1b[m \x1b[32m"b"\x1b[m\n\x1b[1;38m}\x1b[m'
+    monkeypatch.setattr("aiuse.collectors.base.subprocess.run", _fake_run(stdout))
+    assert run_json(["gh"]) == {"a": "b"}
+
+
+def test_run_json_children_get_no_color_forcing(monkeypatch):
+    seen: dict[str, object] = {}
+
+    def _run(argv, **kwargs):  # noqa: ARG001
+        seen.update(kwargs)
+        return SimpleNamespace(stdout="{}", stderr="", returncode=0)
+
+    for name in ("CLICOLOR_FORCE", "FORCE_COLOR", "GH_FORCE_TTY"):
+        monkeypatch.setenv(name, "1")
+    monkeypatch.setenv("AIUSE_TEST_KEEP", "yes")
+    monkeypatch.setattr("aiuse.collectors.base.subprocess.run", _run)
+    run_json(["tool"])
+    env = seen["env"]
+    assert isinstance(env, dict)
+    assert not {"CLICOLOR_FORCE", "FORCE_COLOR", "GH_FORCE_TTY"} & env.keys()
+    assert env["AIUSE_TEST_KEEP"] == "yes"
