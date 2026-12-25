@@ -12,6 +12,12 @@ Releases before 3.9.0 are in the
 
 ## [Unreleased]
 
+### Fixed
+
+- Antigravity windows read through Paseo ("Claude and GPT", "Gemini 4 Argon")
+  get their `claude_gpt` / `gemini_argon` pool family again, instead of
+  `default` or the shared `gemini` pool.
+
 ## [5.11.5] - 2026-12-23
 
 ### Added
