@@ -29,6 +29,7 @@ Only providers aiuse already tracks through a direct collector are mapped
 from __future__ import annotations
 
 import json
+import re
 from typing import Any
 
 from aiuse.models import (
@@ -56,6 +57,7 @@ _WINDOW_KIND_BY_ID = {"five_hour": "5h", "weekly": "weekly", "monthly": "monthly
 
 # Providers whose >= 1-day subscription windows are rolling timers (start on first use).
 _ROLLING_WINDOW_PROVIDERS = {"antigravity", "clinepass", "codex"}
+_AGY_MODEL_SPAN = re.compile(r"(Gemini (?:\d+(?:\.\d+)* )?[A-Z][a-z]+) · ")
 
 
 def collect_paseo(*, timeout: float = 30.0) -> list[AccountUsage]:
@@ -183,6 +185,12 @@ def _label(provider: str, window_id: str, label: str) -> str:
         return f"Claude Code {''.join(c for c in label if c.isprintable())[:64]}"
     if provider == "copilot":
         return f"GitHub Copilot {label}"
+    if provider == "antigravity":
+        # Paseo says "Claude and GPT" and "Gemini 4 Argon · Weekly"; the family
+        # rules (and every other collector) read "Claude/GPT" and, for a model's
+        # own window, no separator before the span.
+        label = label.replace("Claude and GPT", "Claude/GPT")
+        label = _AGY_MODEL_SPAN.sub(r"\1 ", label)
     return f"{provider.replace('-', ' ').title()} {label or window_id}"
 
 
