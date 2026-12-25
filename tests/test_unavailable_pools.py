@@ -489,3 +489,8 @@ def test_envelope_names_collector_errors_and_keeps_them_over_a_cadence_skip(tmp_
 
     history.save_snapshot(Snapshot(collected_at=utcnow()), [], carry_providers=["clinepass"])
     assert json.loads(latest.read_text())["collector_errors"] == [error]
+
+    renamed = "grok_billing: HTTP 401"
+    latest.write_text(json.dumps({**json.loads(latest.read_text()), "collector_errors": [renamed]}))
+    history.save_snapshot(Snapshot(collected_at=utcnow()), [], carry_providers=["grok"])
+    assert json.loads(latest.read_text())["collector_errors"] == [renamed]

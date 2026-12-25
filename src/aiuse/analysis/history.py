@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from aiuse.analysis.pace import independent_pool_key
+from aiuse.config import SINGLE_PROVIDER_COLLECTORS
 from aiuse.models import (
     COPILOT_COMPLETIONS_WINDOW_ID,
     COPILOT_FREE_CHAT_WINDOW_ID,
@@ -294,15 +295,17 @@ def save_snapshot(
     return filepath
 
 
+def _error_provider(error: str) -> str:
+    """The provider a "<collector>: <message>" error speaks for."""
+    name = error.partition(":")[0]
+    return canonical_provider(SINGLE_PROVIDER_COLLECTORS.get(name, name))
+
+
 def _carried_errors(providers: set[str]) -> list[str]:
     """latest.json's collector errors that name one of ``providers``."""
     previous = _read_snapshot_file(snapshot_dir() / "latest.json") or {}
     wanted = {canonical_provider(p) for p in providers}
-    return [
-        e
-        for e in previous.get("collector_errors") or []
-        if isinstance(e, str) and canonical_provider(e.partition(":")[0]) in wanted
-    ]
+    return [e for e in previous.get("collector_errors") or [] if isinstance(e, str) and _error_provider(e) in wanted]
 
 
 def _carried_accounts(providers: set[str], *, now: datetime, max_age: float) -> list[dict[str, Any]]:
