@@ -55,14 +55,28 @@ DEFAULT_DEFAULT_PERCENT = 10.0
 
 
 def _number(value: Any) -> float | None:
-    """A finite number (bool and NaN/inf rejected), else None."""
+    """A finite number (bool, NaN/inf, and overflow rejected; -0.0 normalized to 0.0), else None."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    number = float(value)
-    return number if math.isfinite(number) else None
+    try:
+        number = float(value)
+    except OverflowError:
+        return None
+    if not math.isfinite(number):
+        return None
+    return 0.0 if number == 0.0 else number
 
 
 finite_number = _number
+
+
+def _round_percent(value: float) -> float:
+    rounded = round(value, 1)
+    return 0.0 if rounded == 0.0 else rounded
+
+
+def _as_str(value: object) -> str | None:
+    return value if isinstance(value, str) else None
 
 
 def _positive(value: Any, default: float) -> float:
@@ -75,19 +89,24 @@ def _percent(value: Any, default: float) -> float:
     return number if number is not None and 0.0 <= number <= 100.0 else default
 
 
-def _provider_override(floors: Mapping[str, Any], provider: str) -> Mapping[str, Any]:
+def _provider_override(floors: Mapping[str, Any], provider: Any) -> Mapping[str, Any]:
+    provider_str = _as_str(provider)
+    if provider_str is None or not provider_str.strip():
+        return {}
     providers = floors.get("providers")
     if not isinstance(providers, Mapping):
         return {}
-    want = canonical_provider(provider)
+    want = canonical_provider(provider_str)
     for key, value in providers.items():
-        if isinstance(value, Mapping) and canonical_provider(str(key)) == want:
+        if isinstance(key, str) and isinstance(value, Mapping) and canonical_provider(key) == want:
             return value
     return {}
 
 
 def _family_key(pool_family: Any) -> str:
-    return str(pool_family or "").strip().casefold()
+    if not isinstance(pool_family, str):
+        return ""
+    return pool_family.strip().casefold()
 
 
 def _pool_family_override(floors: Mapping[str, Any], pool_family: Any) -> Mapping[str, Any]:
@@ -96,7 +115,7 @@ def _pool_family_override(floors: Mapping[str, Any], pool_family: Any) -> Mappin
     if not want or not isinstance(families, Mapping):
         return {}
     for key, value in families.items():
-        if isinstance(value, Mapping) and _family_key(key) == want:
+        if isinstance(key, str) and isinstance(value, Mapping) and _family_key(key) == want:
             return value
     return {}
 
@@ -127,21 +146,24 @@ def resolve_floor(
 
     def formula(reserve: float) -> tuple[float, str]:
         if price is None or price <= 0:
-            return round(default_percent, 1), "default"
-        return round(min(max(reserve / price * 100.0, low), high), 1), "reserve_usd"
+            return _round_percent(default_percent), "default"
+        raw = (reserve / price) * 100.0
+        if math.isnan(raw):
+            return _round_percent(default_percent), "default"
+        return _round_percent(min(max(raw, low), high)), "reserve_usd"
 
     base_reserve = _positive(cfg.get("reserve_usd"), DEFAULT_RESERVE_USD)
     family_override = _pool_family_override(cfg, pool_family)
     fixed = _number(family_override.get("percent"))
     if fixed is not None and 0.0 <= fixed <= 100.0:
-        return round(fixed, 1), "config"
+        return _round_percent(fixed), "config"
     family_reserve = _number(family_override.get("reserve_usd"))
     if family_reserve is not None and family_reserve > 0:
         return formula(family_reserve)
     if _family_key(pool_family) in PREPAID_POOL_FAMILIES:
-        return round(default_percent, 1), "default"
+        return _round_percent(default_percent), "default"
     override = _provider_override(cfg, provider)
     fixed = _number(override.get("percent"))
     if fixed is not None and 0.0 <= fixed <= 100.0:
-        return round(fixed, 1), "config"
+        return _round_percent(fixed), "config"
     return formula(_positive(override.get("reserve_usd"), base_reserve))

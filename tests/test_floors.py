@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 import tomllib
 from datetime import timedelta
@@ -12,7 +13,7 @@ import pytest
 
 from aiuse import cli
 from aiuse.analysis import history
-from aiuse.analysis.floors import FLOOR_BASES, resolve_floor
+from aiuse.analysis.floors import FLOOR_BASES, _round_percent, finite_number, has_pool_family_rule, resolve_floor
 from aiuse.analysis.selfdescribe import SEMANTICS, available_pools, enrich_snapshot, pool_entries, unavailable_pools
 from aiuse.config import DEFAULT_CONFIG, load_config, validate_config
 from aiuse.models import utcnow
@@ -567,3 +568,111 @@ def test_no_prepaid_hint_when_the_family_is_configured_or_the_provider_has_none(
         i for i in validate_config({"floors": {"providers": {"antigravity": {"percent": 3}}}}) if "prepaid" in i
     ]
     assert not [i for i in validate_config({"floors": {"providers": {"codex": {}}}}) if "prepaid" in i]
+
+
+# ── overflow, -0.0, and type guards ──────────────────────────────────────────
+
+
+def test_overflowing_ints_return_none_and_fall_back_to_defaults():
+    big = 10**400
+    assert finite_number(big) is None
+    assert finite_number(-big) is None
+    assert resolve_floor(None, "codex", big) == (10.0, "default")
+    assert resolve_floor({"reserve_usd": big}, "codex", 199.99) == (5.0, "reserve_usd")
+    assert resolve_floor({"providers": {"codex": {"reserve_usd": big}}}, "codex", 199.99) == (5.0, "reserve_usd")
+    assert resolve_floor({"pool_families": {"openai_api": {"reserve_usd": big}}}, "codex", 199.99, "openai_api") == (
+        10.0,
+        "default",
+    )
+    assert resolve_floor({"providers": {"codex": {"percent": big}}}, "codex", 199.99) == (5.0, "reserve_usd")
+    assert resolve_floor({"pool_families": {"openai_api": {"percent": big}}}, "codex", 199.99, "openai_api") == (
+        10.0,
+        "default",
+    )
+    assert resolve_floor({"min_percent": big}, "codex", 1000.0) == (2.0, "reserve_usd")
+    assert resolve_floor({"max_percent": big}, "codex", 20.0) == (20.0, "reserve_usd")
+    assert resolve_floor({"default_percent": big}, "zai", None) == (10.0, "default")
+
+
+def test_negative_zero_normalizes_to_positive_zero():
+    val = finite_number(-0.0)
+    assert val == 0.0 and math.copysign(1.0, val) > 0
+    rounded = _round_percent(-0.001)
+    assert rounded == 0.0 and math.copysign(1.0, rounded) > 0
+    cases = [
+        ({"default_percent": -0.0}, "zai", None, None, "default"),
+        ({"default_percent": -0.0}, "codex", 200.0, "openai_api", "default"),
+        ({"providers": {"codex": {"percent": -0.0}}}, "codex", 200.0, None, "config"),
+        ({"pool_families": {"openai_api": {"percent": -0.0}}}, "codex", 200.0, "openai_api", "config"),
+        ({"min_percent": -0.0}, "codex", 1e308, None, "reserve_usd"),
+    ]
+    for floors, provider, price, family, basis in cases:
+        pct, got_basis = resolve_floor(floors, provider, price, family)
+        assert got_basis == basis
+        assert pct == 0.0 and math.copysign(1.0, pct) > 0
+
+
+@pytest.mark.parametrize("bad_provider", [None, 123, True, {}, "   "])
+def test_non_str_or_blank_provider_ignores_overrides(bad_provider):
+    floors = {
+        "providers": {
+            "none": {"percent": 97},
+            "123": {"percent": 98},
+            "true": {"percent": 99},
+            "{}": {"percent": 96},
+            "": {"percent": 95},
+        }
+    }
+    assert resolve_floor(floors, bad_provider, 199.99) == (5.0, "reserve_usd")
+
+
+@pytest.mark.parametrize("bad_family", [True, 123, ["openai_api"]])
+def test_non_str_pool_family_ignores_overrides_and_prepaid_default(bad_family):
+    floors = {
+        "pool_families": {
+            "true": {"percent": 99},
+            "123": {"percent": 98},
+            "['openai_api']": {"percent": 97},
+            "openai_api": {"percent": 3},
+        }
+    }
+    assert not has_pool_family_rule(floors, bad_family)
+    assert resolve_floor(floors, "codex", 199.99, bad_family) == (5.0, "reserve_usd")
+
+
+def test_non_str_dict_keys_in_providers_and_pool_families_are_skipped():
+    floors = {
+        "providers": {123: {"percent": 99}, True: {"percent": 98}, None: {"percent": 97}, "codex": {"percent": 4.0}},
+        "pool_families": {
+            123: {"percent": 99},
+            True: {"percent": 98},
+            None: {"percent": 97},
+            "openai_api": {"percent": 3.0},
+        },
+    }
+    assert resolve_floor(floors, "123", 199.99) == (5.0, "reserve_usd")
+    assert resolve_floor(floors, "true", 199.99) == (5.0, "reserve_usd")
+    assert resolve_floor(floors, "none", 199.99) == (5.0, "reserve_usd")
+    assert resolve_floor(floors, "codex", 199.99) == (4.0, "config")
+    assert resolve_floor(floors, "codex", 199.99, "123") == (4.0, "config")
+    assert resolve_floor(floors, "codex", 199.99, "true") == (4.0, "config")
+    assert resolve_floor(floors, "codex", 199.99, "none") == (4.0, "config")
+    assert resolve_floor(floors, "codex", 199.99, "openai_api") == (3.0, "config")
+    assert not has_pool_family_rule(floors, "123")
+    assert not has_pool_family_rule(floors, "true")
+    assert not has_pool_family_rule(floors, "none")
+    assert has_pool_family_rule(floors, "openai_api")
+
+
+def test_tiny_monthly_price_clamps_cleanly_to_max_percent():
+    assert resolve_floor(None, "codex", 1e-308) == (20.0, "reserve_usd")
+    assert resolve_floor({"max_percent": 35.0}, "codex", 1e-308) == (35.0, "reserve_usd")
+    assert resolve_floor({"reserve_usd": 1e308, "max_percent": 25.0}, "codex", 1e-308) == (25.0, "reserve_usd")
+
+
+@pytest.mark.parametrize("bad_floors", [[], [1, 2], 42, "bad"])
+def test_non_mapping_floors_uses_defaults(bad_floors):
+    assert resolve_floor(bad_floors, "codex", 199.99) == (5.0, "reserve_usd")
+    assert resolve_floor(bad_floors, "codex", 199.99, "openai_api") == (10.0, "default")
+    assert not has_pool_family_rule(bad_floors, "custom")
+    assert has_pool_family_rule(bad_floors, "openai_api")
