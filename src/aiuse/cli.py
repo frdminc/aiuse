@@ -83,7 +83,7 @@ config & setup:
   aiuse doctor                PATH tools, version probe, config validation, timeouts
   aiuse trust …               macOS codesign / Keychain trust for caut (docs/macos-keychain-trust.md)
   aiuse credential refresh …  validate a browser session and save it through SecretSpec
-  aiuse sync-cookies …        push/ingest CodexBar cursor & grok cookies for a headless box (docs/sync-cookies.md)
+  aiuse sync-cookies …        push/ingest CodexBar grok cookies for a headless box (docs/sync-cookies.md)
   aiuse status / prompt       one-line status for shell prompts / status bars
   aiuse suggest               single best pool to burn next (or nothing urgent)
   aiuse serve                 loopback HTTP API for agents (127.0.0.1 only)

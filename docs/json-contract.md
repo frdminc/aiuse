@@ -313,7 +313,7 @@ unbroken until Schema 2.0.
   `opencode:zen`, `aws:bedrock`).
 - **`transports`** (`list[str]`) on each `accounts[]` and `--available` /
   `pool_entries` entry: client harnesses/transports that can spend that pool
-  (e.g. `["claude"]`, `["cursor-agent", "pi"]`, `["pi"]`).
+  (e.g. `["claude"]`, `["cursor-agent"]`, `["pi"]`).
 - **`quota_scope`** on each `--available` / `pool_entries` entry: `pool` |
   `shared` | `model_sublimit` | `ceiling`.
 - **`semantics` taxonomy metadata:** `semantics.taxonomy_version = "1.6"`,

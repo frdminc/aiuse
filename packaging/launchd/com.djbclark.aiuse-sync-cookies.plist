@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<!-- Template: push CodexBar cursor/grok cookies to the box every 6 hours.
+<!-- Template: push CodexBar grok cookies to the box every 6 hours.
      Edit the aiuse path and SSH host, then:
        cp this ~/Library/LaunchAgents/ && launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.djbclark.aiuse-sync-cookies.plist -->
 <plist version="1.0">

@@ -1,21 +1,12 @@
 from __future__ import annotations
 
-import base64
 import json
-import time
 from http.cookiejar import Cookie, CookieJar
 from pathlib import Path
 
 import pytest
 
 from aiuse import cookie_sync as cs
-
-
-def _jwt(claims: dict) -> str:
-    def enc(obj: dict) -> str:
-        return base64.urlsafe_b64encode(json.dumps(obj).encode()).decode().rstrip("=")
-
-    return f"{enc({'alg': 'none'})}.{enc(claims)}.sig"
 
 
 def _cookie(name: str, value: str, domain: str, expires: int | None = None) -> Cookie:
@@ -38,22 +29,6 @@ def _cookie(name: str, value: str, domain: str, expires: int | None = None) -> C
         {},
         False,
     )
-
-
-def test_cursor_cookie_wraps_user_id_and_token():
-    token = _jwt({"sub": "auth0|user_01ABC", "exp": time.time() + 86400})
-    header, exp = cs.cursor_cookie_from_token(token + "\n")
-    assert header == f"WorkosCursorSessionToken=user_01ABC%3A%3A{token}"
-    assert exp > time.time()
-
-
-def test_cursor_cookie_rejects_expired_and_odd_ids():
-    with pytest.raises(cs.CookieSyncError, match="expired"):
-        cs.cursor_cookie_from_token(_jwt({"sub": "auth0|user_1", "exp": time.time() - 5}))
-    with pytest.raises(cs.CookieSyncError, match="user id"):
-        cs.cursor_cookie_from_token(_jwt({"sub": "auth0|bad/../id", "exp": time.time() + 999}))
-    with pytest.raises(cs.CookieSyncError):
-        cs.cursor_cookie_from_token("not-a-jwt")
 
 
 def test_grok_header_needs_sso_and_scopes_to_grok_domain():
@@ -95,22 +70,22 @@ def test_grok_header_skips_expired_and_control_char_cookies():
 
 
 def test_remote_command_is_quoted_and_provider_restricted():
-    cmd = cs.remote_write_command("/var/lib/my drop", "cursor")
-    assert "'/var/lib/my drop/cursor.json'" in cmd
+    cmd = cs.remote_write_command("/var/lib/my drop", "grok")
+    assert "'/var/lib/my drop/grok.json'" in cmd
     assert cmd.startswith("umask 007 && cat > ")
-    assert "rm -f '/var/lib/my drop/.cursor.tmp'" in cmd
+    assert "rm -f '/var/lib/my drop/.grok.tmp'" in cmd
     with pytest.raises(cs.CookieSyncError):
         cs.remote_write_command("/x", "../etc")
     with pytest.raises(cs.CookieSyncError):
-        cs.remote_write_command("", "cursor")
+        cs.remote_write_command("/x", "cursor")
     with pytest.raises(cs.CookieSyncError):
-        cs.remote_write_command("/x\n/y", "cursor")
+        cs.remote_write_command("", "grok")
+    with pytest.raises(cs.CookieSyncError):
+        cs.remote_write_command("/x\n/y", "grok")
 
 
 def test_macos_platform_guards(monkeypatch):
     monkeypatch.setattr(cs, "_is_macos", lambda: False)
-    with pytest.raises(cs.CookieSyncError, match="macOS Keychain"):
-        cs.extract_cursor()
     with pytest.raises(cs.CookieSyncError, match="Chrome on the Mac"):
         cs.extract_grok()
 
@@ -122,15 +97,20 @@ def test_ingest_rejects_symlink_and_oversized_drop(tmp_path: Path, monkeypatch):
     victim = tmp_path / "victim.txt"
     victim.write_text("keep me intact")
     (drop / "grok.json").symlink_to(victim)
-    (drop / "cursor.json").write_text("x" * (cs._MAX_DROP_BYTES + 1))
+    (drop / "cursor.json").write_text("ignored legacy drop")
 
     results = cs.ingest(drop)
 
     assert "symlink" in results["grok"]
+    assert "cursor" not in results
     assert victim.read_text() == "keep me intact"
     assert not (drop / "grok.json").is_symlink()
-    assert "maximum allowed size" in results["cursor"]
-    assert not (drop / "cursor.json").exists()
+    assert (drop / "cursor.json").exists()
+
+    (drop / "grok.json").write_text("x" * (cs._MAX_DROP_BYTES + 1))
+    results = cs.ingest(drop)
+    assert "maximum allowed size" in results["grok"]
+    assert not (drop / "grok.json").exists()
 
 
 def test_run_status_handles_unknown_expiry_and_corrupt_file(tmp_path: Path, monkeypatch, capsys):
@@ -143,7 +123,7 @@ def test_run_status_handles_unknown_expiry_and_corrupt_file(tmp_path: Path, monk
     assert cs.run_sync_cookies_command(["status"]) == 0
     out = capsys.readouterr().out
     assert "grok: applied 2026-11-28T00:00:00Z from chrome, expires unknown" in out
-    assert "cursor: never synced" in out
+    assert "cursor:" not in out
 
     path.write_text("{corrupt")
     assert cs.run_sync_cookies_command(["status"]) == 1
@@ -166,7 +146,7 @@ def test_ingest_applies_via_stdin_shreds_and_records_status(tmp_path: Path, monk
             }
         )
     )
-    (drop / "cursor.json").write_text("{not json")
+    (drop / "cursor.json").write_text("{legacy")
     fake = tmp_path / "codexbar"
     out = tmp_path / "stdin.txt"
     fake.write_text(f'#!/bin/sh\necho "$@" > {tmp_path}/argv.txt\ncat > {out}\n')
@@ -175,10 +155,11 @@ def test_ingest_applies_via_stdin_shreds_and_records_status(tmp_path: Path, monk
     results = cs.ingest(drop, codexbar=str(fake))
 
     assert results["grok"] == "applied"
-    assert results["cursor"].startswith("failed")
+    assert "cursor" not in results
     assert out.read_text() == secret
     assert "SECRETVALUE" not in (tmp_path / "argv.txt").read_text()
-    assert not (drop / "grok.json").exists() and not (drop / "cursor.json").exists()
+    assert not (drop / "grok.json").exists()
+    assert (drop / "cursor.json").exists()
     status = json.loads(cs.status_path().read_text())
     assert status["grok"]["expires_at"] == "2027-01-01T00:00:00Z"
     assert "SECRETVALUE" not in cs.status_path().read_text()
@@ -192,20 +173,26 @@ def test_ingest_missing_dir_is_noop(tmp_path: Path):
 def test_push_dry_run_sends_nothing(monkeypatch, capsys):
     monkeypatch.setattr(
         cs,
-        "extract_cursor",
-        lambda: {
-            "provider": "cursor",
-            "cookie_header": "WorkosCursorSessionToken=x",
+        "extract_grok",
+        lambda profile=None: {
+            "provider": "grok",
+            "cookie_header": "sso=SECRETVALUE; sso-rw=SECRETVALUE2",
             "expires_at": "2027-01-01T00:00:00Z",
-            "source": "keychain",
+            "source": "chrome:Default",
         },
-    )
-    monkeypatch.setattr(
-        cs, "extract_grok", lambda profile=None: (_ for _ in ()).throw(cs.CookieSyncError("no session"))
     )
     monkeypatch.setattr(cs, "push_payload", lambda *a, **k: pytest.fail("must not push"))
     rc = cs.run_sync_cookies_command(["push", "--to", "h", "--dry-run"])
     captured = capsys.readouterr()
-    assert rc == 1
-    assert "cursor: extracted" in captured.out and "grok: skipped - no session" in captured.err
-    assert "WorkosCursorSessionToken" not in captured.out + captured.err
+    assert rc == 0
+    assert "grok: extracted from chrome:Default" in captured.out
+    assert "SECRETVALUE" not in captured.out + captured.err
+    assert "cursor" not in captured.out + captured.err
+
+    monkeypatch.setattr(
+        cs, "extract_grok", lambda profile=None: (_ for _ in ()).throw(cs.CookieSyncError("no session"))
+    )
+    rc_fail = cs.run_sync_cookies_command(["push", "--to", "h", "--dry-run"])
+    captured_fail = capsys.readouterr()
+    assert rc_fail == 1
+    assert "grok: skipped - no session" in captured_fail.err

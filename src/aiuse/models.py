@@ -311,7 +311,7 @@ PROVIDER_TRANSPORTS: dict[str, list[str]] = {
     "claude": ["claude"],
     "codex": ["codex"],
     "copilot": ["copilot"],
-    "cursor": ["cursor-agent", "pi"],
+    "cursor": ["cursor-agent"],
     "grok": ["grok"],
     "zai": ["pi"],
     "clinepass": ["pi"],

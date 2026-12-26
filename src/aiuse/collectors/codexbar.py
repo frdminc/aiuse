@@ -432,7 +432,7 @@ def collect_codexbar(
     snapshot and the CLI. A server that is down falls back to those. The
     token is sent only as an Authorization bearer header.
     """
-    # Apply any cursor/grok cookie a Mac pushed to this host's drop directory
+    # Apply any grok cookie a Mac pushed to this host's drop directory
     # (``aiuse sync-cookies``); a no-op unless the directory exists.
     ingest_quietly()
     reset = _CODEXBAR_HTTP.set(_codexbar_http_if_up(http_url, http_token))

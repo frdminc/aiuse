@@ -1,16 +1,15 @@
-"""Sync CodexBar web-session cookies from a Mac to a headless box.
+"""Sync CodexBar web-session cookies for Grok from a Mac to a headless box.
 
-CodexBar on Linux cannot read browser or Keychain sessions, so ``cursor`` and
-``grok`` fail there with "needs a Cookie header" / "No available fetch
-strategy".  CodexBar has no command that exports a resolved cookie, but it does
-accept one with ``codexbar config set-cookie --provider P --stdin``.
+CodexBar on Linux cannot read browser sessions, so ``grok`` fails there with
+"No available fetch strategy".  CodexBar has no command that exports a resolved
+cookie, but it does accept one with ``codexbar config set-cookie --provider P
+--stdin``.  (Cursor Keychain cookie sync was retired on 2026-12-26 along with
+``cursor-agent`` / ``pi-cursor-provider``.)
 
 Two halves, both secret-safe (cookie values are never printed, logged, put in
 argv, or left in files after ingest):
 
 ``aiuse sync-cookies push``   (Mac)
-    cursor  <- ``cursor-access-token`` from the login Keychain (written by
-               ``cursor-agent``), wrapped as ``WorkosCursorSessionToken``.
     grok    <- grok.com cookies (``sso``/``sso-rw``) from a Chrome profile.
     Each payload is piped over ssh into a drop directory on the box.
 
@@ -23,7 +22,6 @@ argv, or left in files after ingest):
 from __future__ import annotations
 
 import argparse
-import base64
 import json
 import os
 import re
@@ -36,11 +34,10 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-PROVIDERS = ("cursor", "grok")
+PROVIDERS = ("grok",)
 SCHEMA = 1
 DEFAULT_DROP_DIR = "/var/lib/aiuse-cookie-drop"
 _CHROME_ROOT = Path.home() / "Library/Application Support/Google/Chrome"
-_CURSOR_KEYCHAIN_SERVICE = "cursor-access-token"
 _HEADER_RE = re.compile(r"^[\x21-\x7e ]+$")  # printable ASCII, no CR/LF/tab
 _MAX_HEADER = 16384
 _MAX_DROP_BYTES = 65536
@@ -70,60 +67,10 @@ def status_path() -> Path:
 # --------------------------------------------------------------------------- helpers
 
 
-def _jwt_payload(token: str) -> dict[str, Any]:
-    parts = token.split(".")
-    if len(parts) < 2:
-        raise CookieSyncError("token is not a JWT")
-    seg = parts[1] + "=" * (-len(parts[1]) % 4)
-    try:
-        data = json.loads(base64.urlsafe_b64decode(seg))
-    except (ValueError, json.JSONDecodeError) as exc:
-        raise CookieSyncError("token payload is not valid JSON") from exc
-    if not isinstance(data, dict):
-        raise CookieSyncError("token payload is not an object")
-    return data
-
-
 def _iso(epoch: float | None) -> str | None:
     if epoch is None:
         return None
     return datetime.fromtimestamp(epoch, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
-
-
-def cursor_cookie_from_token(token: str, *, now: float | None = None) -> tuple[str, float]:
-    """Return ``(Cookie header, exp epoch)`` for a Cursor access-token JWT."""
-    token = token.strip()
-    claims = _jwt_payload(token)
-    sub = claims.get("sub")
-    exp = claims.get("exp")
-    if not isinstance(sub, str) or not isinstance(exp, (int, float)):
-        raise CookieSyncError("Cursor token lacks sub/exp claims")
-    user_id = [p for p in sub.split("|") if p][-1] if sub else ""
-    if not re.fullmatch(r"[A-Za-z0-9._-]+", user_id):
-        raise CookieSyncError("Cursor token has an unexpected user id")
-    if exp - (now if now is not None else time.time()) < 60:
-        raise CookieSyncError("Cursor access token is expired; open cursor-agent or Cursor on the Mac to refresh it")
-    return f"WorkosCursorSessionToken={user_id}%3A%3A{token}", float(exp)
-
-
-def extract_cursor() -> dict[str, Any]:
-    if not _is_macos():
-        raise CookieSyncError("cursor extraction needs the macOS Keychain (run this on the Mac)")
-    try:
-        proc = subprocess.run(  # noqa: S603 - fixed argv
-            ["/usr/bin/security", "find-generic-password", "-s", _CURSOR_KEYCHAIN_SERVICE, "-w"],
-            capture_output=True,
-            text=True,
-            timeout=30,
-            check=False,
-        )
-    except subprocess.TimeoutExpired as exc:
-        raise CookieSyncError("Keychain read timed out (an access prompt may be waiting on the Mac)") from exc
-    token = proc.stdout.strip()
-    if proc.returncode != 0 or not token:
-        raise CookieSyncError("no cursor-access-token in the login Keychain; run `cursor-agent login` on the Mac")
-    header, exp = cursor_cookie_from_token(token)
-    return {"provider": "cursor", "cookie_header": header, "expires_at": _iso(exp), "source": "keychain:cursor-agent"}
 
 
 def _chrome_profiles() -> list[str]:
@@ -214,10 +161,6 @@ def validate_payload(data: Any) -> dict[str, Any]:
     header = data.get("cookie_header")
     if not isinstance(header, str) or not header or len(header) > _MAX_HEADER or not _HEADER_RE.match(header):
         raise CookieSyncError("invalid cookie header")
-    if data["provider"] == "cursor" and not (
-        header.startswith("WorkosCursorSessionToken=") and len(header) > len("WorkosCursorSessionToken=")
-    ):
-        raise CookieSyncError("cursor payload is not a WorkosCursorSessionToken cookie")
     if data["provider"] == "grok" and not any(
         part.strip().startswith(("sso=", "sso-rw=")) for part in header.split(";")
     ):
@@ -232,8 +175,11 @@ def build_payloads(providers: list[str], grok_profile: str | None) -> tuple[list
     payloads: list[dict[str, Any]] = []
     errors: dict[str, str] = {}
     for provider in providers:
+        if provider not in PROVIDERS:
+            errors[provider] = "unsupported provider"
+            continue
         try:
-            body = extract_cursor() if provider == "cursor" else extract_grok(grok_profile)
+            body = extract_grok(grok_profile)
         except CookieSyncError as exc:
             errors[provider] = str(exc)
             continue
@@ -461,7 +407,7 @@ def run_status(_args: argparse.Namespace) -> int:
 def run_sync_cookies_command(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(
         prog="aiuse sync-cookies",
-        description="Copy CodexBar web-session cookies (cursor, grok) from a Mac to a headless box.",
+        description="Copy CodexBar web-session cookies (grok) from a Mac to a headless box.",
     )
     sub = parser.add_subparsers(dest="action", required=True)
     push = sub.add_parser("push", help="(Mac) extract cookies and send them to the box over ssh")

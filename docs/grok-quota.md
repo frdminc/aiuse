@@ -16,6 +16,13 @@ Extra Usage Credits are invisible to it. The native `grok_billing` collector
 supplements grok rows with that wallet instead of forking a second provider
 identity.
 
+**Unified SuperGrok Heavy weekly pool (verified 2026-12-26):** Live checks
+confirmed that SuperGrok Heavy shares a single unified 100% weekly pool (and
+shared Extra Usage Credits wallet) across GrokBot, Cursor, GrokBuild, Bugbot,
+and GrokChat with identical weekly reset times. Subscribers on SuperGrok Heavy
+should track native `grok` (and disable duplicate `cursor` rows if retiring
+Cursor CLI / `pi-cursor-provider`).
+
 ## Source: the local `grok` CLI's billing endpoint
 
 The collector reads the bearer token the Grok Build TUI (`grok`, the same CLI
