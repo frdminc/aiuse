@@ -24,6 +24,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from collections.abc import Iterable, Mapping
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
@@ -191,10 +192,42 @@ def _gating_pool_ids(provider: str, family: str | None, pool_id: str, rest: list
     return list(dict.fromkeys(gating))
 
 
+def _has_control_chars(value: str) -> bool:
+    return any(ord(c) < 32 or ord(c) == 127 for c in value)
+
+
+def _clean_text(value: object) -> str:
+    raw = value if isinstance(value, str) else str(value)
+    replaced = "".join(" " if ord(c) < 32 or ord(c) == 127 else c for c in raw)
+    return " ".join(replaced.split())
+
+
+def _safe_iterable(value: object) -> Iterable[object] | None:
+    if value is None or isinstance(value, (str, bytes, bytearray, memoryview, Mapping)):
+        return None
+    if not isinstance(value, Iterable):
+        return None
+    return value
+
+
+def _unpack_target(entry: object) -> tuple[str, object] | None:
+    if not isinstance(entry, (tuple, list)) or len(entry) != 2 or not isinstance(entry[0], str):
+        return None
+    return entry[0], entry[1]
+
+
 def resolve_route(route: str, *, name: str | None = None) -> Resolution:
     """Map one route string to the pool it nominally spends, or say why not."""
-    label = name or route
-    text = (route or "").strip()
+    return _resolve_route_obj(route, name=name)
+
+
+def _resolve_route_obj(route: object, *, name: object = None) -> Resolution:
+    label = name if isinstance(name, str) and name else (route if isinstance(route, str) else "<invalid>")
+    if not isinstance(route, str):
+        return Resolution(label, None, False, reason="invalid route")
+    if _has_control_chars(route):
+        return Resolution(label, route, False, reason="route contains control characters")
+    text = route.strip()
     segments = [s for s in text.split("/") if s.strip()]
     if not segments:
         return Resolution(label, route, False, reason="empty route")
@@ -277,20 +310,31 @@ def resolve_route(route: str, *, name: str | None = None) -> Resolution:
     )
 
 
-def resolve_all(targets: list[tuple[str, str | None]]) -> list[Resolution]:
+def resolve_all(targets: Iterable[tuple[str, str | None]]) -> list[Resolution]:
+    items = _safe_iterable(targets)
+    if items is None:
+        return []
     out: list[Resolution] = []
-    for name, route in targets:
+    for entry in items:
+        pair = _unpack_target(entry)
+        if pair is None:
+            out.append(Resolution("<invalid>", None, False, reason="invalid target entry"))
+            continue
+        name, route = pair
         if route is None:
             out.append(Resolution(name, None, False, reason="no route configured"))
         else:
-            out.append(resolve_route(route, name=name))
+            out.append(_resolve_route_obj(route, name=name))
     return out
 
 
-def shared_pools(results: list[Resolution]) -> dict[str, list[str]]:
+def shared_pools(results: Iterable[Resolution]) -> dict[str, list[str]]:
+    items = _safe_iterable(results)
+    if items is None:
+        return {}
     by_pool: dict[str, list[str]] = {}
-    for res in results:
-        if not res.resolved:
+    for res in items:
+        if not isinstance(res, Resolution) or not res.resolved:
             continue
         pools = res.gating_pool_ids or ([res.pool_id] if res.pool_id else [])
         for pool in dict.fromkeys(pools):
@@ -298,71 +342,98 @@ def shared_pools(results: list[Resolution]) -> dict[str, list[str]]:
     return {pool: names for pool, names in by_pool.items() if len(names) > 1}
 
 
-def _seat_route(config: dict[str, Any], seat: str) -> str | None:
+def _seat_route_obj(config: object, seat: object) -> str | None:
+    if not isinstance(config, Mapping) or not isinstance(seat, str) or not seat:
+        return None
     seats = config.get("seats")
-    value = seats.get(seat) if isinstance(seats, dict) else None
-    if isinstance(value, dict):
+    value = seats.get(seat) if isinstance(seats, Mapping) else None
+    if isinstance(value, Mapping):
         value = value.get("route")
-    return value.strip() if isinstance(value, str) and value.strip() else None
+    if not isinstance(value, str) or _has_control_chars(value):
+        return None
+    return value.strip() or None
+
+
+def _seat_route(config: Mapping[str, Any], seat: str) -> str | None:
+    return _seat_route_obj(config, seat)
+
+
+def _emit_config_error(message: str, *, as_json: bool) -> int:
+    err = _clean_text(message)
+    print(f"aiuse pool-of: {err}", file=sys.stderr)
+    if as_json:
+        print(
+            json.dumps(
+                {"ok": False, "error": err, "results": [], "shared_pools": {}},
+                indent=1,
+                sort_keys=True,
+                allow_nan=False,
+            )
+        )
+    return 2
 
 
 def run_pool_of(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(
-        prog="aiuse pool-of",
-        description="Print the pool id each route (or configured seat) spends. Exit 2 when one cannot be resolved.",
-    )
-    parser.add_argument("routes", nargs="*", metavar="ROUTE", help="harness route, e.g. claude/claude-opus-5-5")
-    parser.add_argument(
-        "--seat", action="append", default=[], metavar="NAME", help="a [seats] entry from the config (repeatable)"
-    )
-    parser.add_argument("--distinct", action="store_true", help="exit 1 if two targets resolve to the same pool")
-    parser.add_argument("--json", action="store_true", help="machine-readable payload")
-    parser.add_argument("-c", "--config", default=None, help="config file (only read for --seat)")
-    args = parser.parse_args(argv)
+    try:
+        parser = argparse.ArgumentParser(
+            prog="aiuse pool-of",
+            description="Print the pool id each route (or configured seat) spends. Exit 2 when one cannot be resolved.",
+        )
+        parser.add_argument("routes", nargs="*", metavar="ROUTE", help="harness route, e.g. claude/claude-opus-5-5")
+        parser.add_argument(
+            "--seat",
+            action="append",
+            default=[],
+            metavar="NAME",
+            help="a [seats] entry from the config (repeatable)",
+        )
+        parser.add_argument("--distinct", action="store_true", help="exit 1 if two targets resolve to the same pool")
+        parser.add_argument("--json", action="store_true", help="machine-readable payload")
+        parser.add_argument("-c", "--config", default=None, help="config file (only read for --seat)")
+        args = parser.parse_args(argv)
 
-    targets: list[tuple[str, str | None]] = [(route, route) for route in args.routes]
-    if args.seat:
-        from aiuse.config import load_config
+        if args.config is not None and "\x00" in args.config:
+            return _emit_config_error("cannot load config: config path contains NUL byte", as_json=args.json)
 
-        try:
-            config = load_config(args.config)
-        except SystemExit as exc:  # missing/ambiguous config: a finding, not a crash
-            err = f"cannot load config: {exc}"
-            print(f"aiuse pool-of: {err}", file=sys.stderr)
-            if args.json:
-                print(
-                    json.dumps(
-                        {"ok": False, "error": err, "results": [], "shared_pools": {}},
-                        indent=1,
-                        sort_keys=True,
-                    )
-                )
-            return 2
-        targets += [(f"seat:{seat}", _seat_route(config, seat)) for seat in args.seat]
-    if not targets:
-        parser.error("give at least one ROUTE or --seat NAME")
-    if args.distinct and len(targets) < 2:
-        parser.error("--distinct needs at least two targets")
+        targets: list[tuple[str, str | None]] = [(route, route) for route in args.routes]
+        if args.seat:
+            from aiuse.config import load_config
 
-    results = resolve_all(targets)
-    shared = shared_pools(results) if args.distinct else {}
-    unresolved = [r for r in results if not r.resolved]
-    code = 2 if unresolved else 1 if shared else 0
+            try:
+                config = load_config(args.config)
+            except (SystemExit, OSError, ValueError, TypeError, RuntimeError, RecursionError) as exc:
+                # missing/ambiguous/unreadable config: a finding, not a crash
+                return _emit_config_error(f"cannot load config: {exc}", as_json=args.json)
+            targets += [(f"seat:{seat}", _seat_route(config, seat)) for seat in args.seat]
+        if not targets:
+            parser.error("give at least one ROUTE or --seat NAME")
+        if args.distinct and len(targets) < 2:
+            parser.error("--distinct needs at least two targets")
 
-    if args.json:
-        payload = {
-            "ok": code == 0,
-            "results": [asdict(r) for r in results],
-            "shared_pools": shared,
-        }
-        print(json.dumps(payload, indent=1, sort_keys=True))
+        results = resolve_all(targets)
+        shared = shared_pools(results) if args.distinct else {}
+        unresolved = [r for r in results if not r.resolved]
+        code = 2 if unresolved else 1 if shared else 0
+
+        if args.json:
+            payload = {
+                "ok": code == 0,
+                "results": [asdict(r) for r in results],
+                "shared_pools": shared,
+            }
+            print(json.dumps(payload, indent=1, sort_keys=True, allow_nan=False))
+            return code
+        for res in results:
+            name_text = _clean_text(res.name)
+            route_text = _clean_text(res.route) if res.route is not None else ""
+            detail = f" ({route_text})" if route_text and res.name != res.route else ""
+            if res.resolved:
+                print(f"{name_text}{detail} -> {_clean_text(res.pool_id)}")
+            else:
+                print(f"{name_text}{detail} -> UNRESOLVED: {_clean_text(res.reason)}")
+        for pool, names in shared.items():
+            clean_names = ", ".join(_clean_text(name) for name in names)
+            print(f"aiuse pool-of: SHARED POOL {_clean_text(pool)}: {clean_names}", file=sys.stderr)
         return code
-    for res in results:
-        detail = f" ({res.route})" if res.route and res.name != res.route else ""
-        if res.resolved:
-            print(f"{res.name}{detail} -> {res.pool_id}")
-        else:
-            print(f"{res.name}{detail} -> UNRESOLVED: {res.reason}")
-    for pool, names in shared.items():
-        print(f"aiuse pool-of: SHARED POOL {pool}: {', '.join(names)}", file=sys.stderr)
-    return code
+    except KeyboardInterrupt:
+        return 130
