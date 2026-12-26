@@ -10,7 +10,12 @@ things that lift a gate, and ingestion is idempotent.
 from __future__ import annotations
 
 import json
-from datetime import timedelta
+import os
+import stat
+import tempfile
+from datetime import datetime, timedelta, timezone
+
+import pytest
 
 from aiuse import rate_gates
 from aiuse.models import utcnow
@@ -455,3 +460,209 @@ def test_agy_cli_burst_lockout_is_per_transport_without_emptying_pool(tmp_path):
     assert pools and all(p["usable_now"] is True for p in pools)
     assert all(p["transport_status"]["cli"]["usable"] is False for p in pools)
     assert all(p["transport_status"]["acp"]["usable"] is True for p in pools)
+
+
+# --- Hardening: atomic writes, overflow, shape guards, KeyboardInterrupt -----
+
+
+def test_load_store_recursion_error_returns_empty(tmp_path, monkeypatch):
+    path = tmp_path / "gates.json"
+    path.write_text("{}", encoding="utf-8")
+
+    def _raise_recursion(_raw: str):
+        raise RecursionError("too deeply nested")
+
+    monkeypatch.setattr(rate_gates.json, "loads", _raise_recursion)
+    assert rate_gates.load_store(path) == {"schema_version": 1, "gates": {}}
+
+
+def test_load_store_invalid_utf8_returns_empty(tmp_path):
+    path = tmp_path / "gates.json"
+    path.write_bytes(b"\xff\xfe\x00")
+    assert rate_gates.load_store(path) == {"schema_version": 1, "gates": {}}
+
+
+def test_write_store_mode_0600_atomic_and_ascii(tmp_path):
+    path = tmp_path / "nested" / "gates.json"
+    store = {
+        "schema_version": 1,
+        "gates": {"omp": {"cleared_through": None, "evidence": [{"note": "quota hit — retry"}]}},
+    }
+    assert rate_gates._write_store(store, path) is True
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    assert stat.S_IMODE(path.parent.stat().st_mode) == 0o700
+    assert "\\u2014" in path.read_text(encoding="ascii")
+    assert json.loads(path.read_text(encoding="utf-8")) == store
+    assert list(path.parent.iterdir()) == [path]
+
+
+@pytest.mark.parametrize("fail_step", ["fchmod", "fdopen", "replace"])
+def test_write_store_cleans_up_temp_file_and_fd_on_failure(tmp_path, monkeypatch, fail_step):
+    path = tmp_path / "gates.json"
+    created_fds: list[int] = []
+    closed_fds: list[int] = []
+    real_mkstemp = tempfile.mkstemp
+    real_close = os.close
+
+    def _track_mkstemp(*args, **kwargs):
+        fd, name = real_mkstemp(*args, **kwargs)
+        created_fds.append(fd)
+        return fd, name
+
+    def _track_close(fd: int) -> None:
+        closed_fds.append(fd)
+        real_close(fd)
+
+    def _fail(*args, **kwargs):
+        raise OSError(f"{fail_step} boom")
+
+    monkeypatch.setattr(tempfile, "mkstemp", _track_mkstemp)
+    monkeypatch.setattr(os, "close", _track_close)
+    monkeypatch.setattr(os, fail_step, _fail)
+
+    assert rate_gates._write_store({"schema_version": 1, "gates": {}}, path) is False
+    assert len(created_fds) == 1
+    if fail_step in ("fchmod", "fdopen"):
+        assert created_fds[0] in closed_fds
+    with pytest.raises(OSError):
+        os.fstat(created_fds[0])
+    assert not path.exists()
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_naive_now_accepted_across_gate_functions(tmp_path):
+    path = tmp_path / "gates.json"
+    naive_now = utcnow().replace(tzinfo=None)
+    assert (
+        rate_gates.record_evidence(
+            "omp",
+            resets_at=naive_now + timedelta(hours=2),
+            observed_at=naive_now,
+            source="omp-429-anthropic",
+            event_id="naive-1",
+            now=naive_now,
+            path=path,
+        )
+        is True
+    )
+    active = rate_gates.active_gate("omp", now=naive_now, path=path)
+    assert active is not None and active["event_id"] == "naive-1"
+    status = rate_gates.gate_status(now=naive_now, path=path)
+    assert status["evaluated_at"].endswith("+00:00")
+    assert status["gates"]["omp"]["gated"] is True
+    assert rate_gates.clear_gate("omp", now=naive_now + timedelta(minutes=1), path=path) is True
+    assert rate_gates.active_gate("omp", now=naive_now + timedelta(minutes=1), path=path) is None
+
+
+def test_datetime_overflow_guards_in_record_and_active(tmp_path):
+    path = tmp_path / "gates.json"
+    now = utcnow()
+    for bad_reset in (datetime.max, datetime.max.replace(tzinfo=timezone.utc)):
+        assert (
+            rate_gates.record_evidence(
+                "omp",
+                resets_at=bad_reset,
+                observed_at=now,
+                source="omp-429-anthropic",
+                event_id="overflow-reset",
+                now=now,
+                path=path,
+            )
+            is False
+        )
+    for bad_now in (datetime.min, datetime.min.replace(tzinfo=timezone.utc)):
+        assert (
+            rate_gates.record_evidence(
+                "omp",
+                resets_at=now + timedelta(hours=1),
+                observed_at=now,
+                source="omp-429-anthropic",
+                event_id="overflow-now",
+                now=bad_now,
+                path=path,
+            )
+            is False
+        )
+    valid_entry = {
+        "event_id": "valid-after-overflow",
+        "source": "omp-429-anthropic",
+        "observed_at": now.isoformat(),
+        "resets_at": (now + timedelta(hours=2)).isoformat(),
+        "note": "ok",
+    }
+    overflow_entry = {
+        "event_id": "max-reset",
+        "source": "omp-429-anthropic",
+        "observed_at": now.isoformat(),
+        "resets_at": datetime.max.replace(tzinfo=timezone.utc).isoformat(),
+        "note": "overflow",
+    }
+    path.write_text(
+        json.dumps({"schema_version": 1, "gates": {"omp": {"cleared_through": None, "evidence": [overflow_entry]}}}),
+        encoding="utf-8",
+    )
+    assert rate_gates.active_gate("omp", now=now, path=path) is None
+
+    path.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "gates": {"omp": {"cleared_through": None, "evidence": [overflow_entry, valid_entry]}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    active = rate_gates.active_gate("omp", now=now, path=path)
+    assert active is not None and active["event_id"] == "valid-after-overflow"
+
+
+@pytest.mark.parametrize("bad_gate", ["corrupt", 123, [], None])
+def test_record_evidence_repairs_non_dict_provider_gate(tmp_path, bad_gate):
+    path = tmp_path / "gates.json"
+    path.write_text(json.dumps({"schema_version": 1, "gates": {"omp": bad_gate}}), encoding="utf-8")
+    now = utcnow()
+    assert (
+        rate_gates.record_evidence(
+            "omp",
+            resets_at=now + timedelta(hours=2),
+            observed_at=now,
+            source="omp-429-anthropic",
+            event_id="repair-1",
+            now=now,
+            path=path,
+        )
+        is True
+    )
+    store = rate_gates.load_store(path)
+    assert isinstance(store["gates"]["omp"], dict)
+    assert store["gates"]["omp"]["cleared_through"] is None
+    active = rate_gates.active_gate("omp", now=now, path=path)
+    assert active is not None and active["event_id"] == "repair-1"
+
+
+@pytest.mark.parametrize("bad_evidence", [123, "abc", {}])
+def test_active_gate_returns_none_for_non_list_evidence(tmp_path, bad_evidence):
+    path = tmp_path / "gates.json"
+    path.write_text(
+        json.dumps({"schema_version": 1, "gates": {"omp": {"cleared_through": None, "evidence": bad_evidence}}}),
+        encoding="utf-8",
+    )
+    assert rate_gates.active_gate("omp", path=path) is None
+
+
+def test_gate_status_skips_non_string_provider_keys(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        rate_gates,
+        "load_store",
+        lambda _path=None: {"schema_version": 1, "gates": {123: {"evidence": []}, "omp": {"evidence": []}}},
+    )
+    status = rate_gates.gate_status(path=tmp_path / "gates.json")
+    assert list(status["gates"]) == ["omp"]
+
+
+def test_run_gate_command_returns_130_on_keyboard_interrupt(monkeypatch):
+    def _interrupt():
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(rate_gates, "ingest_omp_log_evidence", _interrupt)
+    assert rate_gates.run_gate_command(["status"]) == 130
