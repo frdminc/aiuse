@@ -27,9 +27,11 @@ weekly window. No active subscription omits ``subs_usage``; the row stays spend-
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import shutil
+import stat
 import subprocess
 import threading
 import time
@@ -37,7 +39,7 @@ from collections.abc import Mapping
 from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote, urlencode
+from urllib.parse import quote, urlencode, urlsplit
 
 import requests
 
@@ -105,17 +107,282 @@ _subs_cache_lock = threading.Lock()
 # is a fresh key response and is reused for five minutes.
 _subs_cache: dict[str, Any] = {"at": 0.0, "payload": None}
 
+_O_NOFOLLOW: int = int(getattr(os, "O_NOFOLLOW", 0))
+_O_NONBLOCK: int = int(getattr(os, "O_NONBLOCK", 0))
+_O_CLOEXEC: int = int(getattr(os, "O_CLOEXEC", 0))
+_MAX_AUTH_BYTES = 1_048_576
+_MAX_KEYCHAIN_BYTES = 65_536
+_DEFAULT_TIMEOUT = 45.0
+_TEAM_ID_BAD_CHARS = frozenset("/?#&@")
+
+
+def _has_ctrl(value: str) -> bool:
+    return any(ord(ch) < 0x20 or 0x7F <= ord(ch) <= 0x9F for ch in value)
+
+
+def _sanitize_text(value: object, *, limit: int = 300) -> str:
+    cleaned = "".join(" " if (ord(ch) < 0x20 or 0x7F <= ord(ch) <= 0x9F) else ch for ch in str(value))
+    collapsed = " ".join(cleaned.split())
+    if limit <= 0:
+        return ""
+    if len(collapsed) > limit:
+        return collapsed[: limit - 1] + "…"
+    return collapsed
+
+
+def _finite_float(raw: object) -> float | None:
+    if isinstance(raw, bool) or raw is None:
+        return None
+    if isinstance(raw, (int, float)):
+        try:
+            val = float(raw)
+        except (ValueError, OverflowError):
+            return None
+    elif isinstance(raw, str):
+        try:
+            val = float(raw.strip())
+        except ValueError:
+            return None
+    else:
+        return None
+    if not math.isfinite(val):
+        return None
+    return 0.0 if val == 0.0 else val
+
+
+def _finite_number(raw: object) -> float | None:
+    if isinstance(raw, str):
+        return None
+    return _finite_float(raw)
+
+
+def _finite_int(raw: object) -> int | None:
+    if isinstance(raw, bool) or raw is None:
+        return None
+    if isinstance(raw, int):
+        try:
+            if not math.isfinite(float(raw)):
+                return None
+        except OverflowError:
+            return None
+        return raw
+    if isinstance(raw, float):
+        if not math.isfinite(raw):
+            return None
+        try:
+            return int(raw)
+        except (ValueError, OverflowError):
+            return None
+    return None
+
+
+def _safe_timeout(timeout: object) -> float:
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
+        return _DEFAULT_TIMEOUT
+    try:
+        value = float(timeout)
+    except (ValueError, OverflowError):
+        return _DEFAULT_TIMEOUT
+    if not math.isfinite(value) or value <= 0:
+        return _DEFAULT_TIMEOUT
+    return value
+
+
+def _unique_json_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    obj: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError(f"Duplicate JSON key: {key!r}")
+        obj[key] = value
+    return obj
+
+
+def _reject_nonfinite(token: str) -> Any:
+    raise ValueError(f"Non-finite JSON constant: {token!r}")
+
+
+def _parse_finite_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError(f"Non-finite JSON float: {token!r}")
+    return value
+
+
+def _strict_json_loads(text: str) -> Any:
+    try:
+        return json.loads(
+            text,
+            object_pairs_hook=_unique_json_pairs,
+            parse_constant=_reject_nonfinite,
+            parse_float=_parse_finite_float,
+        )
+    except (ValueError, RecursionError) as exc:
+        raise ValueError(f"Invalid JSON: {exc}") from exc
+
+
+_MAX_JSON_DEPTH = 200
+
+
+def _validate_json_tree(value: object) -> None:
+    stack: list[tuple[object, int]] = [(value, 0)]
+    while stack:
+        current, depth = stack.pop()
+        if depth > _MAX_JSON_DEPTH:
+            raise ValueError("JSON nesting depth exceeded")
+        if isinstance(current, float):
+            if not math.isfinite(current):
+                raise ValueError("Non-finite float in JSON payload")
+        elif isinstance(current, dict):
+            for key, child in current.items():
+                if not isinstance(key, str):
+                    raise ValueError("Non-string key in JSON object")
+                stack.append((child, depth + 1))
+        elif isinstance(current, (list, tuple)):
+            for child in current:
+                stack.append((child, depth + 1))
+
+
+def _decode_response_json(response: Any) -> Any:
+    raw_text = getattr(response, "text", None)
+    if isinstance(raw_text, str):
+        return _strict_json_loads(raw_text)
+    payload = response.json()
+    _validate_json_tree(payload)
+    return payload
+
+
+def _read_regular_file_utf8(path: Path, *, max_bytes: int = _MAX_AUTH_BYTES) -> str:
+    raw_path = os.fspath(path)
+    if not raw_path or _has_ctrl(raw_path):
+        raise ValueError("Invalid file path")
+    flags = os.O_RDONLY | _O_NOFOLLOW | _O_NONBLOCK | _O_CLOEXEC
+    fd = os.open(raw_path, flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError("Path is not a regular file")
+        if st.st_size > max_bytes:
+            raise ValueError("File exceeds maximum allowed size")
+        chunks: list[bytes] = []
+        total = 0
+        limit = max_bytes + 1
+        while total < limit:
+            chunk = os.read(fd, min(65_536, limit - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+            if total > max_bytes:
+                raise ValueError("File exceeds maximum allowed size")
+    finally:
+        os.close(fd)
+    return b"".join(chunks).decode("utf-8")
+
+
+def _scrub_secrets(text: str, *secrets: str | None) -> str:
+    result = text
+    unique = sorted(
+        {s.strip() for s in secrets if isinstance(s, str) and s.strip()},
+        key=len,
+        reverse=True,
+    )
+    for secret in unique:
+        if len(secret) >= 6:
+            result = result.replace(secret, "[REDACTED]")
+        elif result.strip() == secret:
+            result = "[REDACTED]"
+    return result
+
+
+def _safe_display_url(url: str, *secrets: str | None) -> str:
+    display = url
+    try:
+        parsed = urlsplit(url)
+        if parsed.query or parsed.fragment:
+            display = parsed._replace(query="", fragment="").geturl()
+    except ValueError:
+        display = url
+    return _sanitize_text(_scrub_secrets(display, *secrets), limit=600)
+
+
+def _clean_header_secret(value: object) -> str | None:
+    if not isinstance(value, str):
+        return None
+    if _has_ctrl(value):
+        return None
+    cleaned = value.strip()
+    return cleaned or None
+
+
+def _clean_override_url(url: str) -> str:
+    if not isinstance(url, str):
+        raise CollectorError("Muse API: invalid AIUSE_MUSE_API_URL")
+    if not url:
+        raise CollectorError("Muse API: empty AIUSE_MUSE_API_URL")
+    if _has_ctrl(url) or any(ch.isspace() for ch in url):
+        raise CollectorError("Muse API: AIUSE_MUSE_API_URL must not contain whitespace or control characters")
+    try:
+        parsed = urlsplit(url)
+        _ = parsed.port
+    except ValueError as exc:
+        raise CollectorError("Muse API: malformed AIUSE_MUSE_API_URL") from exc
+    if parsed.scheme.lower() != "https":
+        raise CollectorError("Muse API: AIUSE_MUSE_API_URL must use https://")
+    if not parsed.hostname:
+        raise CollectorError("Muse API: AIUSE_MUSE_API_URL must include a hostname")
+    if parsed.username is not None or parsed.password is not None:
+        raise CollectorError("Muse API: AIUSE_MUSE_API_URL must not contain embedded credentials")
+    return url
+
+
+def _clean_team_id(team_id: object) -> str | None:
+    if not isinstance(team_id, str):
+        return None
+    if _has_ctrl(team_id):
+        return None
+    cleaned = team_id.strip()
+    if not cleaned or any(ch.isspace() or ch in _TEAM_ID_BAD_CHARS for ch in cleaned):
+        return None
+    return cleaned
+
+
+def _expand_user_path(raw: str, env: Mapping[str, str]) -> Path | None:
+    if raw == "~":
+        return None
+    if raw.startswith("~/"):
+        home_raw = env.get("HOME")
+        if not isinstance(home_raw, str) or _has_ctrl(home_raw):
+            return None
+        home = home_raw.strip()
+        if not home:
+            return None
+        return Path(home) / raw[2:]
+    if raw.startswith("~"):
+        return None
+    return Path(raw)
+
+
+def _safe_resolve_manifest_path(env: Mapping[str, str]) -> str | None:
+    try:
+        manifest = str(resolve_manifest_path(env))
+    except (OSError, RuntimeError, ValueError):
+        return None
+    if not manifest or _has_ctrl(manifest):
+        return None
+    return manifest
+
 
 def collect_muse(
     *,
-    timeout: float = 45.0,
+    timeout: float = _DEFAULT_TIMEOUT,
     environ: Mapping[str, str] | None = None,
 ) -> list[AccountUsage]:
     """Return the native Muse source via Bearer or cookie, with mutual failover."""
+    safe_timeout = _safe_timeout(timeout)
     env = os.environ if environ is None else environ
     allow_local = environ is None
-    key, account = _resolve_key_and_account(env, timeout, allow_local=allow_local)
-    cookie = _resolve_cookie(env, timeout, allow_secretspec=allow_local)
+    key, account = _resolve_key_and_account(env, safe_timeout, allow_local=allow_local)
+    cookie = _resolve_cookie(env, safe_timeout, allow_secretspec=allow_local)
 
     if not key and not cookie:
         return []
@@ -125,15 +392,15 @@ def collect_muse(
     # Try Bearer first (stable, no JS scrape)
     if key:
         try:
-            accounts = _collect_via_api_key(key, env, timeout, account=account)
+            accounts = _collect_via_api_key(key, env, safe_timeout, account=account)
             if accounts:
                 # Soft inventory (key OK, no billing JSON) yields to cookie when present.
                 if cookie and _is_soft_inventory_row(accounts[0]):
                     soft_from_key = accounts
                 else:
-                    return _merge_subscription_windows(accounts, timeout, allow_local=allow_local, env=env)
+                    return _merge_subscription_windows(accounts, safe_timeout, allow_local=allow_local, env=env)
         except CollectorError as exc:
-            msg = str(exc)
+            msg = _sanitize_text(_scrub_secrets(str(exc), key, cookie), limit=600)
             errors.append(msg)
             # If cookie absent, surface the Bearer error appropriately
             if not cookie:
@@ -149,18 +416,20 @@ def collect_muse(
                             notes=[msg],
                         )
                     ]
-                raise
+                raise CollectorError(msg) from exc
 
     if cookie:
         try:
-            return _merge_subscription_windows(
-                _collect_via_cookie(cookie, env, timeout, account=account),
-                timeout,
-                allow_local=allow_local,
-                env=env,
-            )
+            cookie_accounts = _collect_via_cookie(cookie, env, safe_timeout, account=account)
+            if cookie_accounts:
+                return _merge_subscription_windows(
+                    cookie_accounts,
+                    safe_timeout,
+                    allow_local=allow_local,
+                    env=env,
+                )
         except CollectorError as exc:
-            msg = str(exc)
+            msg = _sanitize_text(_scrub_secrets(str(exc), key, cookie), limit=600)
             errors.append(msg)
             if soft_from_key is not None:
                 # Prefer visible key-authenticated inventory over a cookie scrape failure.
@@ -169,10 +438,12 @@ def collect_muse(
                     *row.notes,
                     f"Cookie balance unavailable: {msg}",
                 ]
-                return _merge_subscription_windows(soft_from_key, timeout, allow_local=allow_local, env=env)
+                return _merge_subscription_windows(soft_from_key, safe_timeout, allow_local=allow_local, env=env)
             if key:
                 # Both failed
-                raise CollectorError("; ".join(errors)) from exc
+                raise CollectorError(
+                    _sanitize_text(_scrub_secrets("; ".join(errors), key, cookie), limit=1200)
+                ) from exc
             # No key, only cookie failed
             if "401" in msg or "403" in msg or "team_id" in msg.lower() or "fb_dtsg" in msg.lower():
                 return [
@@ -185,14 +456,14 @@ def collect_muse(
                         notes=[msg],
                     )
                 ]
-            raise
+            raise CollectorError(msg) from exc
 
     if soft_from_key is not None:
-        return _merge_subscription_windows(soft_from_key, timeout, allow_local=allow_local)
+        return _merge_subscription_windows(soft_from_key, safe_timeout, allow_local=allow_local, env=env)
 
     # One transport was tried and failed with non-401 without fallback
     if errors:
-        raise CollectorError(errors[-1])
+        raise CollectorError(_sanitize_text(_scrub_secrets(errors[-1], key, cookie), limit=600))
     return []
 
 
@@ -213,16 +484,22 @@ def _collect_via_api_key(
     *,
     account: str | None = None,
 ) -> list[AccountUsage]:
-    override_url = str(env.get(_URL_ENV) or "").strip()
-    if override_url:
-        data = _fetch_json(override_url, key, timeout)
-        return _account_from_payload(data, override_url, account=account)
+    safe_timeout = _safe_timeout(timeout)
+    raw_override = env.get(_URL_ENV)
+    if raw_override is not None:
+        if not isinstance(raw_override, str):
+            raise CollectorError("Muse API: invalid AIUSE_MUSE_API_URL")
+        if raw_override.strip() or _has_ctrl(raw_override):
+            override_url = _clean_override_url(raw_override)
+            data = _fetch_json(override_url, key, safe_timeout)
+            safe_override_url = _safe_display_url(override_url, key)
+            return _account_from_payload(data, safe_override_url, account=account)
     last_error: CollectorError | None = None
     saw_only_404 = True
     for path in _CANDIDATE_PATHS:
         url = _API_BASE + path
         try:
-            data = _fetch_json(url, key, timeout)
+            data = _fetch_json(url, key, safe_timeout)
         except CollectorError as exc:
             if "401" in str(exc) or "403" in str(exc):
                 raise
@@ -231,12 +508,12 @@ def _collect_via_api_key(
                 saw_only_404 = False
             continue
         try:
-            return _account_from_payload(data, url, account=account)
+            return _account_from_payload(data, _safe_display_url(url, key), account=account)
         except CollectorError as exc:
             last_error = exc
             saw_only_404 = False
             continue
-    if saw_only_404 and _api_key_validates(key, timeout):
+    if saw_only_404 and _api_key_validates(key, safe_timeout):
         return [_soft_inventory_account(account=account)]
     if last_error is not None:
         raise last_error
@@ -245,12 +522,16 @@ def _collect_via_api_key(
 
 def _api_key_validates(key: str, timeout: float) -> bool:
     """True when /models accepts the Bearer key (billing may still be unavailable)."""
+    clean_key = _clean_header_secret(key)
+    if clean_key is None:
+        return False
+    req_timeout = _safe_timeout(timeout)
     try:
         response = requests.get(
             _MODELS_URL,
-            timeout=timeout,
+            timeout=req_timeout,
             headers={
-                "Authorization": f"Bearer {key}",
+                "Authorization": f"Bearer {clean_key}",
                 "User-Agent": _USER_AGENT,
                 "Accept": "application/json",
                 "x-api-version": "1.0.0",
@@ -300,13 +581,23 @@ def _collect_via_legacy_cookie(
     *,
     account: str | None = None,
 ) -> list[AccountUsage]:
+    safe_timeout = _safe_timeout(timeout)
     # Prefer explicit team_id (env / operator URL). Bare /usage without team_id redirects to auth.
-    team_id = str(env.get(_TEAM_ENV) or "").strip()
-    html = _fetch_dev_session_html(cookie, timeout, team_id=team_id or None)
+    raw_team = env.get(_TEAM_ENV)
+    team_id = ""
+    if raw_team is not None:
+        if not isinstance(raw_team, str):
+            raise CollectorError("Muse cookie: invalid AIUSE_MUSE_TEAM_ID")
+        if raw_team.strip() or _has_ctrl(raw_team):
+            clean_team = _clean_team_id(raw_team)
+            if clean_team is None:
+                raise CollectorError("Muse cookie: invalid AIUSE_MUSE_TEAM_ID")
+            team_id = clean_team
+    html = _fetch_dev_session_html(cookie, safe_timeout, team_id=team_id or None)
     if not team_id:
-        team_id = _extract_team_id(html) or ""
-    lsd = _extract_lsd(html)
-    dtsg = _extract_dtsg(html)
+        team_id = _clean_team_id(_extract_team_id(html)) or ""
+    lsd = _clean_header_secret(_extract_lsd(html))
+    dtsg = _clean_header_secret(_extract_dtsg(html))
     if not team_id:
         raise CollectorError(
             "Muse cookie: team_id not found in dev.meta.ai HTML; set AIUSE_MUSE_TEAM_ID "
@@ -325,7 +616,7 @@ def _collect_via_legacy_cookie(
         lsd or "",
         dtsg,
         team_id,
-        timeout,
+        safe_timeout,
         doc_id=_BILLING_DOC_ID,
         friendly=_BILLING_FRIENDLY,
         variables={"team_id": team_id},
@@ -338,7 +629,7 @@ def _collect_via_legacy_cookie(
             lsd or "",
             dtsg,
             team_id,
-            timeout,
+            safe_timeout,
             doc_id=_SPEND_DOC_ID,
             friendly=_SPEND_FRIENDLY,
             variables={
@@ -365,8 +656,11 @@ def _collect_via_legacy_cookie(
 
 
 def _portal_headers(cookie: str) -> dict[str, str]:
+    clean_cookie = _clean_header_secret(cookie)
+    if clean_cookie is None:
+        raise CollectorError("Muse cookie: invalid cookie header")
     return {
-        "Cookie": cookie,
+        "Cookie": clean_cookie,
         "User-Agent": _USER_AGENT,
         "Accept": "application/json",
         "Referer": f"{_PORTAL_ORIGIN}/",
@@ -380,13 +674,15 @@ def _portal_get(cookie: str, path: str, timeout: float, *, missing_ok: bool = Fa
     body means this deployment has no portal (legacy Relay scrape may apply),
     unless ``missing_ok`` treats 404 as an absent optional route.
     """
+    headers = _portal_headers(cookie)
     url = f"{_PORTAL_ORIGIN}{path}"
+    req_timeout = _safe_timeout(timeout)
     try:
         resp = requests.get(
             url,
-            timeout=timeout,
+            timeout=req_timeout,
             allow_redirects=True,
-            headers=_portal_headers(cookie),
+            headers=headers,
         )
     except requests.RequestException as exc:
         raise CollectorError(f"Muse cookie: failed to fetch {path}: {exc.__class__.__name__}") from exc
@@ -402,8 +698,8 @@ def _portal_get(cookie: str, path: str, timeout: float, *, missing_ok: bool = Fa
     except requests.HTTPError as exc:
         raise CollectorError(f"Muse cookie: dev.meta.ai portal returned HTTP {resp.status_code} for {path}") from exc
     try:
-        payload = resp.json()
-    except (ValueError, AttributeError) as exc:
+        payload = _decode_response_json(resp)
+    except (ValueError, AttributeError, RecursionError) as exc:
         if missing_ok:
             return None
         raise _PortalUnavailable() from exc
@@ -419,15 +715,26 @@ def _team_id_of(team: Any) -> str | None:
         return None
     for key in ("id", "team_id", "teamId"):
         value = team.get(key)
-        if value is not None and str(value).strip():
-            return str(value).strip()
+        if isinstance(value, bool) or value is None:
+            continue
+        if isinstance(value, int):
+            candidate = _clean_team_id(str(value))
+        elif isinstance(value, str):
+            candidate = _clean_team_id(value)
+        else:
+            continue
+        if candidate is not None:
+            return candidate
     return None
 
 
 def _pick_team_id(teams: list[Any], wanted: str) -> str:
     ids = [team_id for team in teams if (team_id := _team_id_of(team))]
     if wanted:
-        return wanted
+        clean_wanted = _clean_team_id(wanted)
+        if clean_wanted is None:
+            raise CollectorError("Muse cookie: invalid AIUSE_MUSE_TEAM_ID")
+        return clean_wanted
     if not ids:
         raise CollectorError(
             "Muse cookie: Model API session has no team id. "
@@ -448,16 +755,19 @@ def _iana_timezone() -> str:
 
 
 def _minor_to_usd(raw: Any, *, offset: float = 100.0) -> float | None:
-    if isinstance(raw, bool) or raw is None:
+    clean_offset = _finite_float(offset)
+    if clean_offset is None or clean_offset <= 0:
         return None
-    if isinstance(raw, (int, float)):
-        return float(raw) / offset
-    if isinstance(raw, str):
-        try:
-            return float(raw) / offset
-        except ValueError:
-            return None
-    return None
+    val = _finite_float(raw)
+    if val is None:
+        return None
+    try:
+        result = val / clean_offset
+    except (OverflowError, ZeroDivisionError):
+        return None
+    if not math.isfinite(result):
+        return None
+    return 0.0 if result == 0.0 else result
 
 
 def _free_remaining_usd(banner: Any) -> float | None:
@@ -475,13 +785,22 @@ def _free_remaining_usd(banner: Any) -> float | None:
 def _usage_point_usd(point: dict[str, Any], offset: float) -> float | None:
     # Dashboard formula for USAGE_BILLABLE_COST: amount is minor units
     # (currency.offset, default 100). Missing amount falls back to value/1e8.
+    clean_offset = _finite_float(offset)
+    if clean_offset is None or clean_offset <= 0:
+        return None
     if point.get("amount") is not None:
-        return _minor_to_usd(point.get("amount"), offset=offset)
+        return _minor_to_usd(point.get("amount"), offset=clean_offset)
     if point.get("value") is not None:
         scaled = _minor_to_usd(point.get("value"), offset=1e8)
         if scaled is None:
             return None
-        return scaled / offset
+        try:
+            result = scaled / clean_offset
+        except (OverflowError, ZeroDivisionError):
+            return None
+        if not math.isfinite(result):
+            return None
+        return 0.0 if result == 0.0 else result
     return None
 
 
@@ -493,8 +812,9 @@ def _mtd_from_portal_usage(payload: Any) -> float | None:
     if not isinstance(series, list):
         return None
     currency = payload.get("currency") if isinstance(payload.get("currency"), dict) else {}
-    offset = currency.get("offset") if isinstance(currency, dict) else None
-    if not isinstance(offset, (int, float)) or isinstance(offset, bool) or offset < 1:
+    raw_offset = currency.get("offset") if isinstance(currency, dict) else None
+    offset = _finite_float(raw_offset)
+    if offset is None or offset < 1:
         offset = 100.0
     prefix = date.today().strftime("%Y-%m")
     totals = [row for row in series if isinstance(row, dict) and row.get("type") == "TOTAL"]
@@ -513,14 +833,19 @@ def _mtd_from_portal_usage(payload: Any) -> float | None:
             day = str(point.get("date") or "")
             if not day.startswith(prefix):
                 continue
-            amount = _usage_point_usd(point, float(offset))
+            amount = _usage_point_usd(point, offset)
             if amount is None:
                 continue
-            mtd += amount
+            new_mtd = mtd + amount
+            if not math.isfinite(new_mtd):
+                continue
+            mtd = new_mtd
             found = True
     if not saw_point:
         return None
-    return mtd if found else 0.0
+    if not found:
+        return 0.0
+    return 0.0 if mtd == 0.0 else mtd
 
 
 def _account_label_from_me(me: Any, account: str | None) -> str | None:
@@ -535,7 +860,9 @@ def _account_label_from_me(me: Any, account: str | None) -> str | None:
         for key in ("email", "user_email", "name"):
             value = obj.get(key)
             if isinstance(value, str) and value.strip():
-                return value.strip()
+                cleaned = _sanitize_text(value, limit=254)
+                if cleaned:
+                    return cleaned
     return None
 
 
@@ -557,7 +884,7 @@ def _accounts_from_portal(
     if usage_raw is not None:
         raw["usage"] = usage_raw
     if isinstance(banner, dict) and banner.get("kind"):
-        notes.append(f"Muse billing banner: {banner.get('kind')}.")
+        notes.append(f"Muse billing banner: {_sanitize_text(banner.get('kind'), limit=100)}.")
     if spend_usd is not None:
         notes.append(f"Muse spend this month: ↑ ${spend_usd:.2f} PAYG.")
         return [
@@ -596,8 +923,9 @@ def _collect_via_portal(
     *,
     account: str | None = None,
 ) -> list[AccountUsage]:
-    me = _portal_get(cookie, "/api/auth/me", timeout)
-    teams_payload = _portal_get(cookie, "/api/portal/teams", timeout)
+    safe_timeout = _safe_timeout(timeout)
+    me = _portal_get(cookie, "/api/auth/me", safe_timeout)
+    teams_payload = _portal_get(cookie, "/api/portal/teams", safe_timeout)
     if isinstance(teams_payload, dict):
         teams = teams_payload.get("teams")
     elif isinstance(teams_payload, list):
@@ -610,14 +938,23 @@ def _collect_via_portal(
             f"Open {_SIGN_IN_URL} until the dashboard loads, then re-run "
             "`aiuse credential refresh muse --from chrome`."
         )
-    wanted = str(env.get(_TEAM_ENV) or "").strip()
+    raw_wanted = env.get(_TEAM_ENV)
+    wanted = ""
+    if raw_wanted is not None:
+        if not isinstance(raw_wanted, str):
+            raise CollectorError("Muse cookie: invalid AIUSE_MUSE_TEAM_ID")
+        if raw_wanted.strip() or _has_ctrl(raw_wanted):
+            clean_wanted = _clean_team_id(raw_wanted)
+            if clean_wanted is None:
+                raise CollectorError("Muse cookie: invalid AIUSE_MUSE_TEAM_ID")
+            wanted = clean_wanted
     team_id = _pick_team_id(teams, wanted)
     team_path = quote(team_id, safe="")
     try:
         banner = _portal_get(
             cookie,
             f"/api/portal/teams/{team_path}/billing-banner",
-            timeout,
+            safe_timeout,
             missing_ok=True,
         )
     except CollectorError as exc:
@@ -639,7 +976,7 @@ def _collect_via_portal(
         usage_raw = _portal_get(
             cookie,
             f"/api/portal/teams/{team_path}/usage?{query}",
-            timeout,
+            safe_timeout,
             missing_ok=True,
         )
         spend_usd = _mtd_from_portal_usage(usage_raw)
@@ -658,20 +995,28 @@ def _collect_via_portal(
 
 def _fetch_dev_session_html(cookie: str, timeout: float, *, team_id: str | None = None) -> str:
     """Load a logged-in Model API HTML shell (LSD/DTSG + optional team_id scrape)."""
+    clean_cookie = _clean_header_secret(cookie)
+    if clean_cookie is None:
+        raise CollectorError("Muse cookie: invalid cookie header")
+    safe_timeout = _safe_timeout(timeout)
     urls: list[str] = []
-    if team_id:
-        urls.append(f"{_DEV_USAGE_URL}/?team_id={team_id}")
-        urls.append(f"{_DEV_HOME_URL}?team_id={team_id}")
+    if team_id is not None:
+        clean_team = _clean_team_id(team_id)
+        if clean_team is None:
+            raise CollectorError("Muse cookie: invalid team_id")
+        team_param = quote(clean_team, safe="")
+        urls.append(f"{_DEV_USAGE_URL}/?team_id={team_param}")
+        urls.append(f"{_DEV_HOME_URL}?team_id={team_param}")
     urls.extend([_DEV_HOME_URL, f"{_DEV_USAGE_URL}/"])
     last_error: CollectorError | None = None
     for url in urls:
         try:
             resp = requests.get(
                 url,
-                timeout=timeout,
+                timeout=safe_timeout,
                 allow_redirects=True,
                 headers={
-                    "Cookie": cookie,
+                    "Cookie": clean_cookie,
                     "User-Agent": _USER_AGENT,
                     "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
                 },
@@ -711,26 +1056,49 @@ def _post_muse_graphql(
     friendly: str,
     variables: dict[str, Any],
 ) -> Any:
+    clean_cookie = _clean_header_secret(cookie)
+    if clean_cookie is None:
+        raise CollectorError("Muse cookie: invalid cookie header")
+    clean_team = _clean_team_id(team_id)
+    if clean_team is None:
+        raise CollectorError("Muse cookie: invalid team_id")
+    clean_lsd = ""
+    if lsd:
+        validated_lsd = _clean_header_secret(lsd)
+        if validated_lsd is None:
+            raise CollectorError("Muse cookie: invalid lsd token")
+        clean_lsd = validated_lsd
+    clean_dtsg = _clean_header_secret(dtsg)
+    if clean_dtsg is None:
+        raise CollectorError("Muse cookie: invalid fb_dtsg token")
+    clean_friendly = _clean_header_secret(friendly)
+    if clean_friendly is None:
+        raise CollectorError("Muse cookie: invalid GraphQL friendly name")
+    try:
+        encoded_vars = json.dumps(variables, allow_nan=False)
+    except (ValueError, TypeError) as exc:
+        raise CollectorError("Muse cookie: invalid GraphQL variables") from exc
     headers = {
-        "Cookie": cookie,
+        "Cookie": clean_cookie,
         "User-Agent": _USER_AGENT,
         "Content-Type": "application/x-www-form-urlencoded",
         "Accept": "*/*",
         "Origin": "https://dev.meta.ai",
-        "Referer": f"https://dev.meta.ai/usage/?team_id={team_id}",
-        "X-FB-Friendly-Name": friendly,
+        "Referer": f"https://dev.meta.ai/usage/?team_id={quote(clean_team, safe='')}",
+        "X-FB-Friendly-Name": clean_friendly,
         "X-ASBD-ID": "359341",
     }
-    if lsd:
-        headers["X-FB-LSD"] = lsd
+    if clean_lsd:
+        headers["X-FB-LSD"] = clean_lsd
     data = {
-        "fb_dtsg": dtsg,
-        "lsd": lsd,
+        "fb_dtsg": clean_dtsg,
+        "lsd": clean_lsd,
         "doc_id": doc_id,
-        "variables": json.dumps(variables),
+        "variables": encoded_vars,
     }
+    req_timeout = _safe_timeout(timeout)
     try:
-        resp = requests.post(_GRAPHQL_URL, headers=headers, data=data, timeout=timeout)
+        resp = requests.post(_GRAPHQL_URL, headers=headers, data=data, timeout=req_timeout)
         if resp.status_code in (401, 403):
             raise CollectorError(
                 f"Muse cookie rejected by dev.meta.ai GraphQL (HTTP {resp.status_code}); "
@@ -738,17 +1106,26 @@ def _post_muse_graphql(
             )
         resp.raise_for_status()
         try:
-            payload = resp.json()
-        except ValueError as exc:
-            if "<!DOCTYPE html" in resp.text or resp.text.lstrip().startswith("<"):
+            payload = _decode_response_json(resp)
+        except (ValueError, RecursionError) as exc:
+            raw_text = getattr(resp, "text", None)
+            text = raw_text if isinstance(raw_text, str) else ""
+            if "<!DOCTYPE html" in text or text.lstrip().startswith("<"):
                 raise CollectorError(
                     "Muse cookie: dev.meta.ai returned HTML (session expired); "
                     "re-run `aiuse credential refresh muse --from chrome`"
                 ) from exc
             raise CollectorError("Muse cookie: dev.meta.ai GraphQL returned invalid JSON") from exc
         if isinstance(payload, dict) and payload.get("errors"):
-            err0 = payload["errors"][0] if payload["errors"] else {}
-            msg = err0.get("message") if isinstance(err0, dict) else payload["errors"]
+            errs = payload["errors"]
+            if isinstance(errs, list):
+                err0 = errs[0] if errs else {}
+                raw_msg = err0.get("message") if isinstance(err0, dict) else err0
+            elif isinstance(errs, dict):
+                raw_msg = errs.get("message", errs)
+            else:
+                raw_msg = errs
+            msg = _sanitize_text(_scrub_secrets(str(raw_msg), clean_cookie, clean_dtsg, clean_lsd))
             raise CollectorError(f"Muse cookie: dev.meta.ai GraphQL error: {msg}")
         return payload
     except requests.RequestException as exc:
@@ -762,14 +1139,7 @@ def _pe_currency_usd(obj: Any) -> float | None:
     raw: Any = obj
     if isinstance(obj, dict):
         raw = obj.get("amount_with_offset", obj.get("amount"))
-    if isinstance(raw, (int, float)):
-        return float(raw) / _PE_AMOUNT_OFFSET
-    if isinstance(raw, str):
-        try:
-            return float(raw) / _PE_AMOUNT_OFFSET
-        except ValueError:
-            return None
-    return None
+    return _minor_to_usd(raw, offset=_PE_AMOUNT_OFFSET)
 
 
 def _mtd_total_spend_usd(payload: Any) -> float | None:
@@ -791,13 +1161,14 @@ def _mtd_total_spend_usd(payload: Any) -> float | None:
         points: list[Any] = []
         for series in metrics:
             if isinstance(series, dict):
-                points.extend(series.get("categorical_data") or [])
+                cat_data = series.get("categorical_data")
+                if isinstance(cat_data, list):
+                    points.extend(cat_data)
     else:
-        points = list(total_series.get("categorical_data") or [])
+        cat_data = total_series.get("categorical_data")
+        points = list(cat_data) if isinstance(cat_data, list) else []
     if not points:
         return None
-    from datetime import date
-
     prefix = date.today().strftime("%Y-%m")
     mtd = 0.0
     found = False
@@ -810,9 +1181,14 @@ def _mtd_total_spend_usd(payload: Any) -> float | None:
         amt = _pe_currency_usd(pt.get("value"))
         if amt is None:
             continue
-        mtd += amt
+        new_mtd = mtd + amt
+        if not math.isfinite(new_mtd):
+            continue
+        mtd = new_mtd
         found = True
-    return mtd if found else 0.0
+    if not found:
+        return 0.0
+    return 0.0 if mtd == 0.0 else mtd
 
 
 def _accounts_from_muse_cookie_payloads(
@@ -829,13 +1205,14 @@ def _accounts_from_muse_cookie_payloads(
     Prefer spend as ``usage_credits.used`` with no ``balance_usd`` so the report
     can label it ``↑ $X PAYG`` instead of ``↓ $X prepaid``.
     """
+    safe_url = _safe_display_url(url)
     if not isinstance(data, dict):
-        raise CollectorError(f"Muse cookie: unexpected GraphQL response at {url}")
+        raise CollectorError(f"Muse cookie: unexpected GraphQL response at {safe_url}")
     team = data.get("data", {}).get("team") if isinstance(data.get("data"), dict) else None
     if not isinstance(team, dict):
         team = data.get("team") if isinstance(data.get("team"), dict) else None
     if not isinstance(team, dict):
-        raise CollectorError(f"Muse cookie: GraphQL response missing data.team at {url}")
+        raise CollectorError(f"Muse cookie: GraphQL response missing data.team at {safe_url}")
 
     remaining = _pe_currency_usd(team.get("free_money_remaining_currency_amount"))
     granted = _pe_currency_usd(team.get("free_money_granted_currency_amount"))
@@ -848,15 +1225,15 @@ def _accounts_from_muse_cookie_payloads(
                 billing = team[k]
                 break
     if isinstance(billing, dict) and "free_money_remaining_currency_amount" not in team:
-        return _accounts_from_legacy_billing_info(billing, data, url)
+        return _accounts_from_legacy_billing_info(billing, data, safe_url)
 
     if remaining is None and "free_money_remaining_currency_amount" not in team and not isinstance(billing, dict):
-        raise CollectorError(f"Muse cookie: GraphQL team missing free_money_remaining_currency_amount at {url}")
+        raise CollectorError(f"Muse cookie: GraphQL team missing free_money_remaining_currency_amount at {safe_url}")
 
     free_remaining = 0.0 if remaining is None else remaining
     notes = [
         "Live data fetched directly from Muse (dev.meta.ai GraphQL).",
-        f"Endpoint: {url} banner={_BILLING_DOC_ID} spend={_SPEND_DOC_ID}.",
+        f"Endpoint: {safe_url} banner={_BILLING_DOC_ID} spend={_SPEND_DOC_ID}.",
         "Muse dashboard balance is ↑ PAYG spend (counts up from $0), "
         "not ↓ prepaid (DeepSeek / oc-zen count down to $0).",
     ]
@@ -905,51 +1282,56 @@ def _accounts_from_muse_cookie_payloads(
 
 
 def _accounts_from_legacy_billing_info(billing: dict[str, Any], data: Any, url: str) -> list[AccountUsage]:
+    safe_url = _safe_display_url(url)
+
     def amt(obj: Any) -> float | None:
         if isinstance(obj, dict):
             v = obj.get("amount", obj.get("amount_with_offset"))
-            if isinstance(v, (int, float)):
-                if "amount_with_offset" in obj and "amount" not in obj:
-                    return float(v) / _PE_AMOUNT_OFFSET
-                return float(v)
-            if isinstance(v, str):
-                try:
-                    n = float(v)
-                except ValueError:
-                    return None
-                if "amount_with_offset" in obj and "amount" not in obj:
-                    return n / _PE_AMOUNT_OFFSET
-                return n
-        if isinstance(obj, (int, float)):
-            return float(obj)
-        if isinstance(obj, str):
-            try:
-                return float(obj)
-            except ValueError:
-                return None
-        return None
+            if "amount_with_offset" in obj and "amount" not in obj:
+                return _minor_to_usd(v, offset=_PE_AMOUNT_OFFSET)
+            return _finite_float(v)
+        return _finite_float(obj)
 
     balance = amt(billing.get("balance"))
-    credit_limit = amt(billing.get("credit_limit")) or amt(billing.get("creditLimit")) or amt(billing.get("limit"))
-    rem = amt(billing.get("remaining_budget")) or amt(billing.get("remainingBudget")) or amt(billing.get("remaining"))
+    credit_limit = amt(billing.get("credit_limit"))
+    if credit_limit is None:
+        credit_limit = amt(billing.get("creditLimit"))
+    if credit_limit is None:
+        credit_limit = amt(billing.get("limit"))
+    rem = amt(billing.get("remaining_budget"))
+    if rem is None:
+        rem = amt(billing.get("remainingBudget"))
+    if rem is None:
+        rem = amt(billing.get("remaining"))
     balance_usd = rem if rem is not None else balance
     if balance_usd is None and credit_limit is not None:
         balance_usd = credit_limit
     if balance_usd is None and credit_limit is None and rem is None:
-        raise CollectorError(f"Muse cookie: billing_info had no recognizable amount at {url}: {billing}")
+        raise CollectorError(
+            f"Muse cookie: billing_info had no recognizable amount at {safe_url}: {_sanitize_text(billing)}"
+        )
     notes = [
         "Live data fetched directly from Muse (dev.meta.ai GraphQL).",
-        f"Endpoint: {url} doc_id {_BILLING_DOC_ID}",
+        f"Endpoint: {safe_url} doc_id {_BILLING_DOC_ID}",
     ]
     if credit_limit is not None and rem is not None:
-        used = max(0.0, credit_limit - rem)
+        diff = credit_limit - rem
+        used = max(0.0, diff) if math.isfinite(diff) else 0.0
         notes.append(f"Muse spend: ↑ ${used:.2f} of ${credit_limit:.2f} PAYG (↓ ${rem:.2f} prepaid left).")
+        pct: float | None = None
+        if credit_limit != 0:
+            try:
+                raw_pct = used / credit_limit * 100.0
+            except OverflowError:
+                raw_pct = math.inf
+            if math.isfinite(raw_pct):
+                pct = 0.0 if raw_pct == 0.0 else raw_pct
         credits = UsageCredits(
             used=used,
             limit=credit_limit,
             remaining=rem,
             currency="USD",
-            used_percent=(used / credit_limit * 100.0 if credit_limit else None),
+            used_percent=pct,
         )
         return [
             AccountUsage(
@@ -963,14 +1345,21 @@ def _accounts_from_legacy_billing_info(billing: dict[str, Any], data: Any, url: 
             )
         ]
     if balance_usd is None:
-        raise CollectorError(f"Muse cookie: billing_info had no recognizable amount at {url}: {billing}")
-    notes.append(f"Muse balance: ↓ ${float(balance_usd):.2f} prepaid.")
+        raise CollectorError(
+            f"Muse cookie: billing_info had no recognizable amount at {safe_url}: {_sanitize_text(billing)}"
+        )
+    safe_balance = _finite_float(balance_usd)
+    if safe_balance is None:
+        raise CollectorError(
+            f"Muse cookie: billing_info had no recognizable amount at {safe_url}: {_sanitize_text(billing)}"
+        )
+    notes.append(f"Muse balance: ↓ ${safe_balance:.2f} prepaid.")
     return [
         AccountUsage(
             source="muse",
             provider="muse",
             billing_kind=BillingKind.PREPAID_BALANCE if credit_limit is None else BillingKind.PAYG_API,
-            balance_usd=float(balance_usd),
+            balance_usd=safe_balance,
             notes=notes,
             raw=data,
         )
@@ -1030,12 +1419,17 @@ def _extract_team_id(html: str) -> str | None:
 
 
 def _fetch_json(url: str, key: str, timeout: float) -> object:
+    clean_key = _clean_header_secret(key)
+    if clean_key is None:
+        raise CollectorError("Muse API: invalid API key header")
+    safe_url = _safe_display_url(url, clean_key)
+    req_timeout = _safe_timeout(timeout)
     try:
         response = requests.get(
             url,
-            timeout=timeout,
+            timeout=req_timeout,
             headers={
-                "Authorization": f"Bearer {key}",
+                "Authorization": f"Bearer {clean_key}",
                 "User-Agent": _USER_AGENT,
                 "Accept": "application/json",
                 "x-api-version": "1.0.0",
@@ -1043,26 +1437,27 @@ def _fetch_json(url: str, key: str, timeout: float) -> object:
         )
         if response.status_code in (401, 403):
             raise CollectorError(
-                f"Muse API rejected the key (HTTP {response.status_code}) at {url}. "
+                f"Muse API rejected the key (HTTP {response.status_code}) at {safe_url}. "
                 "Check META_API_KEY / AIUSE_MUSE_API_KEY or run `muse login` / `muse auth set`."
             )
         if response.status_code == 404:
-            raise CollectorError(f"Muse API returned HTTP 404 at {url}")
+            raise CollectorError(f"Muse API returned HTTP 404 at {safe_url}")
         response.raise_for_status()
         try:
-            return response.json()
-        except ValueError as exc:
-            raise CollectorError(f"Muse API returned invalid JSON at {url}") from exc
+            return _decode_response_json(response)
+        except (ValueError, RecursionError) as exc:
+            raise CollectorError(f"Muse API returned invalid JSON at {safe_url}") from exc
     except requests.HTTPError as exc:
         status = exc.response.status_code if exc.response is not None else "unknown"
-        raise CollectorError(f"Muse API returned HTTP {status} at {url}") from exc
+        raise CollectorError(f"Muse API returned HTTP {status} at {safe_url}") from exc
     except requests.RequestException as exc:
-        raise CollectorError(f"Muse API request failed at {url}: {exc.__class__.__name__}") from exc
+        raise CollectorError(f"Muse API request failed at {safe_url}: {exc.__class__.__name__}") from exc
 
 
 def _account_from_payload(data: object, url: str, *, account: str | None = None) -> list[AccountUsage]:
+    safe_url = _safe_display_url(url)
     if not isinstance(data, dict):
-        raise CollectorError(f"Muse API response is not an object at {url}")
+        raise CollectorError(f"Muse API response is not an object at {safe_url}")
 
     # ClinePass-like limits array (subscription windows) — handle first so a
     # prepaid fallback does not swallow a real window pool.
@@ -1077,7 +1472,7 @@ def _account_from_payload(data: object, url: str, *, account: str | None = None)
                 windows=windows,
                 notes=[
                     "Live data fetched directly from Muse (Meta Model API).",
-                    f"Endpoint: {url}",
+                    f"Endpoint: {safe_url}",
                 ],
                 raw=data if isinstance(data, dict) else {},
             )
@@ -1089,7 +1484,7 @@ def _account_from_payload(data: object, url: str, *, account: str | None = None)
         balance, total, used, raw = prepaid
         notes = [
             "Live data fetched directly from Muse (Meta Model API).",
-            f"Endpoint: {url}",
+            f"Endpoint: {safe_url}",
         ]
         if total is not None and used is not None:
             notes.append(f"Muse credits: ${total:.2f} funded, ${used:.2f} spent, ${balance:.2f} remaining.")
@@ -1114,9 +1509,9 @@ def _account_from_payload(data: object, url: str, *, account: str | None = None)
     if credits is not None:
         notes = [
             "Live data fetched directly from Muse (Meta Model API).",
-            f"Endpoint: {url}",
+            f"Endpoint: {safe_url}",
         ]
-        if credits.used is not None and credits.limit is not None:
+        if credits.used is not None and credits.limit is not None and credits.remaining is not None:
             notes.append(
                 f"Muse spend: ${credits.used:.2f} of ${credits.limit:.2f} (remaining ${credits.remaining:.2f})."
             )
@@ -1135,7 +1530,7 @@ def _account_from_payload(data: object, url: str, *, account: str | None = None)
             )
         ]
 
-    raise CollectorError(f"Muse API response at {url} had no recognizable balance or limits field")
+    raise CollectorError(f"Muse API response at {safe_url} had no recognizable balance or limits field")
 
 
 def _balance_from_payload(data: dict) -> tuple[float, float | None, float | None, dict] | None:
@@ -1144,21 +1539,29 @@ def _balance_from_payload(data: dict) -> tuple[float, float | None, float | None
     for container in (data.get("data"), data):
         if not isinstance(container, dict):
             continue
-        total = container.get("total_credits")
-        used = container.get("total_usage")
-        if isinstance(total, (int, float)) and isinstance(used, (int, float)):
-            balance = max(0.0, float(total) - float(used))
-            return balance, float(total), float(used), container
+        total = _finite_number(container.get("total_credits"))
+        used = _finite_number(container.get("total_usage"))
+        if total is not None and used is not None:
+            diff = total - used
+            if math.isfinite(diff):
+                balance = max(0.0, diff)
+                return balance, total, used, container
         # Generic: {"balance":..} / {"credits":..} / {"remaining":..}
         for bal_key in ("balance", "remaining", "available", "credits_remaining"):
-            bal = container.get(bal_key)
-            if isinstance(bal, (int, float)):
-                tot = container.get("total_credits") or container.get("limit") or container.get("total")
-                tot_f = float(tot) if isinstance(tot, (int, float)) else None
+            bal = _finite_number(container.get(bal_key))
+            if bal is not None:
+                tot_raw = container.get("total_credits")
+                if tot_raw is None:
+                    tot_raw = container.get("limit")
+                if tot_raw is None:
+                    tot_raw = container.get("total")
+                tot_f = _finite_number(tot_raw)
                 used_f = None
                 if tot_f is not None:
-                    used_f = tot_f - float(bal)
-                return float(bal), tot_f, used_f, container
+                    raw_used = tot_f - bal
+                    if math.isfinite(raw_used):
+                        used_f = 0.0 if raw_used == 0.0 else raw_used
+                return bal, tot_f, used_f, container
     return None
 
 
@@ -1167,22 +1570,26 @@ def _usage_credits_from_payload(data: dict) -> UsageCredits | None:
         if not isinstance(container, dict):
             continue
         # Look for spend/limit shapes
-        used = None
-        limit = None
+        used: float | None = None
+        limit: float | None = None
         for u_key in ("spend", "used", "total_usage", "current_spend", "month_spend", "spend_usd"):
-            if isinstance(container.get(u_key), (int, float)):
-                used = float(container[u_key])
+            parsed_used = _finite_number(container.get(u_key))
+            if parsed_used is not None:
+                used = parsed_used
                 break
         for l_key in ("limit", "monthly_limit", "quota", "budget", "spend_limit", "cap"):
-            if isinstance(container.get(l_key), (int, float)):
-                limit = float(container[l_key])
+            parsed_limit = _finite_number(container.get(l_key))
+            if parsed_limit is not None:
+                limit = parsed_limit
                 break
         if used is not None or limit is not None:
-            remaining = None
+            remaining: float | None = None
             if used is not None and limit is not None:
-                remaining = max(0.0, limit - used)
-            elif isinstance(container.get("remaining"), (int, float)):
-                remaining = float(container["remaining"])
+                diff = limit - used
+                if math.isfinite(diff):
+                    remaining = max(0.0, diff)
+            else:
+                remaining = _finite_number(container.get("remaining"))
             # Only return if at least one of used/limit/remaining is present and numeric
             if used is not None or limit is not None or remaining is not None:
                 resets = None
@@ -1191,9 +1598,14 @@ def _usage_credits_from_payload(data: dict) -> UsageCredits | None:
                         resets = parse_dt(container[r_key])
                         if resets is not None:
                             break
-                pct = None
-                if used is not None and limit not in (None, 0):
-                    pct = (used / limit) * 100.0
+                pct: float | None = None
+                if used is not None and limit is not None and limit != 0:
+                    try:
+                        raw_pct = (used / limit) * 100.0
+                    except OverflowError:
+                        raw_pct = math.inf
+                    if math.isfinite(raw_pct):
+                        pct = 0.0 if raw_pct == 0.0 else raw_pct
                 return UsageCredits(
                     used=used,
                     limit=limit,
@@ -1230,36 +1642,52 @@ def _windows_from_payload(data: dict) -> list[QuotaWindow]:
         if not isinstance(item, dict):
             continue
         # ClinePass shape: percentUsed + type + resetsAt
-        percent = item.get("percentUsed")
-        if percent is None:
-            percent = item.get("percent_used")
-        if percent is None:
-            percent = item.get("usedPercent")
-        if percent is None:
+        raw_percent = item.get("percentUsed")
+        if raw_percent is None:
+            raw_percent = item.get("percent_used")
+        if raw_percent is None:
+            raw_percent = item.get("usedPercent")
+        used_pct: float | None
+        if raw_percent is None:
             # Try used/remaining pair
-            used = item.get("used")
-            remain = item.get("remaining")
-            lim = item.get("limit")
-            if isinstance(remain, (int, float)) and isinstance(lim, (int, float)) and lim > 0:
-                percent = (1.0 - float(remain) / float(lim)) * 100.0
-            elif isinstance(used, (int, float)) and isinstance(lim, (int, float)) and lim > 0:
-                percent = (float(used) / float(lim)) * 100.0
-        if percent is None:
+            used = _finite_number(item.get("used"))
+            remain = _finite_number(item.get("remaining"))
+            lim = _finite_number(item.get("limit"))
+            computed: float | None = None
+            if remain is not None and lim is not None and lim > 0:
+                try:
+                    computed = (1.0 - remain / lim) * 100.0
+                except OverflowError:
+                    computed = None
+            elif used is not None and lim is not None and lim > 0:
+                try:
+                    computed = (used / lim) * 100.0
+                except OverflowError:
+                    computed = None
+            if computed is None or not math.isfinite(computed):
+                continue
+            used_pct = 0.0 if computed == 0.0 else computed
+        else:
+            used_pct = _finite_float(raw_percent)
+            if used_pct is None:
+                continue
+        rem_raw = 100.0 - used_pct
+        if not math.isfinite(rem_raw):
             continue
-        try:
-            used_pct = float(percent)
-        except (TypeError, ValueError):
-            continue
-        label_key = str(item.get("type") or item.get("kind") or item.get("window") or "unknown").strip().lower()
+        label_key = _sanitize_text(
+            item.get("type") or item.get("kind") or item.get("window") or "unknown",
+            limit=80,
+        ).lower()
         label, minutes = _WINDOW_KEYS.get(label_key, (f"Muse {label_key}", None))
         # Allow per-item override
-        if isinstance(item.get("window_minutes"), (int, float)):
-            minutes = int(item["window_minutes"])
+        win_mins = _finite_int(item.get("window_minutes"))
+        if win_mins is not None:
+            minutes = win_mins
         windows.append(
             QuotaWindow(
                 label=label,
                 used_percent=used_pct,
-                remaining_percent=max(0.0, 100.0 - used_pct),
+                remaining_percent=max(0.0, rem_raw),
                 resets_at=parse_dt(
                     item.get("resetsAt") or item.get("resets_at") or item.get("resetAt") or item.get("reset_at")
                 ),
@@ -1275,12 +1703,17 @@ def _epoch_to_utc(value: Any) -> datetime | None:
     if isinstance(value, bool) or value is None:
         return None
     if isinstance(value, (int, float)):
-        seconds = float(value)
+        seconds = _finite_float(value)
+        if seconds is None:
+            return None
         if seconds > 10_000_000_000:
             seconds /= 1000.0
-        if seconds <= 0:
+        if not math.isfinite(seconds) or seconds <= 0:
             return None
-        return datetime.fromtimestamp(seconds, timezone.utc)
+        try:
+            return datetime.fromtimestamp(seconds, timezone.utc)
+        except (OverflowError, OSError, ValueError):
+            return None
     if isinstance(value, str):
         return parse_dt(value)
     return None
@@ -1326,13 +1759,15 @@ def _quota_window_from_subs_spec(
     label: str,
     minutes: int,
 ) -> QuotaWindow | None:
-    percent = spec.get("used_percent")
-    if isinstance(percent, bool) or not isinstance(percent, (int, float)):
+    used = _finite_number(spec.get("used_percent"))
+    if used is None:
         return None
-    used = float(percent)
-    duration = spec.get("window_duration_mins")
-    if isinstance(duration, (int, float)) and not isinstance(duration, bool) and duration > 0:
-        minutes = int(duration)
+    rem_raw = 100.0 - used
+    if not math.isfinite(rem_raw):
+        return None
+    duration = _finite_int(spec.get("window_duration_mins"))
+    if duration is not None and duration > 0:
+        minutes = duration
         if minutes == 300:
             label = "Muse 5-hour"
         elif minutes == 10080:
@@ -1348,7 +1783,7 @@ def _quota_window_from_subs_spec(
     return QuotaWindow(
         label=label,
         used_percent=used,
-        remaining_percent=max(0.0, 100.0 - used),
+        remaining_percent=max(0.0, rem_raw),
         resets_at=resets,
         window_minutes=minutes,
         raw={key: value for key, value in raw.items() if value is not None},
@@ -1360,7 +1795,7 @@ def _plan_note_from_key_payload(payload: Any, windows: list[QuotaWindow]) -> str
         return None
     tier = payload.get("subs_tier_name")
     if isinstance(tier, str) and tier.strip():
-        return f"Muse Code plan: {tier.strip()}."
+        return f"Muse Code plan: {_sanitize_text(tier, limit=100)}."
     if payload.get("is_subs_active") is False and not windows:
         return (
             "Muse Code subscription is inactive, so Meta reports no plan usage percent. "
@@ -1369,23 +1804,46 @@ def _plan_note_from_key_payload(payload: Any, windows: list[QuotaWindow]) -> str
     return None
 
 
-def _muse_cli_auth_path(env: Mapping[str, str]) -> Path:
-    override = str(env.get(_AUTH_PATH_ENV) or "").strip()
-    if override:
-        return Path(override).expanduser()
-    xdg = str(env.get("XDG_CONFIG_HOME") or "").strip()
-    if xdg:
-        return Path(xdg).expanduser() / "muse" / "auth.json"
-    return Path.home() / ".config" / "muse" / "auth.json"
+def _muse_cli_auth_path(env: Mapping[str, str]) -> Path | None:
+    raw_override = env.get(_AUTH_PATH_ENV)
+    if raw_override is not None:
+        if not isinstance(raw_override, str) or _has_ctrl(raw_override):
+            return None
+        override = raw_override.strip()
+        if override:
+            if override.endswith("/") or (os.sep and override.endswith(os.sep)):
+                return None
+            if os.altsep and override.endswith(os.altsep):
+                return None
+            return _expand_user_path(override, env)
+    raw_xdg = env.get("XDG_CONFIG_HOME")
+    if raw_xdg is not None:
+        if not isinstance(raw_xdg, str) or _has_ctrl(raw_xdg):
+            return None
+        xdg = raw_xdg.strip()
+        if xdg:
+            base = _expand_user_path(xdg, env)
+            if base is None:
+                return None
+            return base / "muse" / "auth.json"
+    raw_home = env.get("HOME")
+    if not isinstance(raw_home, str) or _has_ctrl(raw_home):
+        return None
+    home = raw_home.strip()
+    if not home:
+        return None
+    return Path(home) / ".config" / "muse" / "auth.json"
 
 
 def _read_muse_cli_meta(env: Mapping[str, str]) -> dict[str, Any]:
     """Load providers.meta mapping from the Muse CLI auth file."""
     path = _muse_cli_auth_path(env)
+    if path is None:
+        return {}
     try:
-        raw = path.read_text(encoding="utf-8")
-        data = json.loads(raw)
-    except (OSError, UnicodeError, json.JSONDecodeError):
+        raw = _read_regular_file_utf8(path, max_bytes=_MAX_AUTH_BYTES)
+        data = _strict_json_loads(raw)
+    except (OSError, UnicodeError, ValueError, RecursionError):
         return {}
     if not isinstance(data, dict):
         return {}
@@ -1418,25 +1876,27 @@ def _read_muse_keychain_access_token(env: Mapping[str, str] | None = None) -> st
                 _KEYCHAIN_ACCOUNT,
                 "-w",
             ],
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
-            timeout=5,
+            encoding="utf-8",
+            errors="replace",
+            timeout=5.0,
             check=False,
         )
     except (OSError, subprocess.TimeoutExpired):
         return None
-    if result.returncode != 0:
+    if type(result.returncode) is not int or result.returncode != 0 or not isinstance(result.stdout, str):
+        return None
+    if len(result.stdout.encode("utf-8")) > _MAX_KEYCHAIN_BYTES:
         return None
     try:
-        payload = json.loads(result.stdout.strip())
-    except json.JSONDecodeError:
+        payload = _strict_json_loads(result.stdout.strip())
+    except (ValueError, RecursionError):
         return None
     if not isinstance(payload, dict):
         return None
-    token = payload.get("access_token")
-    if not isinstance(token, str) or not token.strip():
-        return None
-    return token.strip()
+    return _clean_header_secret(payload.get("access_token"))
 
 
 def _resolve_muse_access_token(
@@ -1456,17 +1916,20 @@ def _resolve_muse_access_token(
     to skip probing quota for an inactive plan.
     """
     for env_var in (_ACCESS_TOKEN_ENV_PRIMARY, _ACCESS_TOKEN_ENV_FALLBACK):
-        explicit = str(env.get(env_var) or "").strip()
-        if explicit:
-            return explicit, True
+        raw_explicit: object = env.get(env_var)
+        if raw_explicit is not None:
+            if not isinstance(raw_explicit, str):
+                return None, True
+            if raw_explicit.strip() or _has_ctrl(raw_explicit):
+                return _clean_header_secret(raw_explicit), True
 
     meta = _read_muse_cli_meta(env)
     if meta.get("subs_active") is False or meta.get("is_subs_active") is False:
         return None, False
 
-    inline_token = str(meta.get("access_token") or "").strip()
-    if inline_token:
-        return inline_token, True
+    raw_inline = meta.get("access_token")
+    if isinstance(raw_inline, str) and (raw_inline.strip() or _has_ctrl(raw_inline)):
+        return _clean_header_secret(raw_inline), True
 
     if not allow_keychain:
         return None, True
@@ -1475,13 +1938,17 @@ def _resolve_muse_access_token(
 
 
 def _fetch_muse_code_key(token: str, timeout: float) -> dict[str, Any] | None:
+    clean_token = _clean_header_secret(token)
+    if clean_token is None:
+        return None
+    req_timeout = _safe_timeout(timeout)
     try:
         response = requests.post(
             _MUSE_CODE_KEY_URL,
             json={},
-            timeout=timeout,
+            timeout=req_timeout,
             headers={
-                "Authorization": f"Bearer {token}",
+                "Authorization": f"Bearer {clean_token}",
                 "Accept": "application/json",
                 "Content-Type": "application/json",
                 "x-api-version": "1.0.0",
@@ -1493,8 +1960,8 @@ def _fetch_muse_code_key(token: str, timeout: float) -> dict[str, Any] | None:
     if response.status_code != 200:
         return None
     try:
-        payload = response.json()
-    except ValueError:
+        payload = _decode_response_json(response)
+    except (ValueError, RecursionError):
         return None
     if not isinstance(payload, dict):
         return None
@@ -1519,11 +1986,17 @@ def _subscription_windows_for_local_login(
     effective_env = os.environ if env is None else env
     if os.environ.get("PYTEST_CURRENT_TEST") and not effective_env.get("AIUSE_TEST_MUSE_SUBS"):
         return [], None
+    safe_timeout = _safe_timeout(timeout)
     now = time.monotonic()
     with _subs_cache_lock:
-        cached_at = float(_subs_cache.get("at") or 0.0)
+        cached_at = _finite_float(_subs_cache.get("at"))
         cached = _subs_cache.get("payload")
-        if isinstance(cached, dict) and now - cached_at < _SUBS_CACHE_TTL_S:
+        if (
+            cached_at is not None
+            and isinstance(cached, dict)
+            and math.isfinite(now - cached_at)
+            and now - cached_at < _SUBS_CACHE_TTL_S
+        ):
             payload = cached
         else:
             payload = None
@@ -1532,7 +2005,7 @@ def _subscription_windows_for_local_login(
         if not subs_active:
             payload = {"is_subs_active": False}
         elif token:
-            payload = _fetch_muse_code_key(token, timeout)
+            payload = _fetch_muse_code_key(token, safe_timeout)
         else:
             payload = None
         # Cache a miss too, so a locked keychain or an inactive plan does not
@@ -1556,10 +2029,11 @@ def _merge_subscription_windows(
     """Attach Muse Code plan windows when the local login reports them."""
     if not accounts or not allow_local:
         return accounts
+    safe_timeout = _safe_timeout(timeout)
     try:
-        windows, note = _subscription_windows_for_local_login(timeout, env=env)
+        windows, note = _subscription_windows_for_local_login(safe_timeout, env=env)
     except TypeError:
-        windows, note = _subscription_windows_for_local_login(timeout)
+        windows, note = _subscription_windows_for_local_login(safe_timeout)
     if not windows and not note:
         return accounts
     for row in accounts:
@@ -1587,16 +2061,17 @@ def _resolve_key_and_account(
     (from `muse login` / `muse auth set`). Local file/SecretSpec reads are skipped when
     ``allow_local`` is False (tests that pass an explicit environ).
     """
-    explicit = str(env.get(_KEY_ENV_PRIMARY) or "").strip()
-    if explicit:
-        return explicit, None
-    fallback = str(env.get(_KEY_ENV_FALLBACK) or "").strip()
-    if fallback:
-        return fallback, None
+    for env_var in (_KEY_ENV_PRIMARY, _KEY_ENV_FALLBACK):
+        raw_val: object = env.get(env_var)
+        if raw_val is not None:
+            if not isinstance(raw_val, str):
+                return None, None
+            if raw_val.strip() or _has_ctrl(raw_val):
+                return _clean_header_secret(raw_val), None
     if not allow_local:
         return None, None
 
-    from_spec = _resolve_key_via_secretspec(env, timeout)
+    from_spec = _resolve_key_via_secretspec(env, _safe_timeout(timeout))
     if from_spec:
         return from_spec, None
 
@@ -1604,14 +2079,17 @@ def _resolve_key_and_account(
 
 
 def _resolve_key_via_secretspec(env: Mapping[str, str], timeout: float) -> str | None:
+    safe_timeout = min(max(_safe_timeout(timeout), 0.1), _SECRETSPEC_TIMEOUT)
     executable = shutil.which("secretspec")
     if executable is None:
         # Also try sudo-secretspec (used by clinepass on some hosts)
         executable = shutil.which("sudo-secretspec")
         if executable is None:
             return None
-        return _resolve_via_sudo_secretspec(executable, timeout)
-    manifest = str(resolve_manifest_path(env))
+        return _resolve_via_sudo_secretspec(executable, safe_timeout)
+    manifest = _safe_resolve_manifest_path(env)
+    if manifest is None:
+        return None
     for secret_name in (_KEY_SECRET_PRIMARY, _KEY_SECRET_FALLBACK):
         try:
             result = subprocess.run(
@@ -1628,13 +2106,15 @@ def _resolve_key_via_secretspec(env: Mapping[str, str], timeout: float) -> str |
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
                 text=True,
-                timeout=min(max(timeout, 0.1), _SECRETSPEC_TIMEOUT),
+                encoding="utf-8",
+                errors="replace",
+                timeout=safe_timeout,
                 check=False,
             )
         except (OSError, subprocess.SubprocessError):
             continue
-        if result.returncode == 0:
-            key = result.stdout.strip()
+        if type(result.returncode) is int and result.returncode == 0 and isinstance(result.stdout, str):
+            key = _clean_header_secret(result.stdout.removesuffix("\n").removesuffix("\r"))
             if key:
                 return key
     return None
@@ -1643,12 +2123,14 @@ def _resolve_key_via_secretspec(env: Mapping[str, str], timeout: float) -> str |
 def _read_muse_cli_auth(env: Mapping[str, str]) -> tuple[str | None, str | None]:
     """Load providers.meta.api_key (+ email) from the Muse CLI auth file."""
     meta = _read_muse_cli_meta(env)
-    key = str(meta.get("api_key") or "").strip()
-    email = str(meta.get("user_email") or "").strip() or None
-    return (key or None), email
+    key = _clean_header_secret(meta.get("api_key"))
+    raw_email = meta.get("user_email")
+    email = _sanitize_text(raw_email, limit=254) if isinstance(raw_email, str) and raw_email.strip() else None
+    return key, (email or None)
 
 
 def _resolve_via_sudo_secretspec(executable: str, timeout: float) -> str | None:
+    safe_timeout = min(max(_safe_timeout(timeout), 0.1), _SECRETSPEC_TIMEOUT)
     for secret_name in (_KEY_SECRET_PRIMARY, _KEY_SECRET_FALLBACK):
         try:
             result = subprocess.run(
@@ -1657,24 +2139,30 @@ def _resolve_via_sudo_secretspec(executable: str, timeout: float) -> str | None:
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
                 text=True,
-                timeout=min(max(timeout, 0.1), _SECRETSPEC_TIMEOUT),
+                encoding="utf-8",
+                errors="replace",
+                timeout=safe_timeout,
                 check=False,
             )
         except (OSError, subprocess.SubprocessError):
             continue
-        if result.returncode == 0:
-            key = result.stdout.strip()
+        if type(result.returncode) is int and result.returncode == 0 and isinstance(result.stdout, str):
+            key = _clean_header_secret(result.stdout.removesuffix("\n").removesuffix("\r"))
             if key:
                 return key
     return None
 
 
 def _resolve_cookie(env: Mapping[str, str], timeout: float, *, allow_secretspec: bool = True) -> str | None:
-    explicit = str(env.get(_COOKIE_ENV) or "").strip()
-    if explicit:
-        return explicit
+    raw_explicit: object = env.get(_COOKIE_ENV)
+    if raw_explicit is not None:
+        if not isinstance(raw_explicit, str):
+            return None
+        if raw_explicit.strip() or _has_ctrl(raw_explicit):
+            return _clean_header_secret(raw_explicit)
     if not allow_secretspec:
         return None
+    safe_timeout = min(max(_safe_timeout(timeout), 0.1), _SECRETSPEC_TIMEOUT)
     executable = shutil.which("secretspec")
     if executable is None:
         executable = shutil.which("sudo-secretspec")
@@ -1688,16 +2176,19 @@ def _resolve_cookie(env: Mapping[str, str], timeout: float, *, allow_secretspec:
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
                 text=True,
-                timeout=min(max(timeout, 0.1), _SECRETSPEC_TIMEOUT),
+                encoding="utf-8",
+                errors="replace",
+                timeout=safe_timeout,
                 check=False,
             )
-            if result.returncode == 0:
-                c = result.stdout.strip()
-                return c or None
+            if type(result.returncode) is int and result.returncode == 0 and isinstance(result.stdout, str):
+                return _clean_header_secret(result.stdout.removesuffix("\n").removesuffix("\r"))
         except (OSError, subprocess.SubprocessError):
             return None
         return None
-    manifest = str(resolve_manifest_path(env))
+    manifest = _safe_resolve_manifest_path(env)
+    if manifest is None:
+        return None
     try:
         result = subprocess.run(
             [
@@ -1713,12 +2204,13 @@ def _resolve_cookie(env: Mapping[str, str], timeout: float, *, allow_secretspec:
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             text=True,
-            timeout=min(max(timeout, 0.1), _SECRETSPEC_TIMEOUT),
+            encoding="utf-8",
+            errors="replace",
+            timeout=safe_timeout,
             check=False,
         )
     except (OSError, subprocess.SubprocessError):
         return None
-    if result.returncode != 0:
+    if type(result.returncode) is not int or result.returncode != 0 or not isinstance(result.stdout, str):
         return None
-    cookie = result.stdout.strip()
-    return cookie or None
+    return _clean_header_secret(result.stdout.removesuffix("\n").removesuffix("\r"))
