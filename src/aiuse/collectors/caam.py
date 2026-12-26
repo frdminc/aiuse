@@ -12,16 +12,17 @@ no limits API in caam, so rows for them do not appear. See docs/caam.md.
 
 from __future__ import annotations
 
+import math
+import re
+from datetime import datetime
 from typing import Any
 
 from aiuse.models import (
     AccountUsage,
     QuotaWindow,
     canonical_provider,
+    coerce_float,
     parse_dt,
-)
-from aiuse.models import (
-    coerce_float as _f,
 )
 from aiuse.timefmt import format_clock
 
@@ -52,7 +53,11 @@ _SECRET_KEY_FRAGMENTS = (
     "id_token",
     "api_key",
 )
-_SECRET_VALUE_PREFIXES = ("eyJ", "sk-")
+# Match token prefixes not preceded by word/hyphen characters (e.g. start of
+# string, "caam health: ", "Bearer ", "token=", punctuation) without flagging
+# ordinary words.
+_SECRET_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_-])(?:eyJ|sk-|ghp_|github_pat_)")
+_MAX_REDACT_DEPTH = 64
 
 # `caam status` is a local, no-network vault read; a short budget is plenty.
 _STATUS_TIMEOUT = 30.0
@@ -101,8 +106,11 @@ def _status_tools(*, timeout: float) -> dict[str, dict[str, Any]]:
         return {}
     if not isinstance(payload, dict):
         return {}
+    raw_tools = payload.get("tools")
+    if not isinstance(raw_tools, list):
+        return {}
     tools: dict[str, dict[str, Any]] = {}
-    for entry in payload.get("tools") or []:
+    for entry in raw_tools:
         if isinstance(entry, dict) and entry.get("tool"):
             tools[str(entry["tool"]).strip().lower()] = entry
     return tools
@@ -119,7 +127,11 @@ def _from_row(row: dict[str, Any], *, status_tool: dict[str, Any] | None) -> Acc
     if not windows:
         return None
 
-    notes = [f"caam vault profile limits via {usage.get('source') or 'vault'}."]
+    raw_source = usage.get("source")
+    source_label = str(raw_source) if raw_source else "vault"
+    if _looks_secret(source_label):
+        source_label = "[redacted]"
+    notes = [f"caam vault profile limits via {source_label}."]
     notes.extend(_usage_notes(usage))
     plan = usage.get("plan_type")
     if status_tool is not None:
@@ -127,14 +139,17 @@ def _from_row(row: dict[str, Any], *, status_tool: dict[str, Any] | None) -> Acc
         if not plan:
             plan = _identity_plan(status_tool)
 
+    account_text = str(row["profile_name"]) if row.get("profile_name") else None
+    plan_text = str(plan) if plan else None
+
     return AccountUsage(
         source="caam",
         provider=provider,
-        account=str(row["profile_name"]) if row.get("profile_name") else None,
-        plan=str(plan) if plan else None,
+        account=None if account_text is None or _looks_secret(account_text) else account_text,
+        plan=None if plan_text is None or _looks_secret(plan_text) else plan_text,
         windows=windows,
         notes=notes,
-        collected_at=parse_dt(usage.get("fetched_at")),
+        collected_at=_safe_parse_dt(usage.get("fetched_at")),
         raw=_redact(row),
     )
 
@@ -164,16 +179,17 @@ def _window(block: dict[str, Any], fallback_label: str) -> QuotaWindow | None:
     """One UsageWindow; None when missing, unmeasured, or without a used share."""
     if block.get("unmeasured"):
         return None
-    used = _f(block.get("used_percent"))
+    used = _finite_float(block.get("used_percent"))
     if used is None:
         return None
-    resets = parse_dt(block.get("resets_at"))
+    resets = _safe_parse_dt(block.get("resets_at"))
     if resets is not None and resets.year <= 1:
         resets = None  # Go zero time, not a real timestamp
+    raw_label = str(block.get("label") or fallback_label)
     return QuotaWindow(
-        label=str(block.get("label") or fallback_label),
+        label=fallback_label if _looks_secret(raw_label) else raw_label,
         used_percent=used,
-        remaining_percent=100.0 - used if 0.0 <= used <= 100.0 else None,
+        remaining_percent=(0.0 if (rem := 100.0 - used) == 0.0 else rem) if 0.0 <= used <= 100.0 else None,
         resets_at=resets,
         reset_description="rolled over — fresh window" if block.get("rolled") else None,
         raw=_redact(block),
@@ -184,14 +200,14 @@ def _usage_notes(usage: dict[str, Any]) -> list[str]:
     """Short health lines from the limits payload itself."""
     notes: list[str] = []
     quota_status = str(usage.get("quota_status") or "").strip()
-    if quota_status and quota_status != "ok":
+    if quota_status and quota_status != "ok" and not _looks_secret(quota_status):
         notes.append(f"caam quota_status: {quota_status}")
     burn = usage.get("burn_rate")
     if isinstance(burn, dict):
-        rate = _f(burn.get("percent_per_hour"))
+        rate = _finite_float(burn.get("percent_per_hour"))
         if rate is not None:
             notes.append(f"caam burn {rate:g}%/h")
-    depletion = parse_dt(usage.get("estimated_depletion"))
+    depletion = _safe_parse_dt(usage.get("estimated_depletion"))
     if depletion is not None and depletion.year > 1:
         notes.append(f"caam estimates depletion at {format_clock(depletion, date=True)}")
     return notes
@@ -225,22 +241,44 @@ def _identity_plan(status_tool: dict[str, Any]) -> Any:
     return None
 
 
+def _finite_float(value: Any) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        val = coerce_float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if val is None or not math.isfinite(val):
+        return None
+    return 0.0 if val == 0.0 else val
+
+
+def _safe_parse_dt(value: Any) -> datetime | None:
+    try:
+        return parse_dt(value)
+    except (OverflowError, ValueError):
+        return None
+
+
 def _looks_secret(value: str) -> bool:
-    return value.startswith(_SECRET_VALUE_PREFIXES)
+    return bool(_SECRET_TOKEN_RE.search(value))
 
 
-def _redact(value: Any) -> Any:
-    """Deep copy with secret-named keys and token-shaped values dropped."""
+def _redact(value: Any, *, _depth: int = 0) -> Any:
+    """Deep copy with secret keys dropped and token-shaped values redacted."""
+    if _depth >= _MAX_REDACT_DEPTH:
+        return "[truncated]"
     if isinstance(value, dict):
         out: dict[str, Any] = {}
         for key, item in value.items():
-            name = str(key).lower()
-            if any(fragment in name for fragment in _SECRET_KEY_FRAGMENTS):
+            raw_key = str(key)
+            name = raw_key.lower()
+            if _looks_secret(raw_key) or any(fragment in name for fragment in _SECRET_KEY_FRAGMENTS):
                 continue
-            out[str(key)] = _redact(item)
+            out[raw_key] = _redact(item, _depth=_depth + 1)
         return out
     if isinstance(value, list):
-        return [_redact(item) for item in value]
-    if isinstance(value, str) and value.startswith(_SECRET_VALUE_PREFIXES):
+        return [_redact(item, _depth=_depth + 1) for item in value]
+    if isinstance(value, str) and _looks_secret(value):
         return "[redacted]"
     return value

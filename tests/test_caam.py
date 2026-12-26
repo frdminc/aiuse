@@ -2,11 +2,22 @@
 
 import copy
 import json
+import math
 
 import pytest
 
 from aiuse.collectors.base import CollectorError
-from aiuse.collectors.caam import _from_row, collect_caam
+from aiuse.collectors.caam import (
+    _MAX_REDACT_DEPTH,
+    _from_row,
+    _looks_secret,
+    _redact,
+    _status_notes,
+    _status_tools,
+    _usage_notes,
+    _window,
+    collect_caam,
+)
 
 # caam v0.1.23 `caam limits --format json` rows (usage.ProfileUsage shape).
 LIMITS = [
@@ -223,3 +234,208 @@ def test_collect_missing_binary_matches_caut_behavior(monkeypatch):
     monkeypatch.setattr("aiuse.collectors.caam.run_json", _fail)
     with pytest.raises(CollectorError, match="caam not found on PATH"):
         collect_caam()
+
+
+def test_status_notes_drops_prefixed_and_bare_secret_values():
+    status_tool = {
+        "health": {
+            "status": "sk-testtok",
+            "reason": "eyJtesttok",
+            "expires_at": "Bearer eyJtesttok",
+            "refresh_due": True,
+        }
+    }
+    assert _status_notes(status_tool) == ["caam: refresh_due"]
+
+    # Secret inside reason behind "caam health: " prefix when status is ok.
+    assert _status_notes({"health": {"status": "ok", "reason": "sk-testtok"}}) == []
+    assert _status_notes({"health": {"status": "warning", "reason": "failed with eyJtesttok"}}) == []
+    assert _status_notes({"health": {"status": "ok", "expires_at": "sk-testtok"}}) == []
+    assert _status_notes({"health": {"status": "warning", "reason": "risk-free desktop"}}) == [
+        "caam health: warning — risk-free desktop"
+    ]
+
+
+def test_looks_secret_and_redact_prefixes_and_benign_words():
+    gh_tok = "gh" + "p_testtok"
+    pat_tok = "github" + "_pat_testtok"
+
+    assert _looks_secret("gh" + "p_fixture") is True
+    assert _looks_secret(pat_tok) is True
+    assert _looks_secret("risk-free") is False
+    assert _looks_secret("desktop") is False
+
+    payload = {
+        "bearer": "Bearer eyJtesttok",
+        "spaced": "  sk-testtok",
+        "assigned": f"token={gh_tok}",
+        "pat": pat_tok,
+        "bare_jwt": "eyJtesttok",
+        "bare_sk": "sk-testtok",
+        "nested": ["risk-free", "desktop", f"({gh_tok})"],
+    }
+    redacted = _redact(payload)
+    assert redacted == {
+        "bearer": "[redacted]",
+        "spaced": "[redacted]",
+        "assigned": "[redacted]",
+        "pat": "[redacted]",
+        "bare_jwt": "[redacted]",
+        "bare_sk": "[redacted]",
+        "nested": ["risk-free", "desktop", "[redacted]"],
+    }
+
+
+def test_redact_caps_extreme_nesting_depth():
+    nested: dict = {"leaf": "ok"}
+    for _ in range(_MAX_REDACT_DEPTH + 20):
+        nested = {"child": nested}
+
+    redacted = _redact(nested)
+    node = redacted
+    for _ in range(_MAX_REDACT_DEPTH):
+        assert isinstance(node, dict)
+        node = node["child"]
+    assert node == "[truncated]"
+
+
+@pytest.mark.parametrize(
+    "bad_value",
+    [float("nan"), float("inf"), float("-inf"), "nan", "inf", "-inf", 10**400, True, False],
+)
+def test_window_rejects_non_finite_overflow_and_bool_used_percent(bad_value):
+    assert _window({"used_percent": bad_value}, "primary") is None
+
+
+def test_window_normalizes_negative_zero_and_year_one_offset_timestamp():
+    neg_zero = _window({"used_percent": -0.0, "resets_at": "0001-01-01T00:00:00+02:00"}, "primary")
+    assert neg_zero is not None
+    assert neg_zero.used_percent == 0.0
+    assert math.copysign(1.0, neg_zero.used_percent) == 1.0
+    assert neg_zero.remaining_percent == 100.0
+    assert neg_zero.resets_at is None
+
+    full = _window({"used_percent": 100.0}, "primary")
+    assert full is not None
+    assert full.remaining_percent == 0.0
+    assert math.copysign(1.0, full.remaining_percent) == 1.0
+
+
+@pytest.mark.parametrize(
+    "bad_rate",
+    [float("nan"), float("inf"), float("-inf"), 10**400, True, False],
+)
+def test_usage_notes_ignores_bad_burn_rate(bad_rate):
+    notes = _usage_notes(
+        {
+            "quota_status": "ok",
+            "burn_rate": {"percent_per_hour": bad_rate},
+            "estimated_depletion": "0001-01-01T00:00:00+02:00",
+        }
+    )
+    assert notes == []
+
+
+def test_usage_notes_handles_valid_burn_rate_and_year_one_depletion():
+    notes = _usage_notes(
+        {
+            "quota_status": "ok",
+            "burn_rate": {"percent_per_hour": 2.5},
+            "estimated_depletion": "0001-01-01T00:00:00+02:00",
+        }
+    )
+    assert notes == ["caam burn 2.5%/h"]
+
+
+def test_from_row_handles_year_one_offset_fetched_at():
+    row = _row("codex")
+    row["usage"]["fetched_at"] = "0001-01-01T00:00:00+02:00"
+    account = _from_row(row, status_tool=None)
+    assert account is not None
+    assert account.collected_at is None
+
+
+@pytest.mark.parametrize("bad_tools", [123, "abc", {}])
+def test_status_tools_ignores_non_list_tools(monkeypatch, bad_tools):
+    monkeypatch.setattr("aiuse.collectors.caam.run_json", lambda *_a, **_kw: {"tools": bad_tools})
+    assert _status_tools(timeout=5.0) == {}
+
+
+def test_from_row_redacts_token_shaped_metadata_notes_and_keys():
+    row = _row("claude")
+    row["profile_name"] = "sk-profile"
+    row["usage"]["source"] = "Bearer eyJleak"
+    row["usage"]["quota_status"] = "sk-leak"
+    row["usage"]["plan_type"] = "eyJplanleak"
+    row["usage"]["primary_window"]["label"] = "sk-label"
+    row["usage"]["sk-header"] = "hdr-val"
+    row["usage"]["eyJheader"] = "jwt-hdr-val"
+
+    account = _from_row(row, status_tool=STATUS["tools"][0])
+    assert account is not None
+    assert account.account is None
+    assert account.plan is None
+    assert account.windows[0].label == "primary"
+    assert "caam vault profile limits via [redacted]." in account.notes
+    assert not any("quota_status" in note for note in account.notes)
+    assert "sk-header" not in account.raw["usage"]
+    assert "eyJheader" not in account.raw["usage"]
+
+    serialized = json.dumps(
+        {
+            "notes": account.notes,
+            "account": account.account,
+            "plan": account.plan,
+            "label": account.windows[0].label,
+            "raw": account.raw,
+            "window_raw": account.windows[0].raw,
+        }
+    )
+    for leaked in (
+        "eyJleak",
+        "sk-leak",
+        "sk-profile",
+        "eyJplanleak",
+        "sk-label",
+        "sk-header",
+        "eyJheader",
+    ):
+        assert leaked not in serialized
+
+    # Identity plan fallback from status_tool is also filtered.
+    codex_row = _row("codex")
+    codex_status = copy.deepcopy(STATUS["tools"][1])
+    codex_status["identity"]["plan_type"] = "eyJstatusplan"
+    codex_account = _from_row(codex_row, status_tool=codex_status)
+    assert codex_account is not None
+    assert codex_account.plan is None
+
+
+def test_usage_notes_filters_secret_quota_status_and_keeps_benign():
+    assert _usage_notes({"quota_status": "sk-leak"}) == []
+    assert _usage_notes({"quota_status": "degraded"}) == ["caam quota_status: degraded"]
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "a,sk-test",
+        "a;sk-test",
+        "[eyJtest]",
+        "{eyJtest}",
+        "<" + "gh" + "p_test>",
+        "a|sk-test",
+        "a&sk-test",
+        "a?sk-test",
+        "a\\sk-test",
+        "a+sk-test",
+        ";" + "github" + "_pat_test",
+    ],
+)
+def test_looks_secret_matches_punctuation_delimiters(value):
+    assert _looks_secret(value) is True
+
+
+@pytest.mark.parametrize("value", ["task-foo", "disk-space", "primary", "risk-free", "desktop"])
+def test_looks_secret_ignores_benign_words(value):
+    assert _looks_secret(value) is False
