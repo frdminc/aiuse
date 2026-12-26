@@ -7,11 +7,16 @@ from aiuse.collectors.runner import run_collectors
 from aiuse.config import canonical_disabled_services, collection_policy_fingerprint
 from aiuse.models import AccountUsage, BillingKind, QuotaWindow
 from aiuse.provider_select import (
+    SELECTION_KEY,
     blocked_reason,
+    get_selection,
+    known_providers,
     matches,
+    reenabled_providers,
     set_selection,
     split_known,
     split_patterns,
+    with_include,
 )
 
 
@@ -198,3 +203,66 @@ def test_watch_all_providers_sweep_ignores_the_selection():
     sweep = all_providers_config(config)
     assert "provider_selection" not in sweep and "disabled_services" not in sweep
     assert config["provider_selection"]["include"] == ["claude"]  # the live config is untouched
+
+
+def test_split_patterns_handles_bare_strings_and_rejects_invalid_types():
+    assert split_patterns(None) == []
+    assert split_patterns("claude,codex") == ["claude", "codex"]
+    assert split_patterns(b"claude,codex") == []
+    assert split_patterns(bytearray(b"ab")) == []
+    assert split_patterns(memoryview(b"ab")) == []
+    assert split_patterns({"claude": 1}) == []
+    assert split_patterns(123) == []
+
+
+@pytest.mark.parametrize(
+    ("provider", "pattern"),
+    [
+        ("", "claude"),
+        ("", "*"),
+        ("   ", "claude"),
+        ("   ", "*"),
+        ("claude", ""),
+        ("claude", "   "),
+        (None, "claude"),
+        (123, "claude"),
+        ("claude", None),
+        ("claude", 123),
+    ],
+)
+def test_matches_rejects_empty_whitespace_and_non_string_inputs(provider, pattern):
+    assert not matches(provider, pattern)
+
+
+@pytest.mark.parametrize("config", [[], 123, True])
+def test_get_selection_rejects_non_mapping_config(config):
+    assert get_selection(config) == ([], [])
+
+
+@pytest.mark.parametrize(
+    ("selection", "expected"),
+    [
+        ({"include": "claude", "exclude": "codex"}, ([], [])),
+        ({"include": 123, "exclude": True}, ([], [])),
+        ({"include": {"a": 1}, "exclude": b"claude"}, ([], [])),
+        (
+            {"include": ["claude", True, False, None, "   ", "codex"], "exclude": ("grok", None)},
+            (["claude", "codex"], ["grok"]),
+        ),
+        (
+            {"include": [b"codex", {"a": 1}, 123, "claude"], "exclude": ()},
+            (["claude"], []),
+        ),
+        ("invalid", ([], [])),
+    ],
+)
+def test_get_selection_coerces_only_pattern_sequences(selection, expected):
+    assert get_selection({SELECTION_KEY: selection}) == expected
+
+
+@pytest.mark.parametrize("config", [[], 123, True, "bad", None])
+def test_config_helpers_handle_non_mapping_config(config):
+    assert reenabled_providers(config) == []
+    assert known_providers(config) == known_providers()
+    assert split_known(config) == split_known({})
+    assert with_include(config, ["grok"]) == {SELECTION_KEY: {"include": ["grok"], "exclude": []}}

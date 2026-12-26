@@ -31,10 +31,16 @@ EXCLUDE_REASON = "excluded by --exclude (this run only)"
 _GLOB_CHARS = frozenset("*?[")
 
 
-def split_patterns(values: Iterable[str] | None) -> list[str]:
+def split_patterns(values: Any) -> list[str]:
     """Flatten repeated, comma-separated flag values into lowercase patterns, in order."""
+    if values is None:
+        return []
+    if isinstance(values, str):
+        values = (values,)
+    elif isinstance(values, (bytes, bytearray, memoryview, Mapping)) or not isinstance(values, Iterable):
+        return []
     patterns: list[str] = []
-    for value in values or ():
+    for value in values:
         for item in str(value).split(","):
             item = item.strip().lower().replace(" ", "-")
             if item and item not in patterns:
@@ -42,15 +48,25 @@ def split_patterns(values: Iterable[str] | None) -> list[str]:
     return patterns
 
 
+def _coerce_pattern_list(raw: Any) -> list[str]:
+    if not isinstance(raw, (list, tuple, set, frozenset)):
+        return []
+    return [p for p in raw if isinstance(p, str) and p.strip()]
+
+
 def _names(provider: str) -> set[str]:
     """The canonical id and display name of a provider: what a glob is matched against."""
     return {provider, PROVIDER_DISPLAY_NAMES.get(provider, provider).lower()}
 
 
-def matches(provider: str, pattern: str) -> bool:
+def matches(provider: Any, pattern: Any) -> bool:
     """Whether ``pattern`` (id, alias, display name or glob) names ``provider``."""
+    if not isinstance(provider, str) or not isinstance(pattern, str):
+        return False
     provider = canonical_provider(provider)
     pattern = pattern.strip().lower().replace(" ", "-")
+    if not provider or not pattern:
+        return False
     names = _names(provider)
     if _GLOB_CHARS & set(pattern):
         return any(fnmatchcase(name, pattern) for name in names)
@@ -61,14 +77,14 @@ def matches_any(provider: str, patterns: Iterable[str]) -> bool:
     return any(matches(provider, pattern) for pattern in patterns)
 
 
-def get_selection(config: Mapping[str, Any] | None) -> tuple[list[str], list[str]]:
+def get_selection(config: Any) -> tuple[list[str], list[str]]:
     """The run's ``(include, exclude)`` patterns; both empty when no flag was given."""
-    raw = (config or {}).get(SELECTION_KEY)
+    if not isinstance(config, Mapping):
+        return [], []
+    raw = config.get(SELECTION_KEY)
     if not isinstance(raw, Mapping):
         return [], []
-    include: Any = raw.get("include") or []
-    exclude: Any = raw.get("exclude") or []
-    return [str(p) for p in include], [str(p) for p in exclude]
+    return _coerce_pattern_list(raw.get("include")), _coerce_pattern_list(raw.get("exclude"))
 
 
 def set_selection(config: dict[str, Any], include: list[str], exclude: list[str]) -> None:
@@ -95,19 +111,21 @@ def reenabled_by_include(config: Mapping[str, Any] | None, provider: str) -> boo
     return bool(include) and matches_any(provider, include)
 
 
-def reenabled_providers(config: Mapping[str, Any] | None) -> list[str]:
+def reenabled_providers(config: Any) -> list[str]:
     """Config-disabled providers this run's ``--include`` brings back (a cache cannot have their rows)."""
-    raw = (config or {}).get("disabled_services")
+    if not isinstance(config, Mapping):
+        return []
+    raw = config.get("disabled_services")
     if not isinstance(raw, Mapping):
         return []
     names = {canonical_provider(str(key).strip()) for key in raw if str(key).strip()}
     return sorted(p for p in names if reenabled_by_include(config, p) and blocked_reason(config, p) is None)
 
 
-def known_providers(config: Mapping[str, Any] | None = None) -> list[str]:
+def known_providers(config: Any = None) -> list[str]:
     """Canonical ids globs expand against: the registry plus anything the config disables."""
     names = set(PROVIDER_DISPLAY_NAMES)
-    raw = (config or {}).get("disabled_services")
+    raw = config.get("disabled_services") if isinstance(config, Mapping) else None
     if isinstance(raw, Mapping):
         names.update(canonical_provider(str(key).strip()) for key in raw if str(key).strip())
     return sorted(names)
@@ -118,24 +136,25 @@ def blocked_providers(config: Mapping[str, Any] | None) -> set[str]:
     return {p for p in known_providers(config) if blocked_reason(config, p)}
 
 
-def split_known(config: Mapping[str, Any] | None) -> tuple[list[str], list[str]]:
+def split_known(config: Any) -> tuple[list[str], list[str]]:
     """``(included, excluded)`` over the known providers, after config and flags."""
     from aiuse.config import canonical_disabled_services
 
-    disabled = canonical_disabled_services(dict(config or {}))
+    mapping = config if isinstance(config, Mapping) else {}
+    disabled = canonical_disabled_services(dict(mapping))
     included: list[str] = []
     excluded: list[str] = []
-    for provider in known_providers(config):
-        if provider in disabled or blocked_reason(config, provider):
+    for provider in known_providers(mapping):
+        if provider in disabled or blocked_reason(mapping, provider):
             excluded.append(provider)
         else:
             included.append(provider)
     return included, excluded
 
 
-def with_include(config: Mapping[str, Any] | None, include: list[str]) -> dict[str, Any]:
+def with_include(config: Any, include: list[str]) -> dict[str, Any]:
     """A copy of ``config`` whose ``--include`` is ``include`` (``--exclude`` kept)."""
-    preview = dict(config or {})
+    preview = dict(config) if isinstance(config, Mapping) else {}
     set_selection(preview, include, get_selection(config)[1])
     return preview
 
