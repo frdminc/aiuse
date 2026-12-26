@@ -10,7 +10,9 @@ Spec: https://github.com/frdminc/aiuse/issues/29
 
 from __future__ import annotations
 
-from datetime import datetime
+import math
+import re
+from datetime import datetime, timezone
 from typing import Any, Mapping
 
 from aiuse.analysis.pace import (
@@ -61,6 +63,198 @@ MAX_ACTION_ITEMS = 5
 # Window-duration sort order (shorter first).
 _DURATION_ORDER = {"5h": 0, "daily": 1, "weekly": 2, "monthly": 3}
 
+# Strip ANSI OSC/CSI/ESC sequences before stripping remaining C0/DEL/C1 controls.
+_ANSI_RE = re.compile(
+    r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\|$)"
+    r"|\x9d[^\x07\x9c\x1b]*(?:\x07|\x9c|\x1b\\|$)"
+    r"|\x1b\[[0-?]*[ -/]*[@-~]"
+    r"|\x9b[0-?]*[ -/]*[@-~]"
+    r"|\x1b[@-Z\\-_]"
+)
+_LINE_CTRL_RE = re.compile(r"[\r\n\t]+")
+_CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+
+
+def _finite_float(value: object) -> float | None:
+    """Return a finite float, rejecting bool, non-numeric, NaN/inf, and overflow; normalize -0.0."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        num = float(value)
+    except OverflowError:
+        return None
+    if not math.isfinite(num):
+        return None
+    if num == 0.0:
+        return 0.0
+    return num
+
+
+def _normalize_utc(dt: datetime) -> datetime | None:
+    """Normalize naive or aware datetimes to UTC, returning None on invalid tzinfo."""
+    try:
+        if dt.tzinfo is None or dt.tzinfo.utcoffset(dt) is None:
+            return dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+    except (TypeError, OverflowError, ValueError):
+        return None
+
+
+def _safe_dt_lt(a: datetime | None, b: datetime | None) -> bool:
+    """Compare datetimes safely, normalizing inputs to UTC."""
+    if a is None or b is None:
+        return False
+    try:
+        na = _normalize_utc(a)
+        nb = _normalize_utc(b)
+        if na is None or nb is None:
+            return False
+        return na < nb
+    except (TypeError, OverflowError, ValueError):
+        return False
+
+
+def _safe_timestamp(dt: datetime | None) -> float:
+    """Return POSIX timestamp for sorting, mapping None or invalid dates to +inf."""
+    if dt is None:
+        return float("inf")
+    try:
+        norm = _normalize_utc(dt)
+        if norm is None:
+            return float("inf")
+        ts = norm.timestamp()
+    except (OverflowError, OSError, TypeError, ValueError):
+        return float("inf")
+    return ts if math.isfinite(ts) else float("inf")
+
+
+def _safe_format_clock(
+    when: datetime | None,
+    *,
+    date: bool = False,
+    weekday: bool = False,
+) -> str:
+    """Format a datetime for display without raising on invalid or extreme values."""
+    if when is None:
+        return "?"
+    try:
+        norm = _normalize_utc(when)
+        if norm is None:
+            return "?"
+        return _sanitize_text(format_clock(norm, date=date, weekday=weekday))
+    except (OverflowError, OSError, TypeError, ValueError):
+        return "?"
+
+
+def _safe_exhaustion_lead_seconds(
+    exhaust_at: datetime | None,
+    resets_at: datetime | None,
+) -> float | None:
+    """Compute exhaustion lead seconds safely across naive and aware datetimes."""
+    if exhaust_at is None or resets_at is None:
+        return None
+    try:
+        norm_exhaust = _normalize_utc(exhaust_at)
+        norm_resets = _normalize_utc(resets_at)
+        if norm_exhaust is None or norm_resets is None:
+            return None
+        return _finite_float(exhaustion_lead_seconds(norm_exhaust, norm_resets))
+    except (TypeError, OverflowError, ValueError):
+        return None
+
+
+def _safe_lead_phrase(seconds: float | None) -> str:
+    """Format lead_phrase safely for finite positive seconds."""
+    secs = _finite_float(seconds)
+    if secs is None or secs <= 0 or secs >= 1e10:
+        return ""
+    try:
+        return lead_phrase(secs)
+    except (OverflowError, ValueError):
+        return ""
+
+
+def _safe_days_until_reset(window: QuotaWindow, now: datetime | None) -> float | None:
+    """Compute days until reset safely across naive and aware datetimes."""
+    if window.resets_at is None:
+        return None
+    try:
+        ref = _normalize_utc(now) if now is not None else datetime.now(timezone.utc)
+        resets = _normalize_utc(window.resets_at)
+        if ref is None or resets is None:
+            return None
+        return _finite_float((resets - ref).total_seconds() / 86400.0)
+    except (TypeError, OverflowError, ValueError):
+        return None
+
+
+def _safe_window_pace(window: QuotaWindow, now: datetime | None) -> tuple[int | None, bool]:
+    """Compute window pace safely when timestamps are naive or values are non-finite."""
+    if now is None:
+        return None, False
+    rem = _finite_float(window.remaining())
+    if rem is None or rem <= 0 or window.resets_at is None:
+        return None, False
+    try:
+        norm_now = _normalize_utc(now)
+        norm_reset = _normalize_utc(window.resets_at)
+        if norm_now is None or norm_reset is None:
+            return None, False
+        if norm_reset is not window.resets_at:
+            from dataclasses import replace
+
+            window = replace(window, resets_at=norm_reset)
+        return window_pace(window, norm_now)
+    except (TypeError, OverflowError, ValueError):
+        return None, False
+
+
+def _safe_overall_pace(windows: list[QuotaWindow], now: datetime | None) -> tuple[int | None, bool]:
+    """Compute overall pace safely across windows with possibly naive or non-finite fields."""
+    if now is None or not windows:
+        return None, False
+    try:
+        norm_now = _normalize_utc(now)
+        if norm_now is None:
+            return None, False
+        safe_windows: list[QuotaWindow] = []
+        for window in windows:
+            rem = _finite_float(window.remaining())
+            if rem is None or rem <= 0 or window.resets_at is None:
+                continue
+            norm_reset = _normalize_utc(window.resets_at)
+            if norm_reset is None:
+                continue
+            if norm_reset is not window.resets_at:
+                from dataclasses import replace
+
+                safe_windows.append(replace(window, resets_at=norm_reset))
+            else:
+                safe_windows.append(window)
+        if not safe_windows:
+            return None, False
+        return overall_pace(safe_windows, norm_now)
+    except (TypeError, OverflowError, ValueError):
+        return None, False
+
+
+def _safe_score(value: object) -> float:
+    """Return a comparable finite score, mapping non-finite values to -inf."""
+    score = _finite_float(value)
+    return score if score is not None else float("-inf")
+
+
+def _sanitize_text(value: object) -> str:
+    """Strip ANSI CSI/OSC escapes and C0/DEL/C1 control characters from display text."""
+    if value is None:
+        return ""
+    text = value if isinstance(value, str) else str(value)
+    if not text:
+        return ""
+    text = _ANSI_RE.sub("", text)
+    text = _LINE_CTRL_RE.sub(" ", text)
+    return _CONTROL_CHAR_RE.sub("", text)
+
 
 def _format_english_list(items: list[str]) -> str:
     """Format a list of strings into proper English (e.g., A, B, and C)."""
@@ -80,24 +274,28 @@ def _format_english_list(items: list[str]) -> str:
 
 def _remaining_emoji(remaining: float) -> str:
     """Emoji from remaining-% bands."""
-    if remaining < 10:
+    value = _finite_float(remaining)
+    if value is None:
         return EMOJI_RED
-    if remaining < 25:
+    if value < 10:
+        return EMOJI_RED
+    if value < 25:
         return EMOJI_ORANGE
-    if remaining < 70:
+    if value < 70:
         return EMOJI_YELLOW
     return EMOJI_GREEN
 
 
 def _pace_emoji(pace_ratio: float | None) -> str | None:
     """Emoji override from pace ratio (may be None = no override)."""
-    if pace_ratio is None:
+    ratio = _finite_float(pace_ratio)
+    if ratio is None:
         return None
-    if pace_ratio > 1.30:
+    if ratio > 1.30:
         return EMOJI_ORANGE
-    if pace_ratio > 1.10:
+    if ratio > 1.10:
         return EMOJI_YELLOW
-    if pace_ratio < 0.80:
+    if ratio < 0.80:
         return EMOJI_GREEN
     return None
 
@@ -141,11 +339,13 @@ def _projected_exhaustion_before_reset(
     """
     if pace is None:
         return False
-    if pace.pace_ratio is None or pace.pace_ratio < 1.0:
+    ratio = _finite_float(pace.pace_ratio)
+    if ratio is None or ratio < 1.0:
         return False
-    if pace.projected_used_fraction is not None and pace.projected_used_fraction >= 1.0:
+    projected = _finite_float(pace.projected_used_fraction)
+    if projected is not None and projected >= 1.0:
         return True
-    return pace.projected_exhaust_at is not None and resets_at is not None and pace.projected_exhaust_at < resets_at
+    return _safe_dt_lt(pace.projected_exhaust_at, resets_at)
 
 
 def _projection_disagrees_with_ratio(pace: PaceProfile | None) -> bool:
@@ -157,11 +357,13 @@ def _projection_disagrees_with_ratio(pace: PaceProfile | None) -> bool:
     Reporting the projection *as if the printed ratio implied it* is what
     produced "Pace: `0.00×` normal — projected to exhaust before reset".
     """
-    if pace is None or pace.pace_ratio is None:
+    if pace is None:
         return False
-    if pace.pace_ratio >= 1.0:
+    ratio = _finite_float(pace.pace_ratio)
+    if ratio is None or ratio >= 1.0:
         return False
-    return pace.projected_used_fraction is not None and pace.projected_used_fraction >= 1.0
+    projected = _finite_float(pace.projected_used_fraction)
+    return projected is not None and projected >= 1.0
 
 
 def pace_interpretation(
@@ -169,17 +371,20 @@ def pace_interpretation(
     resets_at: datetime | None,
 ) -> str | None:
     """Human-readable one-line pace projection, or None if no projection to report."""
-    if pace is None or pace.pace_ratio is None:
+    if pace is None or _finite_float(pace.pace_ratio) is None:
         return None
 
     if _projected_exhaustion_before_reset(pace, resets_at):
         phrase = "Projected to exhaust before reset"
-        lead = pace.exhaustion_lead_seconds
+        lead = _finite_float(pace.exhaustion_lead_seconds)
+        if lead is not None and abs(lead) >= 1e10:
+            lead = None
         if lead is None:
-            lead = exhaustion_lead_seconds(pace.projected_exhaust_at, resets_at)
+            lead = _safe_exhaustion_lead_seconds(pace.projected_exhaust_at, resets_at)
         if pace.projected_exhaust_at is not None and lead is not None:
-            when = format_clock(pace.projected_exhaust_at, weekday=True)
-            phrase = f"Projected to exhaust ~{when}{lead_phrase(lead)}"
+            when = _safe_format_clock(pace.projected_exhaust_at, weekday=True)
+            if when != "?":
+                phrase = f"Projected to exhaust ~{when}{_safe_lead_phrase(lead)}"
         if pace.has_overage:
             phrase += " and overage may create real spending"
         return phrase
@@ -200,39 +405,48 @@ def pace_interpretation(
 
 def _chat_deadline(days: float | None, *, estimated: bool = False) -> str:
     """Compact reset-time string for chat output."""
-    if days is None:
+    val = _finite_float(days)
+    if val is None:
         return "reset time unavailable"
-    if days <= 0:
+    if val <= 0:
         return "reset imminent"
-    if estimated:
-        if days < 1:
-            # A carried 5-hour reset is an estimate, but it is hours away, not "~1d".
-            return f"~{max(1, round(days * 24))}h"
-        whole = max(1, int(days + 0.5))
-        return f"~{whole}d" if whole < 3 else f"~{whole} days"
-    # Sub-day → hours+minutes.
-    total_hours = days * 24
-    if total_hours < 24:
-        h = int(total_hours)
-        m = int((total_hours - h) * 60)
-        if m > 0:
-            return f"{h}h {m}m"
-        return f"{h}h"
-    # 1+ days.
-    d = int(days)
-    remainder_hours = int((days - d) * 24)
-    if remainder_hours > 0:
-        return f"{d}d {remainder_hours}h"
-    return f"{d}d"
+    if not math.isfinite(val * 24) or not math.isfinite(val + 0.5) or abs(val) >= 1e9:
+        return "reset time unavailable"
+    try:
+        if estimated:
+            if val < 1:
+                # A carried 5-hour reset is an estimate, but it is hours away, not "~1d".
+                return f"~{max(1, round(val * 24))}h"
+            whole = max(1, int(val + 0.5))
+            return f"~{whole}d" if whole < 3 else f"~{whole} days"
+        # Sub-day → hours+minutes.
+        total_hours = val * 24
+        if total_hours < 24:
+            h = int(total_hours)
+            m = int((total_hours - h) * 60)
+            if m > 0:
+                return f"{h}h {m}m"
+            return f"{h}h"
+        # 1+ days.
+        d = int(val)
+        remainder_hours = int((val - d) * 24)
+        if remainder_hours > 0:
+            return f"{d}d {remainder_hours}h"
+        return f"{d}d"
+    except (OverflowError, ValueError):
+        return "reset time unavailable"
 
 
 def _format_remaining(remaining: float) -> str:
     """Format remaining percentage for chat display."""
-    if remaining <= 0:
+    val = _finite_float(remaining)
+    if val is None:
+        return "?"
+    if val <= 0:
         return "0%"
-    if remaining < 1.0:
+    if val < 1.0:
         return "<1%"
-    return f"{remaining:.0f}%"
+    return f"{val:.0f}%"
 
 
 # ---------------------------------------------------------------------------
@@ -244,7 +458,8 @@ def _is_monthly_window(window: QuotaWindow) -> bool:
     cadence = classify_window_minutes(window.window_minutes)
     if cadence == "monthly":
         return True
-    if window.window_minutes is not None and window.window_minutes >= 28 * 24 * 60:
+    wm = _finite_float(window.window_minutes)
+    if wm is not None and wm >= 28 * 24 * 60:
         return True
     return False
 
@@ -273,7 +488,7 @@ def _build_alert_index(
     for a in alerts:
         key = (a.provider, a.account, a.window_label)
         # Keep highest-score alert if duplicates exist.
-        if key not in idx or a.score > idx[key].score:
+        if key not in idx or _safe_score(a.score) > _safe_score(idx[key].score):
             idx[key] = a
     return idx
 
@@ -325,7 +540,12 @@ class _WindowRow:
         self.account = account
         self.window = window
         self.alert = alert
-        self.remaining = window.remaining() if window.remaining() is not None else 0.0
+        raw_remaining = window.remaining()
+        if raw_remaining is None:
+            self.remaining = 0.0
+        else:
+            parsed_remaining = _finite_float(raw_remaining)
+            self.remaining = parsed_remaining if parsed_remaining is not None else float("nan")
         self.cadence = _cadence_label(window)
         self.is_monthly = _is_monthly_window(window)
         self.governing_warning: str | None = None
@@ -335,11 +555,13 @@ class _WindowRow:
 
         # Pace data.
         pace = alert.pace if alert else None
-        pace_ratio = pace.pace_ratio if pace else None
+        pace_ratio = _finite_float(pace.pace_ratio) if pace else None
 
         self.emoji = status_emoji(self.remaining, pace_ratio)
         self.pace_line = pace_interpretation(pace, window.resets_at)
-        paced: tuple[int | None, bool] = window_pace(window, now) if now is not None else (None, False)
+        paced: tuple[int | None, bool] = (
+            _safe_window_pace(window, now) if now is not None and math.isfinite(self.remaining) else (None, False)
+        )
         self.pace_percent, self.pace_early = paced
 
     @property
@@ -353,12 +575,13 @@ class _WindowRow:
         rem = _format_remaining(self.remaining)
         estimated = not self.window.reset_time_is_precise()
         deadline = _chat_deadline(
-            self.window.days_until_reset(self.now),
+            _safe_days_until_reset(self.window, self.now),
             estimated=estimated,
         )
         verb = "expires" if self.grant else "resets"
         reset_part = deadline if deadline.startswith("reset") else f"{verb} in {deadline}"
-        parts = [f"{rem} left", *([self.grant] if self.grant else []), reset_part]
+        grant = _sanitize_text(self.grant) if self.grant else ""
+        parts = [f"{rem} left", *([grant] if grant else []), reset_part]
         if self.pace_percent is not None:
             parts.append(f"pace {format_pace(self.pace_percent, self.pace_early)}")
         return f"`{' · '.join(parts)}`"
@@ -380,18 +603,17 @@ class _WindowRow:
                 "NONE": 0,
             }.get(self.alert.urgency.name, 0)
 
-        resets_at = self.window.resets_at
-        # Nulls sort last.
-        resets_at_key = resets_at.timestamp() if resets_at else float("inf")
+        # Nulls and invalid/extreme dates sort last.
+        resets_at_key = _safe_timestamp(self.window.resets_at)
 
         return (
             -self.severity_key(),  # worst first
             -urgency_rank,
             resets_at_key,  # soonest first
-            provider_display_name(self.provider).casefold(),
-            (self.account or "").casefold(),
+            _sanitize_text(provider_display_name(self.provider)).casefold(),
+            _sanitize_text(self.account or "").casefold(),
             _duration_sort_key(self.window),
-            self.window.label.casefold(),
+            _sanitize_text(self.window.label).casefold(),
         )
 
 
@@ -481,7 +703,7 @@ def _group_rows_into_pools(rows: list[_WindowRow]) -> list[_PoolEntry]:
     result = [entries[key] for key in order]
     for entry in result:
         # Shortest clock first, matching the table's 5H → WEEK → MONTH columns.
-        entry.rows.sort(key=lambda r: (_duration_sort_key(r.window), r.window.label.casefold()))
+        entry.rows.sort(key=lambda r: (_duration_sort_key(r.window), _sanitize_text(r.window.label).casefold()))
     return result
 
 
@@ -502,13 +724,17 @@ def _apply_governing_warnings(rows: list[_WindowRow]) -> None:
         if len(pool_rows) < 2:
             continue
         # Find the longest-duration window (governing candidate).
-        governing = max(pool_rows, key=lambda r: r.window.window_minutes or 0)
-        if governing.remaining > 0:
-            continue  # Governing is not exhausted; no warning needed.
-        siblings_with_capacity = [r for r in pool_rows if r is not governing and r.remaining > 0]
+        governing = max(pool_rows, key=lambda r: _finite_float(r.window.window_minutes) or 0.0)
+        gov_remaining = _finite_float(governing.remaining)
+        if gov_remaining is None or gov_remaining > 0:
+            continue  # Governing is not exhausted or unknown; no warning needed.
+        siblings_with_capacity = [
+            r for r in pool_rows if r is not governing and (rem := _finite_float(r.remaining)) is not None and rem > 0
+        ]
         if siblings_with_capacity:
-            sibs_str = _format_english_list([f"'{r.window.label}'" for r in siblings_with_capacity])
-            governing.governing_warning = f"The shorter {sibs_str} windows may still show open capacity, but they draw from this same exhausted '{governing.window.label}' budget."
+            sibs_str = _format_english_list([f"'{_sanitize_text(r.window.label)}'" for r in siblings_with_capacity])
+            gov_label = _sanitize_text(governing.window.label)
+            governing.governing_warning = f"The shorter {sibs_str} windows may still show open capacity, but they draw from this same exhausted '{gov_label}' budget."
 
 
 # ---------------------------------------------------------------------------
@@ -595,8 +821,8 @@ def _monthly_pacing_note(
         return None
 
     has_monthly = monthly_providers & important_providers
-    missing_names = sorted(provider_display_name(p) for p in missing)
-    has_names = sorted(provider_display_name(p) for p in has_monthly)
+    missing_names = sorted(_sanitize_text(provider_display_name(p)) for p in missing)
+    has_names = sorted(_sanitize_text(provider_display_name(p)) for p in has_monthly)
 
     missing_str = _format_english_list(missing_names)
     verb = "are" if len(missing_names) > 1 else "is"
@@ -623,10 +849,19 @@ def _alert_pace(
         for r in sub_rows:
             if (r.provider, r.account, r.window.label) == (alert.provider, alert.account, alert.window_label):
                 return r.pace_percent, r.pace_early
-    if alert.pace and alert.pace.pace_ratio is not None:
-        pct = round((alert.pace.pace_ratio - 1) * 100)
-        early = alert.pace.elapsed_fraction is not None and alert.pace.elapsed_fraction < 0.10
-        return pct, early
+    if alert.pace is not None:
+        ratio = _finite_float(alert.pace.pace_ratio)
+        if ratio is not None:
+            scaled = (ratio - 1) * 100
+            if not math.isfinite(scaled):
+                return None, False
+            try:
+                pct = round(scaled)
+            except (OverflowError, ValueError):
+                return None, False
+            elapsed = _finite_float(alert.pace.elapsed_fraction)
+            early = elapsed is not None and elapsed < 0.10
+            return pct, early
     return None, False
 
 
@@ -663,34 +898,36 @@ def _build_action_items(
 
     if routing_context is not None and sub_rows is not None:
         primary_prov = routing_context.primary_provider
+        primary_model_cf = (routing_context.primary_model or "").casefold()
         primary_rows = [
             r
             for r in sub_rows
             if r.provider == primary_prov
-            and (
-                (scope := claude_model_scope(r.window.label)) is None
-                or scope.casefold() in routing_context.primary_model.casefold()
-            )
+            and ((scope := claude_model_scope(r.window.label)) is None or scope.casefold() in primary_model_cf)
         ]
         if primary_rows:
-            min_remaining = min(r.remaining for r in primary_rows)
-            name = provider_display_name(primary_prov)
-            rem = _format_remaining(min_remaining)
-            if min_remaining >= 25:
-                items.append(f"Keep {name} as primary: it has `{rem}` remaining, above the `25%` stability threshold")
-            else:
-                if routing_context.fallback_provider:
-                    fallback_name = provider_display_name(routing_context.fallback_provider)
+            finite_primary = [rem_val for r in primary_rows if (rem_val := _finite_float(r.remaining)) is not None]
+            if finite_primary:
+                min_remaining = min(finite_primary)
+                name = _sanitize_text(provider_display_name(primary_prov))
+                rem = _format_remaining(min_remaining)
+                if min_remaining >= 25:
                     items.append(
-                        f"Switch primary to {fallback_name}: {name} is below the `25%` stability threshold (`{rem}` remaining)"
+                        f"Keep {name} as primary: it has `{rem}` remaining, above the `25%` stability threshold"
                     )
                 else:
-                    items.append(
-                        f"Primary {name} is below the `25%` stability threshold (`{rem}` remaining), but no fallback is configured"
-                    )
+                    if routing_context.fallback_provider:
+                        fallback_name = _sanitize_text(provider_display_name(routing_context.fallback_provider))
+                        items.append(
+                            f"Switch primary to {fallback_name}: {name} is below the `25%` stability threshold (`{rem}` remaining)"
+                        )
+                    else:
+                        items.append(
+                            f"Primary {name} is below the `25%` stability threshold (`{rem}` remaining), but no fallback is configured"
+                        )
 
         if routing_context.fallback_provider:
-            name = provider_display_name(routing_context.fallback_provider)
+            name = _sanitize_text(provider_display_name(routing_context.fallback_provider))
             items.append(f"Use {name} as the free fallback")
 
     # Sort alerts into priority buckets.
@@ -704,7 +941,8 @@ def _build_action_items(
 
         # Bucket 0: exhausted governing (remaining ~0 and it's a long window).
         cadence = classify_window_minutes(a.window_minutes)
-        if a.remaining_percent < 1 and cadence == "monthly":
+        rem_pct = _finite_float(a.remaining_percent)
+        if rem_pct is not None and rem_pct < 1 and cadence == "monthly":
             buckets[0].append(a)
         elif urgency_high and a.kind == "conserve":
             buckets[1].append(a)
@@ -726,11 +964,13 @@ def _build_action_items(
                 continue
             seen_pools.add(pool_key)
 
-            name = provider_display_name(a.provider)
-            scope = pool_scope_label(pool_id)
-            acct = f" · {a.account}" if a.account else ""
+            name = _sanitize_text(provider_display_name(a.provider))
+            scope = _sanitize_text(pool_scope_label(pool_id))
+            acct_text = _sanitize_text(a.account) if a.account else ""
+            acct = f" · {acct_text}" if acct_text else ""
             if scope:
                 acct += f" · {scope}"
+            rem_pct = _finite_float(a.remaining_percent)
             rem = _format_remaining(a.remaining_percent)
             pace_pct, pace_early = _alert_pace(a, sub_rows, now)
             gate = f" — {OPERATOR_APPROVAL_NOTICE}" if a.requires_operator_approval else ""
@@ -738,14 +978,14 @@ def _build_action_items(
             if a.kind == "conserve":
                 # Nothing left to conserve — the plain report tags these `empty`
                 # rather than advising pace, and this must say the same thing.
-                if a.remaining_percent < 1:
+                if rem_pct is not None and rem_pct < 1:
                     items.append(f"{name}{acct} is exhausted{gate}")
                     continue
                 pace_s = f" and pace `{format_pace(pace_pct, pace_early)}`" if pace_pct is not None else ""
                 items.append(f"Conserve {name}{acct}: `{rem}` remains{pace_s}{gate}")
             elif a.kind == "burn":
                 pace_s = f" pacing at `{format_pace(pace_pct, pace_early)}`" if pace_pct is not None else ""
-                if a.remaining_percent < 1:
+                if rem_pct is not None and rem_pct < 1:
                     items.append(f"{name}{acct} is exhausted{gate}")
                 else:
                     items.append(f"{name}{acct} has `{rem}` remaining{pace_s}; capacity may be wasted{gate}")
@@ -758,41 +998,83 @@ def _build_action_items(
 # ---------------------------------------------------------------------------
 
 
+def _safe_usd_refill_total(account: AccountUsage) -> float | None:
+    for window in account.windows:
+        if window.refill_capacity_unit == "usd" and window.refill_capacity:
+            cap = _finite_float(window.refill_capacity)
+            if cap is not None and cap != 0.0:
+                return cap
+    return None
+
+
 def _render_prepaid_row(account: AccountUsage, *, include_account: bool = True) -> list[str]:
     """Render a single prepaid/API balance row."""
     lines: list[str] = []
-    name = provider_display_name(account.provider)
-    acct_part = f" · {account.account}" if include_account and account.account else ""
+    name = _sanitize_text(provider_display_name(account.provider))
+    acct_text = _sanitize_text(account.account) if include_account and account.account else ""
+    acct_part = f" · {acct_text}" if acct_text else ""
 
     from aiuse.report import _api_inventory_note, dollar_meter
 
+    bal = _finite_float(account.balance_usd)
+    credits = _finite_float(account.credits_remaining)
+    uc = account.usage_credits
+    uc_used = _finite_float(uc.used) if uc is not None else None
+    uc_limit = _finite_float(uc.limit) if uc is not None else None
+    spent = _finite_float(account.spent_usd)
+
     if canonical_provider(account.provider) == "bedrock":
         # Pay-as-you-go spend. A missing or zero total is UNKNOWN, not $0.
-        lines.append(f"{EMOJI_INFO} **{name}{acct_part}**: `{_api_inventory_note(account)}`")
+        bedrock_unsafe = (
+            (account.balance_usd is not None and bal is None)
+            or (account.spent_usd is not None and spent is None)
+            or (uc is not None and uc.used is not None and uc_used is None)
+            or (uc is not None and uc.limit is not None and uc_limit is None)
+        )
+        if bedrock_unsafe:
+            note = "UNKNOWN"
+        else:
+            try:
+                note = _sanitize_text(_api_inventory_note(account))
+            except (OverflowError, TypeError, ValueError):
+                note = "UNKNOWN"
+        lines.append(f"{EMOJI_INFO} **{name}{acct_part}**: `{note}`")
         return lines
 
-    uc = account.usage_credits
     spend_up = (
         account.billing_kind == BillingKind.PAYG_API
         and uc is not None
         and uc.used is not None
         and account.balance_usd is None
     )
-    if spend_up or account.balance_usd is not None or account.credits_remaining is not None:
-        if account.balance_usd is not None and account.balance_usd < 0:
-            lines.append(
-                f"{EMOJI_PREPAID} **{name}{acct_part}**: `{dollar_meter('down', 'prepaid', account.balance_usd)}` (negative reported)"
-            )
-        elif not spend_up and (
-            account.balance_usd == 0 or (account.balance_usd is None and account.credits_remaining == 0)
-        ):
-            lines.append(f"{EMOJI_PREPAID} **{name}{acct_part}**: `empty`")
-        elif account.credits_remaining is not None and account.credits_remaining < 0 and account.balance_usd is None:
-            lines.append(
-                f"{EMOJI_PREPAID} **{name}{acct_part}**: `↓ {account.credits_remaining:g} credits` (negative reported)"
-            )
+    if spend_up:
+        if uc_used is not None:
+            lines.append(f"{EMOJI_PREPAID} **{name}{acct_part}**: `{dollar_meter('up', 'PAYG', uc_used, uc_limit)}`")
         else:
-            lines.append(f"{EMOJI_PREPAID} **{name}{acct_part}**: `{_api_inventory_note(account)}`")
+            lines.append(f"{EMOJI_PREPAID} **{name}{acct_part}**: API")
+    elif bal is not None or credits is not None:
+        if bal is not None and bal < 0:
+            lines.append(
+                f"{EMOJI_PREPAID} **{name}{acct_part}**: `{dollar_meter('down', 'prepaid', bal)}` (negative reported)"
+            )
+        elif bal == 0 or (bal is None and credits == 0):
+            lines.append(f"{EMOJI_PREPAID} **{name}{acct_part}**: `empty`")
+        elif credits is not None and credits < 0 and bal is None:
+            lines.append(f"{EMOJI_PREPAID} **{name}{acct_part}**: `↓ {credits:g} credits` (negative reported)")
+        elif bal is not None:
+            if spent is not None:
+                left = dollar_meter("down", "plan", bal, _safe_usd_refill_total(account))
+                lines.append(f"{EMOJI_PREPAID} **{name}{acct_part}**: `↑ ${spent:.2f} spent · {left}`")
+            elif account.spent_usd is not None:
+                lines.append(f"{EMOJI_PREPAID} **{name}{acct_part}**: `{dollar_meter('down', 'prepaid', bal)}`")
+            else:
+                try:
+                    note = _sanitize_text(_api_inventory_note(account))
+                except (OverflowError, TypeError, ValueError):
+                    note = dollar_meter("down", "prepaid", bal)
+                lines.append(f"{EMOJI_PREPAID} **{name}{acct_part}**: `{note}`")
+        else:
+            lines.append(f"{EMOJI_PREPAID} **{name}{acct_part}**: `↓ {credits:g} credits`")
     else:
         lines.append(f"{EMOJI_PREPAID} **{name}{acct_part}**: API")
 
@@ -808,16 +1090,17 @@ def _row_notes(row: _WindowRow, *, provider: str, windows: list[QuotaWindow]) ->
 
     bind = ceiling_binding_note(row.window, provider, windows)
     if bind:
-        notes.append(bind)
+        notes.append(_sanitize_text(bind))
     model = claude_model_scope(row.window.label)
     if model is not None and model.casefold() != "fable":
-        notes.append(f"{model} draws from the shared weekly; not a separate quota")
+        notes.append(f"{_sanitize_text(model)} draws from the shared weekly; not a separate quota")
     if row.pace_line:
-        notes.append(row.pace_line)
-    if row.remaining <= 0 and not row.pace_line and not row.governing_warning:
+        notes.append(_sanitize_text(row.pace_line))
+    row_rem = _finite_float(row.remaining)
+    if row_rem is not None and row_rem <= 0 and not row.pace_line and not row.governing_warning:
         notes.append("Exhausted")
     if row.governing_warning:
-        notes.append(row.governing_warning)
+        notes.append(_sanitize_text(row.governing_warning))
     return notes
 
 
@@ -827,20 +1110,27 @@ def _window_line_label(row: _WindowRow, scope: str | None) -> str:
     Inside a ``gemini`` entry the label "Gemini 5-hour" only needs to say
     "5-hour" — the heading already carries the pool.
     """
-    label = row.window.label
+    label = _sanitize_text(row.window.label)
+    clean_scope = _sanitize_text(scope) if scope else ""
     shown = label
-    if scope and label.casefold().startswith(scope.casefold()):
-        trimmed = label[len(scope) :].strip(" ·-—")
+    if clean_scope and label.casefold().startswith(clean_scope.casefold()):
+        trimmed = label[len(clean_scope) :].strip(" ·-—")
         if trimmed:
             shown = trimmed
-    return human_window_label(shown)
+    return _sanitize_text(human_window_label(shown))
 
 
 def _chat_heading(provider: str, account: str | None, *extra: str | None, include_account: bool = True) -> str:
-    parts = [provider_display_name(provider)]
+    parts = [_sanitize_text(provider_display_name(provider))]
     if include_account and account:
-        parts.append(account)
-    parts.extend(part for part in extra if part)
+        clean_account = _sanitize_text(account)
+        if clean_account:
+            parts.append(clean_account)
+    for part in extra:
+        if part:
+            clean_part = _sanitize_text(part)
+            if clean_part:
+                parts.append(clean_part)
     return f"**{' · '.join(parts)}**"
 
 
@@ -862,7 +1152,7 @@ def _render_fable_block(row: _WindowRow) -> list[str]:
     """Fable as its own human block: allowance, reset, Fable-cap pace, no score."""
     rem = _format_remaining(row.remaining)
     estimated = not row.window.reset_time_is_precise()
-    deadline = _chat_deadline(row.window.days_until_reset(row.now), estimated=estimated)
+    deadline = _chat_deadline(_safe_days_until_reset(row.window, row.now), estimated=estimated)
     reset_part = deadline if deadline.startswith("reset") else f"resets in {deadline}"
     parts = [f"{rem} of Fable cap left", reset_part]
     if row.pace_percent is not None:
@@ -877,7 +1167,8 @@ def _render_fable_block(row: _WindowRow) -> list[str]:
         ),
         "   ↳ Also limited by Claude's shared weekly allowance.",
     ]
-    if row.remaining <= 0:
+    row_rem = _finite_float(row.remaining)
+    if row_rem is not None and row_rem <= 0:
         lines.append(
             "   ↳ Fable's included allowance is used up. "
             "Switch to another Claude model if shared allowance remains, "
@@ -902,23 +1193,26 @@ def _render_pool_entry(
     shared-Claude-window omp gate the same way.
     """
     gate_lines = [f"   ↳ {OPERATOR_APPROVAL_NOTICE}"] if operator_gate else []
-    if rate_gate is not None:
-        reset = parse_dt(rate_gate.get("resets_at"))
-        until = format_clock(reset, date=True) if reset is not None else str(rate_gate.get("resets_at") or "?")
+    if isinstance(rate_gate, Mapping):
+        raw_reset = rate_gate.get("resets_at")
+        reset = parse_dt(raw_reset) if isinstance(raw_reset, str) else None
+        until = _safe_format_clock(reset, date=True) if reset is not None else (_sanitize_text(raw_reset) or "?")
+        gate_label = _sanitize_text(rate_gate.get("window_label")) or "window"
         gate_lines.append(
-            f"   ↳ 🚫 Rate-gated: shared Claude {rate_gate.get('window_label') or 'window'} exhausted until {until} — "
+            f"   ↳ 🚫 Rate-gated: shared Claude {gate_label} exhausted until {until} — "
             "credits cannot be spent before it resets"
         )
     headline_windows = [r.window for r in entry.rows if not cursor_breakdown_window(r.window, provider=entry.provider)]
     overall, overall_early = (
-        overall_pace(headline_windows, now) if now is not None and headline_windows else (None, False)
+        _safe_overall_pace(headline_windows, now) if now is not None and headline_windows else (None, False)
     )
     pace_suffix = f" · pace {format_pace(overall, overall_early)}" if overall is not None else ""
 
     if len(entry.rows) == 1:
         row = entry.rows[0]
+        label = _sanitize_text(human_window_label(row.window.label))
         lines = [
-            f"{row.emoji} {_chat_heading(row.provider, row.account, human_window_label(row.window.label), include_account=include_account)}{pace_suffix}",
+            f"{row.emoji} {_chat_heading(row.provider, row.account, label, include_account=include_account)}{pace_suffix}",
             f"   ↳ {row.status_line}",
             *gate_lines,
         ]
@@ -947,24 +1241,25 @@ def _grant_fragment(account: AccountUsage, window: QuotaWindow) -> str | None:
     counts up through the grant. The left figure counts down and is part of
     the monthly plan, not pay-as-you-go.
     """
-    if account.spent_usd is None:
+    spent = _finite_float(account.spent_usd)
+    if spent is None:
         return None
     from aiuse.report import dollar_meter
 
-    parts = [f"↑ ${account.spent_usd:.2f} spent"]
-    if account.balance_usd is not None:
-        total = (
-            float(window.refill_capacity) if window.refill_capacity_unit == "usd" and window.refill_capacity else None
-        )
-        parts.append(dollar_meter("down", "plan", account.balance_usd, total))
+    parts = [f"↑ ${spent:.2f} spent"]
+    bal = _finite_float(account.balance_usd)
+    if bal is not None:
+        cap = _finite_float(window.refill_capacity) if window.refill_capacity_unit == "usd" else None
+        total = cap if cap is not None and cap != 0.0 else None
+        parts.append(dollar_meter("down", "plan", bal, total))
     return " · ".join(parts)
 
 
 def _prepaid_sort_key(account: AccountUsage) -> tuple[Any, ...]:
     """Sort prepaid rows: negative/zero first, then lowest positive, then highest."""
-    bal = account.balance_usd
+    bal = _finite_float(account.balance_usd)
     if bal is None:
-        bal = float("inf")  # Unknown balances sort last.
+        return (1, float("inf"))  # Unknown or non-finite balances sort last.
     if bal <= 0:
         return (0, bal)  # Negative/zero first.
     return (1, bal)  # Positive, ascending.
@@ -991,12 +1286,14 @@ def _has_reportable_usage(account: AccountUsage) -> bool:
 
 def _render_routing(routing: RoutingContext) -> str:
     lines = ["🎯 **ROUTING**", ""]
-    primary_prov = provider_display_name(routing.primary_provider)
-    primary = f"`{routing.primary_model}` via `{primary_prov}`"
+    primary_prov = _sanitize_text(provider_display_name(routing.primary_provider))
+    primary_model = _sanitize_text(routing.primary_model)
+    primary = f"`{primary_model}` via `{primary_prov}`"
     lines.append(f"Primary: {primary}")
     if routing.fallback_model and routing.fallback_provider:
-        fallback_prov = provider_display_name(routing.fallback_provider)
-        fallback = f"`{routing.fallback_model}` via `{fallback_prov}`"
+        fallback_prov = _sanitize_text(provider_display_name(routing.fallback_provider))
+        fallback_model = _sanitize_text(routing.fallback_model)
+        fallback = f"`{fallback_model}` via `{fallback_prov}`"
         lines.append(f"Fallback: {fallback}")
     return "\n".join(lines)
 
@@ -1006,7 +1303,7 @@ def render_chat_report(
     alerts: list[UseOrLoseAlert],
     routing_context: RoutingContext | None = None,
     *,
-    config: dict[str, Any] | None = None,
+    config: Mapping[str, Any] | None = None,
 ) -> str:
     """Deterministic rich chat-format renderer.
 
@@ -1017,17 +1314,24 @@ def render_chat_report(
     sections: list[str] = []
 
     # --- Header ---
-    ts = format_clock(snapshot.collected_at, date=True)
-    sections.append(f"🤖 **AI USAGE · {ts} · aiuse {snapshot.aiuse_version or '?'}**\n━━━━━━━━━━━━━━━━━━━━")
+    ts = _safe_format_clock(snapshot.collected_at, date=True)
+    version = _sanitize_text(snapshot.aiuse_version) or "?"
+    sections.append(f"🤖 **AI USAGE · {ts} · aiuse {version}**\n━━━━━━━━━━━━━━━━━━━━")
 
-    for provider, reason in sorted((getattr(snapshot, "disabled_services", None) or {}).items()):
-        sections.append(f"🚫 **Disabled by operator:** {provider_display_name(provider)} — {reason}")
+    disabled_services = getattr(snapshot, "disabled_services", None)
+    if isinstance(disabled_services, Mapping):
+        for provider, reason in sorted(disabled_services.items(), key=lambda item: str(item[0])):
+            prov_name = _sanitize_text(provider_display_name(_sanitize_text(provider)))
+            sections.append(f"🚫 **Disabled by operator:** {prov_name} — {_sanitize_text(reason)}")
 
-    for key, reason in sorted((getattr(snapshot, "hidden_pools", None) or {}).items()):
-        sections.append(f"🙈 **Hidden by operator:** {key} — {reason}")
+    hidden_pools = getattr(snapshot, "hidden_pools", None)
+    if isinstance(hidden_pools, Mapping):
+        for key, reason in sorted(hidden_pools.items(), key=lambda item: str(item[0])):
+            sections.append(f"🙈 **Hidden by operator:** {_sanitize_text(key)} — {_sanitize_text(reason)}")
 
-    raw_analysis = (config or {}).get("analysis")
-    analysis_cfg = raw_analysis if isinstance(raw_analysis, dict) else {}
+    cfg: dict[str, Any] | None = dict(config) if isinstance(config, Mapping) else None
+    raw_analysis = cfg.get("analysis") if cfg is not None else None
+    analysis_cfg = raw_analysis if isinstance(raw_analysis, Mapping) else {}
     show_total_rows = bool(analysis_cfg.get("show_total_rows", False))
 
     if routing_context is not None:
@@ -1067,7 +1371,7 @@ def render_chat_report(
 
     for account in sub_accounts:
         for window in account.windows:
-            if not show_total_rows and _hide_ceiling_window(account, window, config):
+            if not show_total_rows and _hide_ceiling_window(account, window, cfg):
                 continue
             if is_cursor_on_demand_window(window, provider=account.provider):
                 continue
@@ -1088,7 +1392,9 @@ def render_chat_report(
     pool_entries.sort(key=lambda e: e.sort_key())
     windows_by_account = {(a.provider, a.account): a.windows for a in sub_accounts}
     gated_accounts = {(a.provider, a.account) for a in sub_accounts if a.requires_operator_approval}
-    rate_gates = {(a.provider, a.account): a.rate_gated_by for a in sub_accounts if a.rate_gated_by is not None}
+    rate_gates = {
+        (a.provider, a.account): a.rate_gated_by for a in sub_accounts if isinstance(a.rate_gated_by, Mapping)
+    }
     include_account = _chat_includes_account(snapshot.accounts)
     if pool_entries:
         lines = ["📊 **SUBSCRIPTION WINDOWS**"]
@@ -1119,7 +1425,10 @@ def render_chat_report(
                     if host is not None:
                         from aiuse.report import _extra_usage_wallet_fragment
 
-                        wallet = _extra_usage_wallet_fragment(host).strip(" ·")
+                        try:
+                            wallet = _sanitize_text(_extra_usage_wallet_fragment(host)).strip(" ·")
+                        except (OverflowError, TypeError, ValueError):
+                            wallet = ""
                         if wallet:
                             lines.append(f"   ↳ {wallet}")
             for row in fable_rows:
@@ -1151,14 +1460,14 @@ def render_chat_report(
     if error_accounts or no_data_accounts or snapshot.collector_errors:
         lines = ["⚠️ **ERRORS**"]
         for err in snapshot.collector_errors:
-            lines.append(f"   ↳ {err}")
+            lines.append(f"   ↳ {_sanitize_text(err)}")
         for acc in error_accounts:
-            name = provider_display_name(acc.provider)
-            who = acc.account or "default"
-            lines.append(f"   ↳ {name} ({who}): {acc.error}")
+            name = _sanitize_text(provider_display_name(acc.provider))
+            who = _sanitize_text(acc.account) or "default"
+            lines.append(f"   ↳ {name} ({who}): {_sanitize_text(acc.error)}")
         for acc in no_data_accounts:
-            name = provider_display_name(acc.provider)
-            who = acc.account or "default"
+            name = _sanitize_text(provider_display_name(acc.provider))
+            who = _sanitize_text(acc.account) or "default"
             lines.append(f"   ↳ {name} ({who}): no usage data")
         sections.append("\n".join(lines))
 
