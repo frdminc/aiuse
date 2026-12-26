@@ -2,6 +2,13 @@
 
 from __future__ import annotations
 
+import json
+import math
+from types import MappingProxyType, SimpleNamespace
+from typing import Any
+
+import pytest
+
 from aiuse.analysis.suggest import format_suggestion_line, pick_suggestion, suggestion_to_dict
 from aiuse.models import Urgency, UseOrLoseAlert
 
@@ -127,3 +134,171 @@ def test_format_and_dict_shape():
     line = format_suggestion_line(alert)
     assert line.startswith("suggest:")
     assert "91%" in line
+
+
+def test_pick_suggestion_materializes_generator_once_for_pool_masking():
+    burn = _alert("codex", "g@x.com", "5h", 20.0, 0.2, kind="burn", score=80.0, minutes=300)
+    conserve = _alert("codex", "g@x.com", "weekly", 30.0, 5.0, kind="conserve", score=90.0, minutes=10080)
+    empty = _alert("codex", "g@x.com", "weekly", 0.0, 5.0, kind="conserve", score=10.0, minutes=10080)
+    empty_info = _alert(
+        "codex", "g@x.com", "weekly", 0.0, 5.0, kind="burn", score=10.0, urgency=Urgency.INFO, minutes=10080
+    )
+    other = _alert("codex", "h@x.com", "weekly", 30.0, 5.0, kind="conserve", score=99.0, minutes=10080)
+
+    assert pick_suggestion(a for a in [burn, conserve]) is None
+    assert pick_suggestion(a for a in [burn, empty]) is None
+    assert pick_suggestion(a for a in [burn, empty_info]) is None
+    assert pick_suggestion(a for a in [burn, other]) is burn
+
+
+@pytest.mark.parametrize(
+    "bad_alerts",
+    [None, "burn", b"burn", bytearray(b"burn"), memoryview(b"burn"), 42],
+)
+def test_pick_suggestion_rejects_invalid_alerts_container(bad_alerts: Any):
+    assert pick_suggestion(bad_alerts) is None
+
+
+def test_pick_suggestion_ignores_malformed_elements():
+    burn = _burn(70.0)
+    partial_burn_stub = SimpleNamespace(kind="burn", urgency=Urgency.HIGH)
+    partial_conserve_stub = SimpleNamespace(kind="conserve", urgency=Urgency.HIGH)
+    missing_remaining_stub = SimpleNamespace(
+        kind="burn",
+        urgency=Urgency.HIGH,
+        provider="claude",
+        account="a@x.com",
+        window_label="claude weekly",
+        days_until_reset=2.0,
+        score=99.0,
+        window_minutes=None,
+        plan=None,
+        pace=None,
+    )
+    missing_sort_stub = SimpleNamespace(
+        kind="burn",
+        urgency=Urgency.HIGH,
+        provider="claude",
+        account="a@x.com",
+        window_label="claude weekly",
+        remaining_percent=80.0,
+        days_until_reset=2.0,
+    )
+    mixed: list[Any] = [
+        None,
+        object(),
+        "bad",
+        partial_burn_stub,
+        partial_conserve_stub,
+        missing_remaining_stub,
+        missing_sort_stub,
+        burn,
+    ]
+    assert pick_suggestion(mixed) is burn
+    assert pick_suggestion([partial_burn_stub]) is None
+
+
+@pytest.mark.parametrize("bad_config", ["bad", 123, ["not", "a", "mapping"]])
+def test_pick_suggestion_falls_back_on_non_mapping_config(bad_config: Any):
+    claude = _burn(50.0, rem=50.0, provider="claude")
+    copilot = _burn(50.0, rem=50.0, provider="copilot")
+    assert pick_suggestion([claude, copilot], bad_config) is claude
+
+
+def test_pick_suggestion_accepts_non_dict_mapping_config():
+    claude = _burn(50.0, rem=50.0, provider="claude")
+    copilot = _burn(50.0, rem=50.0, provider="copilot")
+    cfg = MappingProxyType({"plans": {"copilot": {"monthly_price": 500}}})
+    assert pick_suggestion([claude, copilot], cfg) is copilot
+
+
+@pytest.mark.parametrize(
+    ("days", "expected"),
+    [
+        (float("-inf"), "reset time unknown"),
+        (float("inf"), "reset time unknown"),
+        (float("nan"), "reset time unknown"),
+        (10**400, "reset time unknown"),
+        (True, "reset time unknown"),
+        (-0.0, "within ~1h"),
+        (0.0, "within ~1h"),
+    ],
+)
+def test_format_suggestion_line_guards_days_until_reset(days: Any, expected: str):
+    alert: Any = _burn(50.0, rem=60.0)
+    alert.days_until_reset = days
+    line = format_suggestion_line(alert)
+    assert expected in line
+    assert "nan days" not in line.lower()
+    assert "inf days" not in line.lower()
+
+
+@pytest.mark.parametrize(
+    ("bad_num", "expected_usage", "expected_score"),
+    [
+        (float("-inf"), "?% used / ?% left", "score ?"),
+        (float("inf"), "?% used / ?% left", "score ?"),
+        (float("nan"), "?% used / ?% left", "score ?"),
+        (10**400, "?% used / ?% left", "score ?"),
+        (True, "?% used / ?% left", "score ?"),
+        (-0.0, "100% used / 0% left", "score 0"),
+    ],
+)
+def test_format_suggestion_line_guards_remaining_and_score(
+    bad_num: Any,
+    expected_usage: str,
+    expected_score: str,
+):
+    alert: Any = _burn(bad_num, rem=bad_num)
+    line = format_suggestion_line(alert)
+    assert expected_usage in line
+    assert expected_score in line
+    assert "-0%" not in line
+    assert "score -0" not in line
+    assert "nan%" not in line.lower()
+    assert "inf%" not in line.lower()
+
+
+def test_format_suggestion_line_sanitizes_control_chars_to_single_line():
+    alert = _burn(50.0, rem=40.0)
+    alert.account = "\n\r\t\x1b[31muser\x7f\nname\t"
+    alert.window_label = "5h\x1b[0m\r\nwindow\x07label"
+    line = format_suggestion_line(alert)
+    assert "\n" not in line
+    assert "\r" not in line
+    assert "\x1b" not in line
+    assert "\x7f" not in line
+    assert "\x07" not in line
+    assert "[31muser name" in line
+    assert "5h [0m window label" in line
+
+    blank_alert = _burn(50.0, rem=40.0)
+    blank_alert.account = "\r\n\t\x1b"
+    blank_alert.window_label = "\x00\x7f  \n"
+    blank_line = format_suggestion_line(blank_alert)
+    assert "· default · window:" in blank_line
+
+
+@pytest.mark.parametrize("bad_num", [float("-inf"), float("inf"), float("nan"), 10**400, True])
+def test_suggestion_to_dict_is_strict_json_safe_for_non_finite_values(bad_num: Any):
+    alert: Any = _burn(bad_num, rem=bad_num)
+    alert.days_until_reset = bad_num
+    d = suggestion_to_dict(alert)
+    assert d is not None
+    assert d["remaining_percent"] is None
+    assert d["days_until_reset"] is None
+    assert d["score"] is None
+    json.dumps(d, allow_nan=False)
+
+
+def test_suggestion_to_dict_normalizes_negative_zero_and_non_enum_urgency():
+    alert: Any = _burn(-0.0, rem=-0.0)
+    alert.days_until_reset = -0.0
+    alert.urgency = "custom"
+    d = suggestion_to_dict(alert)
+    assert d is not None
+    assert d["urgency"] == "custom"
+    for field in ("remaining_percent", "days_until_reset", "score"):
+        assert d[field] == 0.0
+        assert math.copysign(1.0, d[field]) == 1.0
+    json.dumps(d, allow_nan=False)
