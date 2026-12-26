@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import os
 import re
+import stat
 import subprocess
 from pathlib import Path
 
-from aiuse.secretspec import ensure_manifest
+import pytest
+
+from aiuse.secretspec import ensure_manifest, resolve_manifest_path
 
 ROOT = Path(__file__).resolve().parents[1]
 PLIST = ROOT / "packaging/launchd/com.djbclark.aiuse-credits-refresh.plist"
@@ -98,3 +102,175 @@ def test_launchd_refresh_wrapper_runs_both_pools_even_when_first_fails(tmp_path)
     )
     assert res_fail.returncode == 2
     assert len(log.read_text(encoding="utf-8").splitlines()) == 2
+
+
+def test_new_manifest_has_0600_mode(tmp_path: Path) -> None:
+    path = tmp_path / "secretspec.toml"
+    ensure_manifest(path)
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+
+
+def test_upgraded_manifest_has_0600_mode(tmp_path: Path) -> None:
+    path = tmp_path / "secretspec.toml"
+    path.write_text('[project]\nname = "aiuse"\n\n[profiles.default]\nOPENCODE_ZEN_COOKIE = { required = false }\n')
+    path.chmod(0o644)
+    ensure_manifest(path)
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    assert "ANTHROPIC_ADMIN_KEY =" in path.read_text(encoding="utf-8")
+
+
+def test_upgrade_preserves_original_and_cleans_temp_on_replace_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "secretspec.toml"
+    original = '[project]\nname = "aiuse"\n\n[profiles.default]\nOPENCODE_ZEN_COOKIE = { required = false }\n'
+    path.write_text(original, encoding="utf-8")
+
+    def fail_replace(src: str | os.PathLike[str], dst: str | os.PathLike[str]) -> None:
+        raise OSError("replace failed")
+
+    monkeypatch.setattr(os, "replace", fail_replace)
+    with pytest.raises(OSError, match="replace failed"):
+        ensure_manifest(path)
+
+    assert path.read_text(encoding="utf-8") == original
+    assert [entry.name for entry in tmp_path.iterdir()] == ["secretspec.toml"]
+
+
+@pytest.mark.parametrize("fail_step", ["fchmod", "fdopen"])
+def test_upgrade_failure_closes_fd_and_unlinks_temp(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fail_step: str
+) -> None:
+    path = tmp_path / "secretspec.toml"
+    original = '[project]\nname = "aiuse"\n\n[profiles.default]\nOPENCODE_ZEN_COOKIE = { required = false }\n'
+    path.write_text(original, encoding="utf-8")
+    seen_fds: list[int] = []
+    closed_fds: list[int] = []
+    real_close = os.close
+
+    def track_close(fd: int) -> None:
+        closed_fds.append(fd)
+        real_close(fd)
+
+    def fail_step_fn(fd: int, *args: object, **kwargs: object) -> object:
+        seen_fds.append(fd)
+        raise OSError(f"{fail_step} failed")
+
+    monkeypatch.setattr(os, "close", track_close)
+    monkeypatch.setattr(os, fail_step, fail_step_fn)
+
+    with pytest.raises(OSError, match=f"{fail_step} failed"):
+        ensure_manifest(path)
+
+    assert len(seen_fds) == 1
+    assert seen_fds[0] in closed_fds
+    assert path.read_text(encoding="utf-8") == original
+    assert [entry.name for entry in tmp_path.iterdir()] == ["secretspec.toml"]
+
+
+@pytest.mark.parametrize("fail_step", ["fchmod", "fdopen"])
+def test_create_failure_closes_fd_and_unlinks_partial_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fail_step: str
+) -> None:
+    path = tmp_path / "secretspec.toml"
+    seen_fds: list[int] = []
+    closed_fds: list[int] = []
+    real_close = os.close
+
+    def track_close(fd: int) -> None:
+        closed_fds.append(fd)
+        real_close(fd)
+
+    def fail_step_fn(fd: int, *args: object, **kwargs: object) -> object:
+        seen_fds.append(fd)
+        raise OSError(f"{fail_step} failed")
+
+    monkeypatch.setattr(os, "close", track_close)
+    monkeypatch.setattr(os, fail_step, fail_step_fn)
+
+    with pytest.raises(OSError, match=f"{fail_step} failed"):
+        ensure_manifest(path)
+
+    assert len(seen_fds) == 1
+    assert seen_fds[0] in closed_fds
+    assert not path.exists()
+    assert not path.is_symlink()
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize("live", [True, False])
+def test_ensure_manifest_rejects_symlinks(tmp_path: Path, live: bool) -> None:
+    target = tmp_path / "target.toml"
+    if live:
+        target.write_text("original\n", encoding="utf-8")
+    link = tmp_path / "secretspec.toml"
+    link.symlink_to(target)
+
+    with pytest.raises(OSError, match="symlink"):
+        ensure_manifest(link)
+
+    assert link.is_symlink()
+    if live:
+        assert target.read_text(encoding="utf-8") == "original\n"
+
+
+def test_ensure_manifest_rejects_directory(tmp_path: Path) -> None:
+    path = tmp_path / "secretspec.toml"
+    path.mkdir()
+
+    with pytest.raises(OSError, match="not a file"):
+        ensure_manifest(path)
+
+
+def test_ensure_manifest_concurrent_file_exists_preserves_existing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "secretspec.toml"
+
+    def race_open(file: str | bytes | os.PathLike[str] | os.PathLike[bytes], flags: int, mode: int = 0o777) -> int:
+        path.write_text("created by concurrent writer\n", encoding="utf-8")
+        raise FileExistsError(file)
+
+    monkeypatch.setattr(os, "open", race_open)
+    ensure_manifest(path)
+    assert path.read_text(encoding="utf-8") == "created by concurrent writer\n"
+
+
+@pytest.mark.parametrize("exc", [OSError("unreadable"), ValueError("bad path")])
+def test_resolve_manifest_path_handles_is_file_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, exc: Exception
+) -> None:
+    user_path = tmp_path / "user" / "secretspec.toml"
+    monkeypatch.setattr("aiuse.secretspec.default_manifest_path", lambda: user_path)
+
+    def fail_is_file(self: Path) -> bool:
+        raise exc
+
+    monkeypatch.setattr(Path, "is_file", fail_is_file)
+    assert resolve_manifest_path({}) == user_path
+
+
+def test_resolve_manifest_path_handles_user_is_file_error_falling_back_to_source(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    user_path = tmp_path / "user" / "secretspec.toml"
+    source_path = ROOT / "secretspec.toml"
+    monkeypatch.setattr("aiuse.secretspec.default_manifest_path", lambda: user_path)
+    real_is_file = Path.is_file
+
+    def selective_is_file(self: Path) -> bool:
+        if self == user_path:
+            raise OSError("permission denied")
+        return real_is_file(self)
+
+    monkeypatch.setattr(Path, "is_file", selective_is_file)
+    expected = source_path if source_path.is_file() else user_path
+    assert resolve_manifest_path({}) == expected
+
+
+def test_resolve_manifest_path_handles_expanduser_runtime_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    def fail_expanduser(self: Path) -> Path:
+        raise RuntimeError("Could not determine home directory")
+
+    monkeypatch.setattr(Path, "expanduser", fail_expanduser)
+    assert resolve_manifest_path({"SECRETSPEC_FILE": "~/custom/secretspec.toml"}) == Path("~/custom/secretspec.toml")

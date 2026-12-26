@@ -8,6 +8,7 @@ managed by SecretSpec and remains outside version control.
 from __future__ import annotations
 
 import os
+import tempfile
 from collections.abc import Mapping
 from pathlib import Path
 
@@ -73,22 +74,62 @@ def default_manifest_path() -> Path:
     return default_config_dir() / _MANIFEST_NAME
 
 
+def _safe_is_file(path: Path) -> bool:
+    """Return whether *path* is a regular file, treating path errors as absent."""
+    try:
+        return path.is_file()
+    except (OSError, ValueError):
+        return False
+
+
+def _atomic_write_0600(path: Path, content: str) -> None:
+    """Atomically replace *path* with *content* using mode 0600."""
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    tmp = Path(tmp_name)
+    fd_owned = True
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            fd_owned = False
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        if fd_owned:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
 def resolve_manifest_path(environ: Mapping[str, str] | None = None) -> Path:
     """Respect an explicit path, then prefer user config over a source checkout."""
     env = os.environ if environ is None else environ
     if explicit := str(env.get("SECRETSPEC_FILE") or "").strip():
-        return Path(explicit).expanduser()
+        path = Path(explicit)
+        try:
+            return path.expanduser()
+        except RuntimeError:
+            return path
     user_path = default_manifest_path()
-    if user_path.is_file():
+    if _safe_is_file(user_path):
         return user_path
     # Keeps existing source-checkout users working while directing new installs
     # to the durable XDG location above. This path does not exist in a wheel.
     source_path = Path(__file__).resolve().parents[2] / _MANIFEST_NAME
-    return source_path if source_path.is_file() else user_path
+    return source_path if _safe_is_file(source_path) else user_path
 
 
 def ensure_manifest(path: Path) -> None:
     """Create or upgrade an aiuse declaration manifest without removing keys."""
+    if path.is_symlink():
+        raise OSError(f"SecretSpec manifest path must not be a symlink: {path}")
     if path.exists():
         if not path.is_file():
             raise OSError(f"SecretSpec manifest path is not a file: {path}")
@@ -98,11 +139,30 @@ def ensure_manifest(path: Path) -> None:
             addition = "".join(missing)
             if not text.endswith("\n"):
                 addition = "\n" + addition
-            path.write_text(text + addition, encoding="utf-8")
+            _atomic_write_0600(path, text + addition)
         return
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
     try:
-        with path.open("x", encoding="utf-8") as handle:
-            handle.write(_MANIFEST_CONTENT)
+        fd = os.open(path, flags, 0o600)
     except FileExistsError:
         return
+    fd_owned = True
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            fd_owned = False
+            handle.write(_MANIFEST_CONTENT)
+            handle.flush()
+            os.fsync(handle.fileno())
+    except BaseException:
+        if fd_owned:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
