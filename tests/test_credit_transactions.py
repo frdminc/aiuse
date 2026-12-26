@@ -79,7 +79,7 @@ def test_legacy_purchased_credit_calibration_is_omp_only(credit_files, provider,
 
 def test_sibling_writer_waits_for_locked_read_merge_replace(credit_files, monkeypatch):
     inside_read, second_started, second_inside = Event(), Event(), Event()
-    original = co._load_file
+    original = co._load_file_strict
 
     def paused_read(path, source):
         data = original(path, source)
@@ -91,7 +91,7 @@ def test_sibling_writer_waits_for_locked_read_merge_replace(credit_files, monkey
             second_inside.set()
         return data
 
-    monkeypatch.setattr(co, "_load_file", paused_read)
+    monkeypatch.setattr(co, "_load_file_strict", paused_read)
 
     def second():
         assert inside_read.wait(5)

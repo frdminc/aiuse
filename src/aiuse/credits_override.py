@@ -32,13 +32,16 @@ Which reading wins, per account:
 from __future__ import annotations
 
 import copy
+import errno
 import fcntl
 import json
 import math
 import os
+import stat
 import sys
 import tempfile
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -88,6 +91,120 @@ _KEYS = ("remaining_usd", "total_usd", "expires_at", "note", "observed_at")
 
 MAX_DOLLARS = 1e9
 MAX_FILE_BYTES = 64 * 1024
+_O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+_O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
+_O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+_O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
+
+
+class _OversizedFileError(ValueError):
+    """Raised when an override or reading file exceeds ``MAX_FILE_BYTES``."""
+
+
+class _NonFiniteJSONError(ValueError):
+    """Raised when strict JSON parsing sees NaN, Infinity, or an overflowing float."""
+
+
+def _unique_json_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    obj: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError(f"duplicate JSON key: {key!r}")
+        obj[key] = value
+    return obj
+
+
+def _reject_nonfinite(token: str) -> Any:
+    raise _NonFiniteJSONError(f"non-finite JSON constant: {token!r}")
+
+
+def _parse_finite_float(token: str) -> float:
+    try:
+        value = float(token)
+    except (ValueError, OverflowError) as exc:
+        raise _NonFiniteJSONError(f"non-finite JSON number: {_sanitize_line(token, max_len=40)!r}") from exc
+    if not math.isfinite(value):
+        raise _NonFiniteJSONError(f"non-finite JSON number: {_sanitize_line(token, max_len=40)!r}")
+    return value
+
+
+def _parse_strict_json(blob: bytes) -> Any:
+    return json.loads(
+        blob.decode("utf-8"),
+        object_pairs_hook=_unique_json_pairs,
+        parse_constant=_reject_nonfinite,
+        parse_float=_parse_finite_float,
+    )
+
+
+def _has_control_chars(text: str) -> bool:
+    return any(ord(ch) < 32 or 0x7F <= ord(ch) <= 0x9F for ch in text)
+
+
+def _sanitize_line(text: object, max_len: int = 240) -> str:
+    raw = str(text).replace("\r", " ").replace("\n", " ").replace("\t", " ")
+    cleaned = "".join(ch for ch in raw if not (ord(ch) < 32 or 0x7F <= ord(ch) <= 0x9F))
+    return cleaned[:max_len]
+
+
+def _as_utc(dt: datetime) -> datetime:
+    return dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt.astimezone(UTC)
+
+
+def _read_bounded_regular(path: Path, max_bytes: int = MAX_FILE_BYTES) -> bytes:
+    """Open a regular file without following symlinks or blocking, and read at most ``max_bytes``."""
+    fd = os.open(path, os.O_RDONLY | _O_NOFOLLOW | _O_NONBLOCK | _O_CLOEXEC)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError("not a regular file")
+        if st.st_size > max_bytes:
+            raise _OversizedFileError("file larger than 64 KiB")
+        chunks: list[bytes] = []
+        total = 0
+        limit = max_bytes + 1
+        while total < limit:
+            chunk = os.read(fd, limit - total)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+            if total > max_bytes:
+                raise _OversizedFileError("file larger than 64 KiB")
+        return b"".join(chunks)
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+@contextmanager
+def _locked_credit_state(lock_path: Path) -> Iterator[None]:
+    """Acquire an exclusive lock on a regular 0o600 lockfile without following symlinks or blocking."""
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | _O_NOFOLLOW | _O_NONBLOCK | _O_CLOEXEC, 0o600)
+    fd_owned = True
+    locked = False
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError("credit-state lock path is not a regular file")
+        os.fchmod(fd, 0o600)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        locked = True
+        yield
+    finally:
+        if locked:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+        if fd_owned:
+            fd_owned = False
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 
 
 def _is_omp_openai_route(account: Mapping[str, Any], provider: str) -> bool:
@@ -139,21 +256,28 @@ def clean_override(raw: Any, *, now: datetime | None = None) -> tuple[dict[str, 
     if anchor_raw is not None and (anchor is None or anchor > observed):
         return None, "anchor_observed_at must be a timestamp no later than observed_at"
     note = raw.get("note")
+    clean_note = _sanitize_line(note, max_len=MAX_FILE_BYTES) if isinstance(note, str) else None
     if now is not None:
-        if observed > now + _CLOCK_SKEW:
+        try:
+            now_utc = _as_utc(now)
+            skew_limit = now_utc + _CLOCK_SKEW
+            age = now_utc - observed
+        except OverflowError:
+            return None, "timestamp out of range for time comparison"
+        if observed > skew_limit:
             return None, "observed_at is in the future"
         if raw.get("source") == "admin-api":
-            if now - observed > CODEXBAR_MAX_AGE:
+            if age > CODEXBAR_MAX_AGE:
                 return None, "Admin API reading older than 24h"
-        elif now - observed > OVERRIDE_MAX_AGE:
+        elif age > OVERRIDE_MAX_AGE:
             return None, "older than 7 days; refresh it with aiuse set-credits"
-        if expires is not None and now >= expires:
+        if expires is not None and now_utc >= expires:
             return None, "the grant's expires_at has passed"
     return {
         "remaining_usd": remaining,
         "total_usd": total,
         "expires_at": expires.isoformat() if expires else None,
-        "note": note if isinstance(note, str) else None,
+        "note": clean_note,
         "observed_at": observed.isoformat(),
         "granted_at": granted.isoformat() if granted else None,
         "source": "admin-api" if raw.get("source") == "admin-api" else OVERRIDE_SOURCE,
@@ -271,17 +395,52 @@ def load_grant_params(
     return credit_grant_from_config(config, provider)
 
 
+def _report_nonfinite_json_entries(blob: bytes, source: str) -> None:
+    """Emit per-entry stderr diagnostics for a file already rejected for non-finite JSON."""
+    try:
+        data = json.loads(blob.decode("utf-8"), object_pairs_hook=_unique_json_pairs)
+    except (ValueError, RecursionError):
+        print("aiuse: ignoring unreadable credit overrides (ValueError)", file=sys.stderr)
+        return
+    if not isinstance(data, dict) or not data:
+        print("aiuse: ignoring unreadable credit overrides (ValueError)", file=sys.stderr)
+        return
+    for provider, raw in data.items():
+        if provider not in CREDIT_PROVIDERS:
+            safe_provider = _sanitize_line(provider, max_len=40)
+            print(f"aiuse: ignoring credit override for unknown pool {safe_provider!r}", file=sys.stderr)
+            continue
+        candidate: Any = {**raw, "source": source} if isinstance(raw, Mapping) else raw
+        entry, why = _safe_clean(candidate)
+        if entry is None:
+            print(
+                f"aiuse: ignoring {_sanitize_line(provider)} credit override: {_sanitize_line(why)}",
+                file=sys.stderr,
+            )
+        else:
+            print(
+                f"aiuse: ignoring {_sanitize_line(provider)} credit override: non-finite JSON constant in file",
+                file=sys.stderr,
+            )
+
+
 def _load_file(path: Path, source: str) -> dict[str, dict[str, Any]]:
     try:
-        with path.open("rb") as handle:
-            blob = handle.read(MAX_FILE_BYTES + 1)
-        if len(blob) > MAX_FILE_BYTES:
-            print("aiuse: ignoring credit overrides: file larger than 64 KiB", file=sys.stderr)
-            return {}
-        data = json.loads(blob.decode("utf-8"))
+        blob = _read_bounded_regular(path, MAX_FILE_BYTES)
     except FileNotFoundError:
         return {}
-    except (OSError, ValueError, RecursionError) as exc:
+    except _OversizedFileError:
+        print("aiuse: ignoring credit overrides: file larger than 64 KiB", file=sys.stderr)
+        return {}
+    except (OSError, ValueError) as exc:
+        print(f"aiuse: ignoring unreadable credit overrides ({exc.__class__.__name__})", file=sys.stderr)
+        return {}
+    try:
+        data = _parse_strict_json(blob)
+    except _NonFiniteJSONError:
+        _report_nonfinite_json_entries(blob, source)
+        return {}
+    except (ValueError, RecursionError) as exc:
         print(f"aiuse: ignoring unreadable credit overrides ({exc.__class__.__name__})", file=sys.stderr)
         return {}
     if not isinstance(data, dict):
@@ -290,14 +449,61 @@ def _load_file(path: Path, source: str) -> dict[str, dict[str, Any]]:
     out: dict[str, dict[str, Any]] = {}
     for provider, raw in data.items():
         if provider not in CREDIT_PROVIDERS:
-            print(f"aiuse: ignoring credit override for unknown pool {str(provider)[:40]!r}", file=sys.stderr)
+            safe_provider = _sanitize_line(provider, max_len=40)
+            print(f"aiuse: ignoring credit override for unknown pool {safe_provider!r}", file=sys.stderr)
             continue
         if isinstance(raw, Mapping):
             raw = {**raw, "source": source}  # the file decides the source, never its content
         entry, why = _safe_clean(raw)
         if entry is None:
-            print(f"aiuse: ignoring {provider} credit override: {why}", file=sys.stderr)
+            print(
+                f"aiuse: ignoring {_sanitize_line(provider)} credit override: {_sanitize_line(why)}",
+                file=sys.stderr,
+            )
             continue
+        entry["source"] = source
+        out[provider] = entry
+    return out
+
+
+def _load_file_strict(path: Path, source: str) -> dict[str, dict[str, Any]]:
+    """Strictly read and validate an existing credit-state file; return ``{}`` only if missing."""
+    try:
+        blob = _read_bounded_regular(path, MAX_FILE_BYTES)
+    except FileNotFoundError:
+        return {}
+    except _OversizedFileError as exc:
+        raise ValueError("existing credit state exceeds 64 KiB; refusing to overwrite") from exc
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise ValueError("refusing to overwrite symlink") from exc
+        if exc.errno == errno.EISDIR:
+            raise ValueError("existing credit state is not a regular file") from exc
+        raise ValueError(f"existing credit state is unreadable ({exc.__class__.__name__})") from exc
+    except ValueError as exc:
+        raise ValueError(f"existing credit state is {exc}") from exc
+    try:
+        data = _parse_strict_json(blob)
+    except _NonFiniteJSONError as exc:
+        raise ValueError(f"existing credit state contains {exc}") from exc
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"existing credit state is unreadable ({exc.__class__.__name__})") from exc
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"existing credit state is corrupt ({exc.__class__.__name__})") from exc
+    except (ValueError, RecursionError) as exc:
+        raise ValueError(f"existing credit state is corrupt ({_sanitize_line(exc)})") from exc
+    if not isinstance(data, dict):
+        raise ValueError("existing credit state is not a JSON object")
+    out: dict[str, dict[str, Any]] = {}
+    for provider, raw in data.items():
+        if provider not in CREDIT_PROVIDERS:
+            safe_provider = _sanitize_line(provider, max_len=40)
+            raise ValueError(f"existing credit state contains unknown pool {safe_provider!r}")
+        if isinstance(raw, Mapping):
+            raw = {**raw, "source": source}  # the file decides the source, never its content
+        entry, why = _safe_clean(raw)
+        if entry is None:
+            raise ValueError(f"existing {_sanitize_line(provider)} credit state is invalid: {_sanitize_line(why)}")
         entry["source"] = source
         out[provider] = entry
     return out
@@ -319,6 +525,21 @@ def _matches_anchor(reading: Mapping[str, Any], anchor: Mapping[str, Any]) -> bo
     return _same_grant(reading, anchor) and reading.get("anchor_observed_at") == anchor.get("observed_at")
 
 
+def _fsync_dir(directory: Path) -> None:
+    dir_fd: int | None = None
+    try:
+        dir_fd = os.open(directory, os.O_RDONLY | _O_DIRECTORY | _O_CLOEXEC)
+        os.fsync(dir_fd)
+    except OSError:
+        pass
+    finally:
+        if dir_fd is not None:
+            try:
+                os.close(dir_fd)
+            except OSError:
+                pass
+
+
 def save_credit_entry(
     path: Path,
     provider: str,
@@ -335,21 +556,25 @@ def save_credit_entry(
     operator anchor may increase credit; a newer cost observation may not. OMP
     retains its explicit purchased-credit calibration exception.
     """
-    if provider not in CREDIT_PROVIDERS or source not in (OVERRIDE_SOURCE, "admin-api"):
+    if (
+        not isinstance(provider, str)
+        or provider not in CREDIT_PROVIDERS
+        or not isinstance(source, str)
+        or source not in (OVERRIDE_SOURCE, "admin-api")
+    ):
         raise ValueError("unsupported credit provider or source")
+    if not isinstance(entry, Mapping):
+        raise ValueError("invalid credit reading: not an object")
     valid, why = _safe_clean({**entry, "source": source})
     if valid is None:
         raise ValueError(f"invalid credit reading: {why}")
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.with_name("credit-state.lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    with _locked_credit_state(path.with_name("credit-state.lock")):
         if anchor is not None:
             current_anchor = load_file_entry(overrides_path(), OVERRIDE_SOURCE, provider)
             if current_anchor != anchor or not _matches_anchor(valid, anchor):
                 raise ValueError("operator anchor changed during refresh; retry")
-        if path.exists() and path.stat().st_size > MAX_FILE_BYTES:
-            raise ValueError("existing credit state exceeds 64 KiB; refusing to overwrite")
-        data = _load_file(path, source)
+        data = _load_file_strict(path, source)
         current = data.get(provider)
         if current is not None:
             if inherit_granted and source == OVERRIDE_SOURCE:
@@ -369,20 +594,38 @@ def save_credit_entry(
                 elif provider == "pi" and not replacement and not _same_grant(valid, current):
                     raise ValueError("changed Pi grant requires a newer operator anchor")
         data[provider] = valid
-        serialized = json.dumps(data, indent=2) + "\n"
-        if len(serialized.encode("utf-8")) > MAX_FILE_BYTES:
+        serialized = json.dumps(data, indent=2, allow_nan=False) + "\n"
+        encoded = serialized.encode("utf-8")
+        if len(encoded) > MAX_FILE_BYTES:
             raise ValueError("credit state exceeds 64 KiB; shorten the note")
-        temporary = None
+        tmp_path: Path | None = None
+        fd = -1
+        fd_owned = False
         try:
-            with tempfile.NamedTemporaryFile(
-                mode="w", encoding="utf-8", dir=path.parent, prefix=path.name + ".", suffix=".tmp", delete=False
-            ) as handle:
-                temporary = Path(handle.name)
-                handle.write(serialized)
-            os.replace(temporary, path)
+            fd, tmp_name = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=path.parent)
+            fd_owned = True
+            tmp_path = Path(tmp_name)
+            os.fchmod(fd, 0o600)
+            handle = os.fdopen(fd, "wb")
+            fd_owned = False
+            with handle:
+                handle.write(encoded)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp_path, path)
+            tmp_path = None
         finally:
-            if temporary is not None:
-                temporary.unlink(missing_ok=True)
+            if fd_owned:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            if tmp_path is not None:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+        _fsync_dir(path.parent)
         return valid
 
 
@@ -412,9 +655,11 @@ def save_override(
 
 def parse_expiry(text: str) -> datetime:
     """``2026-11-08`` (midnight UTC) or a full ISO timestamp."""
+    if not isinstance(text, str) or not text.strip() or _has_control_chars(text):
+        raise ValueError(f"cannot parse {_sanitize_line(text)!r} as an ISO date or datetime")
     parsed = parse_dt(text)
     if parsed is None:
-        raise ValueError(f"cannot parse {text!r} as an ISO date or datetime")
+        raise ValueError(f"cannot parse {_sanitize_line(text)!r} as an ISO date or datetime")
     return parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
 
 
@@ -604,8 +849,9 @@ def _apply_credit_override_for_provider(
         return
     override: Mapping[str, Any] = {}
     ignored: str | None = None
-    if (overrides or {}).get(provider) is not None:
-        cleaned, ignored = _safe_clean(overrides[provider], now=now)  # type: ignore[index]
+    raw_override = (overrides or {}).get(provider)
+    if raw_override is not None:
+        cleaned, ignored = _safe_clean(raw_override, now=now)
         override = cleaned or {}
     accounts = snap.get("accounts")
     pi_rows = [a for a in accounts or [] if isinstance(a, dict) and a.get("provider") == "pi"]
@@ -966,11 +1212,11 @@ def apply_credit_overrides_to_snapshot(
 def overrides_signature() -> tuple[tuple[int, int] | None, ...]:
     """(mtime_ns, size) of the figure files, to notice a ``set-credits`` or refresh."""
     out: list[tuple[int, int] | None] = []
-    for path in (overrides_path(), readings_file()):
+    for path_fn in (overrides_path, readings_file):
         try:
-            stat = path.stat()
-            out.append((stat.st_mtime_ns, stat.st_size))
-        except OSError:
+            st = path_fn().lstat()
+            out.append((st.st_mtime_ns, st.st_size) if stat.S_ISREG(st.st_mode) else None)
+        except (OSError, RuntimeError, ValueError):
             out.append(None)
     return tuple(out)
 
@@ -992,64 +1238,70 @@ def run_set_credits(argv: list[str]) -> int:
     import argparse
     import sys
 
-    parser = argparse.ArgumentParser(
-        prog="aiuse set-credits",
-        description="Record a verified API credit balance (claude-api or openai-api; legacy omp/pi also accepted).",
-    )
-    parser.add_argument("provider", choices=CREDIT_PROVIDER_CHOICES, metavar="{claude-api,openai-api}")
-    parser.add_argument("--remaining", type=_finite, required=True, metavar="USD", help="dollars left")
-    parser.add_argument("--total", type=_finite, required=True, metavar="USD", help="dollars granted")
-    parser.add_argument("--expires", metavar="DATE", help="grant expiry, YYYY-MM-DD or ISO datetime (UTC)")
-    parser.add_argument(
-        "--granted", metavar="DATE", help="grant date, YYYY-MM-DD or ISO datetime (UTC); needed by refresh-credits"
-    )
-    parser.add_argument("--note", default=None, help='free text, e.g. "console 2026-10-19"')
-    args = parser.parse_args(argv)
-    provider = CREDIT_PROVIDER_ALIASES[args.provider]
-    display = provider_display_name(provider)
-    if args.total <= 0 or not 0 <= args.remaining <= args.total:
-        print("error: need 0 <= --remaining <= --total and --total > 0", file=sys.stderr)
-        return 2
-    if args.total > MAX_DOLLARS:
-        print(f"error: --total above the supported cap of {MAX_DOLLARS:.0f} dollars", file=sys.stderr)
-        return 2
-    expires = None
-    if args.expires:
-        try:
-            expires = parse_expiry(args.expires)
-        except ValueError as exc:
-            print(f"error: {exc}", file=sys.stderr)
-            return 2
-    granted = None
-    if args.granted:
-        try:
-            granted = parse_expiry(args.granted)
-        except ValueError as exc:
-            print(f"error: {exc}", file=sys.stderr)
-            return 2
-    now = utcnow()
     try:
-        saved = save_override(
-            provider,
-            remaining=args.remaining,
-            total=args.total,
-            expires=expires,
-            note=args.note,
-            granted=granted,
-            now=now,
+        parser = argparse.ArgumentParser(
+            prog="aiuse set-credits",
+            description="Record a verified API credit balance (claude-api or openai-api; legacy omp/pi also accepted).",
         )
-    except ValueError as exc:
-        print(f"error: {exc}", file=sys.stderr)
-        return 1
-    if saved.get("observed_at") != now.isoformat():
+        parser.add_argument("provider", choices=CREDIT_PROVIDER_CHOICES, metavar="{claude-api,openai-api}")
+        parser.add_argument("--remaining", type=_finite, required=True, metavar="USD", help="dollars left")
+        parser.add_argument("--total", type=_finite, required=True, metavar="USD", help="dollars granted")
+        parser.add_argument("--expires", metavar="DATE", help="grant expiry, YYYY-MM-DD or ISO datetime (UTC)")
+        parser.add_argument(
+            "--granted", metavar="DATE", help="grant date, YYYY-MM-DD or ISO datetime (UTC); needed by refresh-credits"
+        )
+        parser.add_argument("--note", default=None, help='free text, e.g. "console 2026-10-19"')
+        args = parser.parse_args(argv)
+        provider = CREDIT_PROVIDER_ALIASES[args.provider]
+        display = provider_display_name(provider)
+        if args.total <= 0 or not 0 <= args.remaining <= args.total:
+            print("error: need 0 <= --remaining <= --total and --total > 0", file=sys.stderr)
+            return 2
+        if args.total > MAX_DOLLARS:
+            print(f"error: --total above the supported cap of {MAX_DOLLARS:.0f} dollars", file=sys.stderr)
+            return 2
+        expires = None
+        if args.expires is not None:
+            try:
+                expires = parse_expiry(args.expires)
+            except ValueError as exc:
+                print(f"error: {_sanitize_line(exc)}", file=sys.stderr)
+                return 2
+        granted = None
+        if args.granted is not None:
+            try:
+                granted = parse_expiry(args.granted)
+            except ValueError as exc:
+                print(f"error: {_sanitize_line(exc)}", file=sys.stderr)
+                return 2
+        note = _sanitize_line(args.note, max_len=MAX_FILE_BYTES) if isinstance(args.note, str) else None
+        now = utcnow()
+        try:
+            saved = save_override(
+                provider,
+                remaining=args.remaining,
+                total=args.total,
+                expires=expires,
+                note=note,
+                granted=granted,
+                now=now,
+            )
+        except (ValueError, OSError) as exc:
+            print(f"error: {_sanitize_line(exc)}", file=sys.stderr)
+            return 1
+        if saved.get("observed_at") != now.isoformat():
+            print(
+                f"error: not recorded: an equal or newer {_sanitize_line(display)} reading is already accepted "
+                f"(${saved['remaining_usd']:.2f} of ${saved['total_usd']:.2f} left, "
+                f"observed {_sanitize_line(saved['observed_at'])})",
+                file=sys.stderr,
+            )
+            return 1
         print(
-            f"error: not recorded: an equal or newer {display} reading is already accepted "
-            f"(${saved['remaining_usd']:.2f} of ${saved['total_usd']:.2f} left, observed {saved['observed_at']})",
-            file=sys.stderr,
+            f"recorded: {_sanitize_line(display)} ${args.remaining:.2f} of ${args.total:.2f} left"
+            f"{', expires ' + expires.date().isoformat() if expires else ''} "
+            f"({_sanitize_line(overrides_path(), max_len=1024)})"
         )
-        return 1
-    print(
-        f"recorded: {display} ${args.remaining:.2f} of ${args.total:.2f} left"
-        f"{', expires ' + expires.date().isoformat() if expires else ''} ({overrides_path()})"
-    )
-    return 0
+        return 0
+    except KeyboardInterrupt:
+        return 130
