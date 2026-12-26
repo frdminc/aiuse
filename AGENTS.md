@@ -29,11 +29,11 @@ watch `a` sweep leaves deprecated collectors at their configured state;
 reviewed 2026-10-22; 3.7.0 added the `omp` row, OTHER column, and
 PACE-after-SCOPE layout; 3.7.1 reworded the gate's JSON semantics). Fix-plan
 Steps **1–34** and product issues **#1–#9**
-done. JSON schema **1.10** on `main` adds measured monthly budgets and
+done. JSON schema **1.10** (introduced in 5.11.0) adds measured monthly budgets and
 pool-specific operator gates ([JSON contract](docs/json-contract.md#whats-new-in-schema-110)).
-The 5.10.0 release uses schema **1.9**, introduced in 5.8.0.
-Its `unavailable[].recovery` field explains a null `available_at`, and the account
-headline ignores spent prepaid balances when it has subscription windows.
+Schema **1.9**, introduced in 5.8.0, added `unavailable[].recovery` to explain a
+null `available_at`, and made the account headline ignore spent prepaid balances
+when it has subscription windows.
 Schema 1.8, in 5.4.0, added `unavailable[]` in `--available --json`, advisory per-service floors, the latest-reset `available_at`, refresh-gate fields and the evidence-gated Argon fold; 1.7 added `aiuse_version`, the collecting build, on every envelope and persisted record: [`docs/data-corrections.md`](docs/data-corrections.md); self-describing output, `aiuse --available`,
 `aiuse note-exhausted`; 1.5 gives Gemini 4 Argon its own `gemini_argon` pool family,
 publishes the model-to-family map, and reports omp's OpenAI API-key route as
