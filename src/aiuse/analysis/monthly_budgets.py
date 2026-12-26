@@ -9,7 +9,7 @@ import stat
 from collections import Counter
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 
 from aiuse.analysis.pool_keys import parse_pool_rule_key
 from aiuse.models import canonical_provider, parse_dt
@@ -38,7 +38,9 @@ def amount(value: Any) -> float | None:
         number = float(value)
     except OverflowError:
         return None
-    return number if math.isfinite(number) and number >= 0 else None
+    if not math.isfinite(number) or number < 0:
+        return None
+    return 0.0 if number == 0 else number
 
 
 def counter_path(value: Any) -> Path | None:
@@ -70,18 +72,34 @@ def _read_counter(value: Any) -> dict[str, Any]:
     return data if isinstance(data, dict) else {}
 
 
+def _as_utc(dt: datetime) -> datetime:
+    return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+
+
 def _month_start(now: datetime) -> datetime:
-    return now.astimezone(timezone.utc).replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    return _as_utc(now).replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+
+
+def _safe_month_start_iso(now: datetime) -> str | None:
+    try:
+        return _month_start(now).isoformat()
+    except (OverflowError, OSError, ValueError):
+        return None
 
 
 def _current_observation(start: Any, observed: Any, now: datetime) -> datetime | None:
     try:
-        if parse_dt(start) != _month_start(now):
-            return None
+        now_utc = _as_utc(now)
+        month_start = _month_start(now_utc)
+        parsed_start = parse_dt(start)
         timestamp = parse_dt(observed)
-    except OverflowError:
+        if parsed_start is None or timestamp is None:
+            return None
+        parsed_start = _as_utc(parsed_start)
+        timestamp = _as_utc(timestamp)
+    except (OverflowError, OSError, ValueError):
         return None
-    if timestamp is not None and _month_start(now) <= timestamp <= now and now - timestamp <= COUNTER_MAX_AGE:
+    if parsed_start == month_start and month_start <= timestamp <= now_utc and now_utc - timestamp <= COUNTER_MAX_AGE:
         return timestamp
     return None
 
@@ -94,16 +112,18 @@ def _budget_fields(
     account: Any,
     now: datetime,
 ) -> dict[str, Any]:
+    period_start = _safe_month_start_iso(now)
     result: dict[str, Any] = {
         "budget_usd": limit,
         "consumed_usd": None,
         "budget_remaining_usd": None,
         "budget_basis": "config",
-        "budget_period_start": _month_start(now).isoformat(),
+        "budget_period_start": period_start,
         "budget_observed_at": None,
     }
     if (
-        not isinstance(account, str)
+        period_start is None
+        or not isinstance(account, str)
         or not account.strip()
         or counter.get("account") != account
         or counter.get("provider") != provider
@@ -115,26 +135,37 @@ def _budget_fields(
     observed = _current_observation(counter.get("period_start"), counter.get("observed_at"), now)
     consumed = amount(counter.get("consumed_usd"))
     if observed is not None and consumed is not None:
-        result.update(
-            consumed_usd=consumed,
-            budget_remaining_usd=max(0.0, limit - consumed),
-            budget_basis="caller_counter",
-            budget_observed_at=observed.isoformat(),
-        )
+        remaining = max(0.0, limit - consumed)
+        if math.isfinite(remaining):
+            result.update(
+                consumed_usd=consumed,
+                budget_remaining_usd=0.0 if remaining == 0 else remaining,
+                budget_basis="caller_counter",
+                budget_observed_at=observed.isoformat(),
+            )
     return result
 
 
-def apply_monthly_budgets(accounts: list[dict[str, Any]], config: Mapping[str, Any] | None, *, now: datetime) -> None:
+def apply_monthly_budgets(accounts: list[dict[str, Any]], config: Any, *, now: datetime) -> None:
     """Replace cached budget fields with evidence from the configured counters."""
-    for account in accounts:
+    raw_accounts: Sequence[Any] = accounts
+    dict_accounts: list[dict[str, Any]] = []
+    for account in raw_accounts:
+        if not isinstance(account, dict):
+            continue
         account.pop("budget_by_pool_family", None)
-    raw = (config or {}).get("budgets")
+        dict_accounts.append(account)
+    if not isinstance(config, Mapping):
+        return
+    raw = config.get("budgets")
     if not isinstance(raw, Mapping):
         return
     scopes: list[tuple[str, str, dict[str, Any]]] = []
-    for account in accounts:
+    for account in dict_accounts:
         provider = canonical_provider(str(account.get("provider") or ""))
-        families = {str(w.get("pool_family") or "default") for w in account.get("windows") or [] if isinstance(w, dict)}
+        windows = account.get("windows")
+        window_list = windows if isinstance(windows, list) else []
+        families = {str(w.get("pool_family") or "default") for w in window_list if isinstance(w, dict)}
         scopes.extend((provider, family, account) for family in families or {"default"})
     counts = Counter(
         (provider, family, account.get("account"))
@@ -160,8 +191,10 @@ def apply_monthly_budgets(accounts: list[dict[str, Any]], config: Mapping[str, A
             )
 
 
-def pool_budget(account: Mapping[str, Any], family: str, now: datetime) -> dict[str, Any]:
+def pool_budget(account: Any, family: str, now: datetime) -> dict[str, Any]:
     """Recheck time validity when callers reuse an already-enriched snapshot."""
+    if not isinstance(account, Mapping):
+        return {}
     budgets = account.get("budget_by_pool_family")
     value = budgets.get(family) if isinstance(budgets, Mapping) else None
     if not isinstance(value, Mapping):
@@ -172,7 +205,7 @@ def pool_budget(account: Mapping[str, Any], family: str, now: datetime) -> dict[
             consumed_usd=None,
             budget_remaining_usd=None,
             budget_basis="config",
-            budget_period_start=_month_start(now).isoformat(),
+            budget_period_start=_safe_month_start_iso(now),
             budget_observed_at=None,
         )
     return budget
