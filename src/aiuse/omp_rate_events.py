@@ -11,10 +11,13 @@ parses; ``aiuse.rate_gates`` records what it returns.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
+import math
 import os
 import sqlite3
+import stat
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -60,6 +63,17 @@ def resolve_omp_agent_db(db_path: str | Path | None = None) -> Path:
     return Path(os.path.expanduser(_DEFAULT_AGENT_DB))
 
 
+def _clean_id(value: object) -> str | None:
+    if not isinstance(value, str):
+        return None
+    cleaned = "".join(ch for ch in value if ord(ch) >= 32 and ord(ch) != 127).strip()
+    return cleaned or None
+
+
+def _is_valid_number(value: object) -> bool:
+    return not isinstance(value, bool) and isinstance(value, (int, float))
+
+
 def omp_has_active_api_key(
     *,
     db_path: str | Path | None = None,
@@ -73,12 +87,23 @@ def omp_has_active_api_key(
     subscription quota window.
     """
     path = resolve_omp_agent_db(db_path)
-    if not path.is_file():
+    try:
+        if not path.is_file():
+            return False
+        resolved = path.resolve()
+    except (OSError, ValueError):
         return False
     moment = now or datetime.now(timezone.utc)
-    now_ms = int(moment.timestamp() * 1000)
     try:
-        with sqlite3.connect(f"file:{path.resolve()}?mode=ro", uri=True) as conn:
+        ts = moment.timestamp()
+        if not math.isfinite(ts):
+            return False
+        now_ms = int(ts * 1000)
+    except (OverflowError, OSError, ValueError):
+        return False
+    try:
+        uri = f"{resolved.as_uri()}?mode=ro"
+        with contextlib.closing(sqlite3.connect(uri, uri=True, timeout=5.0)) as conn:
             cur = conn.cursor()
             cur.execute(
                 """
@@ -97,7 +122,7 @@ def omp_has_active_api_key(
                 (now_ms,),
             )
             return cur.fetchone() is not None
-    except (sqlite3.Error, OSError):
+    except (sqlite3.Error, OSError, ValueError):
         return False
 
 
@@ -105,22 +130,28 @@ def _parse_retry_after(value: object) -> float | None:
     if isinstance(value, bool):
         return None
     if isinstance(value, (int, float)):
-        return float(value)
-    if isinstance(value, str):
+        try:
+            seconds = float(value)
+        except (ValueError, OverflowError):
+            return None
+    elif isinstance(value, str):
         try:
             seconds = float(value.strip())
-        except ValueError:
+        except (ValueError, OverflowError):
             return None  # an HTTP-date or unrecognized format; not ours to guess
-        return seconds
-    return None
+    else:
+        return None
+    if not math.isfinite(seconds):
+        return None
+    return 0.0 if seconds == 0 else seconds
 
 
 def _event_id(record: dict, headers: dict, line: str, log_path: Path) -> str:
     for key in ("request-id", "request_id"):
-        value = headers.get(key) or record.get("request_id") or record.get("requestId")
+        value = _clean_id(headers.get(key)) or _clean_id(record.get("request_id")) or _clean_id(record.get("requestId"))
         if value:
             return f"omp-log:{value}"
-    ray = headers.get("cf-ray")
+    ray = _clean_id(headers.get("cf-ray"))
     if ray:
         return f"omp-log:cf-{ray}"
     digest = hashlib.sha256(f"{log_path.name}:{line}".encode("utf-8")).hexdigest()[:16]
@@ -141,57 +172,92 @@ def scan_omp_rate_limit_events(
     line must not discard the complete records around it.
     """
     root = resolve_omp_log_dir(log_dir)
-    if not root.is_dir():
+    try:
+        is_dir = root.is_dir()
+    except (OSError, ValueError):
+        return []
+    if not is_dir:
+        return []
+    if not _is_valid_number(max_age_days):
+        return []
+    try:
+        age_days = float(max_age_days)
+    except OverflowError:
+        return []
+    if not math.isfinite(age_days) or age_days < 0:
+        return []
+    if type(max_files) is not int or max_files <= 0:
         return []
     moment = now or datetime.now(timezone.utc)
-    cutoff = moment - timedelta(days=max_age_days)
     try:
-        files = [p for p in root.glob("omp.*.log") if cutoff <= datetime.fromtimestamp(p.stat().st_mtime, timezone.utc)]
+        cutoff = moment - timedelta(days=age_days)
+    except OverflowError:
+        return []
+    candidates: list[tuple[float, Path]] = []
+    try:
+        for p in root.glob("omp.*.log"):
+            try:
+                st = p.stat()
+                if not stat.S_ISREG(st.st_mode):
+                    continue
+                mtime = datetime.fromtimestamp(st.st_mtime, timezone.utc)
+            except (OSError, OverflowError, ValueError):
+                continue
+            if mtime >= cutoff:
+                candidates.append((st.st_mtime, p))
     except OSError:
         return []
-    files.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+    candidates.sort(key=lambda item: item[0], reverse=True)
 
     by_id: dict[str, OmpRateEvent] = {}
-    for path in files[:max_files]:
+    for _, path in candidates[:max_files]:
         try:
-            text = path.read_text("utf-8", errors="replace")
+            with path.open("r", encoding="utf-8", errors="replace") as fh:
+                for raw_line in fh:
+                    line = raw_line.strip()
+                    if not line or _ANTHROPIC_HOST not in line:
+                        continue
+                    try:
+                        record = json.loads(line)
+                    except (ValueError, RecursionError):
+                        continue
+                    if not isinstance(record, dict) or record.get("message") != _REJECTED_MESSAGE:
+                        continue
+                    url = record.get("url")
+                    if not isinstance(url, str) or _ANTHROPIC_HOST not in url:
+                        continue
+                    status = record.get("status")
+                    if type(status) is not int or status != 429:
+                        continue
+                    headers = record.get("headers")
+                    headers = headers if isinstance(headers, dict) else {}
+                    retry_after = _parse_retry_after(headers.get("retry-after"))
+                    if retry_after is None or retry_after <= 0:
+                        continue
+                    ts_raw = record.get("timestamp")
+                    if not isinstance(ts_raw, str):
+                        continue
+                    try:
+                        observed_at = datetime.fromisoformat(ts_raw)
+                    except ValueError:
+                        continue
+                    if observed_at.tzinfo is None:
+                        observed_at = observed_at.replace(tzinfo=timezone.utc)
+                    try:
+                        resets_at = observed_at + timedelta(seconds=retry_after)
+                    except OverflowError:
+                        continue
+                    event = OmpRateEvent(
+                        event_id=_event_id(record, headers, line, path),
+                        observed_at=observed_at,
+                        retry_after_seconds=retry_after,
+                        resets_at=resets_at,
+                        request_id=_clean_id(headers.get("request-id")),
+                        log_path=str(path),
+                    )
+                    existing = by_id.get(event.event_id)
+                    if existing is None or event.observed_at > existing.observed_at:
+                        by_id[event.event_id] = event
         except OSError:
             continue
-        for line in text.splitlines():
-            line = line.strip()
-            if not line or _ANTHROPIC_HOST not in line:
-                continue
-            try:
-                record = json.loads(line)
-            except ValueError:
-                continue
-            if not isinstance(record, dict) or record.get("message") != _REJECTED_MESSAGE:
-                continue
-            url = str(record.get("url") or "")
-            if _ANTHROPIC_HOST not in url:
-                continue
-            if record.get("status") != 429:
-                continue
-            headers = record.get("headers")
-            headers = headers if isinstance(headers, dict) else {}
-            retry_after = _parse_retry_after(headers.get("retry-after"))
-            if retry_after is None or retry_after <= 0:
-                continue
-            try:
-                observed_at = datetime.fromisoformat(str(record.get("timestamp") or ""))
-            except ValueError:
-                continue
-            if observed_at.tzinfo is None:
-                observed_at = observed_at.replace(tzinfo=timezone.utc)
-            event = OmpRateEvent(
-                event_id=_event_id(record, headers, line, path),
-                observed_at=observed_at,
-                retry_after_seconds=retry_after,
-                resets_at=observed_at + timedelta(seconds=retry_after),
-                request_id=str(headers.get("request-id") or "") or None,
-                log_path=str(path),
-            )
-            existing = by_id.get(event.event_id)
-            if existing is None or event.observed_at > existing.observed_at:
-                by_id[event.event_id] = event
     return sorted(by_id.values(), key=lambda e: e.observed_at, reverse=True)
