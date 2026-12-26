@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import math
+import numbers
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -28,6 +31,104 @@ from aiuse.report import (
     collected_meta_line,
 )
 
+_DEFAULT_WAKING_HOURS = 16.0
+_DEFAULT_RETENTION_DAYS = 90
+_MAX_RETENTION_DAYS = 3650
+_MAX_GLANCE_WIDTH = 1000
+
+
+def _finite_float(value: object) -> float | None:
+    """Return a finite float (normalizing -0.0 to 0.0), or None for invalid inputs."""
+    if value is None or isinstance(value, bool) or not isinstance(value, numbers.Real):
+        return None
+    try:
+        num = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(num):
+        return None
+    return 0.0 if num == 0.0 else num
+
+
+def _single_line_text(value: object, fallback: str = "") -> str:
+    """Return single-line sanitized text with ASCII control characters replaced by spaces."""
+    if not isinstance(value, str):
+        return fallback
+    cleaned = "".join(" " if ord(c) < 32 or ord(c) == 127 else c for c in value)
+    collapsed = " ".join(cleaned.split())
+    return collapsed or fallback
+
+
+def _valid_waking_hours(value: object) -> float:
+    """Return waking hours in (0, 24], defaulting to 16.0 for invalid values."""
+    if isinstance(value, bool):
+        return _DEFAULT_WAKING_HOURS
+    if isinstance(value, str):
+        try:
+            val = float(value.strip())
+        except (ValueError, OverflowError):
+            return _DEFAULT_WAKING_HOURS
+    else:
+        parsed = _finite_float(value)
+        if parsed is None:
+            return _DEFAULT_WAKING_HOURS
+        val = parsed
+    if math.isfinite(val) and 0.0 < val <= 24.0:
+        return val
+    return _DEFAULT_WAKING_HOURS
+
+
+def _valid_retention_days(value: object) -> int:
+    """Return retention days in [1, 3650], defaulting to 90 for invalid values."""
+    if isinstance(value, bool):
+        return _DEFAULT_RETENTION_DAYS
+    if isinstance(value, int):
+        val = value
+    elif isinstance(value, str):
+        try:
+            val = int(value.strip())
+        except (ValueError, OverflowError):
+            return _DEFAULT_RETENTION_DAYS
+    else:
+        return _DEFAULT_RETENTION_DAYS
+    if 1 <= val <= _MAX_RETENTION_DAYS:
+        return val
+    return _DEFAULT_RETENTION_DAYS
+
+
+def _valid_width(value: object) -> int:
+    """Return a display width in [1, 1000], defaulting to ACTION_PLAN_WIDTH."""
+    if isinstance(value, int) and not isinstance(value, bool) and 1 <= value <= _MAX_GLANCE_WIDTH:
+        return value
+    return ACTION_PLAN_WIDTH
+
+
+def _coerce_alerts(alerts: object) -> list[UseOrLoseAlert]:
+    """Materialize alerts once into a list; treat None, text/bytes, or non-iterables as empty."""
+    if alerts is None or isinstance(alerts, (str, bytes, bytearray, memoryview)):
+        return []
+    if not isinstance(alerts, Iterable):
+        return []
+    return list(alerts)
+
+
+def _coerce_config(config: object) -> dict[str, Any] | None:
+    """Convert any Mapping config to a plain dict, or return None."""
+    return dict(config) if isinstance(config, Mapping) else None
+
+
+def _urgency_icon(urgency: object) -> str:
+    """Return the stripped urgency icon, or '·' for unknown/invalid urgency values."""
+    if not isinstance(urgency, Urgency):
+        return "·"
+    return URGENCY_ICON.get(urgency, "   ").strip() or "·"
+
+
+def _provider_label(provider: object) -> str:
+    """Return a sanitized display name for a provider string, or 'unknown'."""
+    raw = provider_display_name(provider) if isinstance(provider, str) else ""
+    return _single_line_text(raw, "unknown")
+
 
 @dataclass(frozen=True)
 class ReportSection:
@@ -42,9 +143,9 @@ class ReportSection:
 
 def build_report_sections(
     snapshot: Snapshot,
-    alerts: list[UseOrLoseAlert],
+    alerts: Iterable[UseOrLoseAlert],
     *,
-    config: dict[str, Any] | None = None,
+    config: Mapping[str, Any] | None = None,
     full: bool = False,
     brief: bool = False,
     traditional_summary: bool = False,
@@ -58,15 +159,16 @@ def build_report_sections(
     del brief, traditional_summary
     s = _Style(True)
     sections: list[ReportSection] = []
+    alert_list = _coerce_alerts(alerts)
+    cfg = _coerce_config(config)
     accounts = _sorted_accounts(snapshot.accounts)
     n_accounts = len(accounts)
-    n_actionable = sum(1 for a in alerts if a.urgency not in (Urgency.INFO, Urgency.NONE))
-    width = glance_width if glance_width is not None else ACTION_PLAN_WIDTH
+    n_actionable = sum(1 for a in alert_list if a.urgency not in (Urgency.INFO, Urgency.NONE))
+    width = _valid_width(glance_width) if glance_width is not None else ACTION_PLAN_WIDTH
 
     meta = collected_meta_line(snapshot, n_accounts, n_actionable)
-    analysis_cfg = (config or {}).get("analysis") or {}
-    if not isinstance(analysis_cfg, dict):
-        analysis_cfg = {}
+    raw_analysis = (cfg or {}).get("analysis")
+    analysis_cfg: dict[str, Any] = dict(raw_analysis) if isinstance(raw_analysis, Mapping) else {}
     hist_lines = [s.dim(meta)]
     title = "AI USAGE — USE IT OR LOSE IT"
     if full:
@@ -85,18 +187,15 @@ def build_report_sections(
             ReportSection(
                 title="Collector errors",
                 title_ansi=s.bold(s.red("Collector errors")),
-                lines=[s.red(f"- {err}") for err in snapshot.collector_errors],
+                lines=[s.red(f"- {_single_line_text(err, 'unknown error')}") for err in snapshot.collector_errors],
                 kind="errors",
             )
         )
 
-    waking_hours = float(analysis_cfg.get("waking_hours_per_day", 16))
+    waking_hours = _valid_waking_hours(analysis_cfg.get("waking_hours_per_day", 16))
     learned_burn_rates: dict[str, tuple[float, int]] = {}
     if full and should_learn_from_history(analysis_cfg):
-        try:
-            retention = int(analysis_cfg.get("snapshot_retention_days") or 90)
-        except (TypeError, ValueError):
-            retention = 90
+        retention = _valid_retention_days(analysis_cfg.get("snapshot_retention_days", 90))
         learned_burn_rates = compute_learned_burn_rates(current=snapshot, retention_days=retention)
 
     if full:
@@ -112,7 +211,7 @@ def build_report_sections(
         provider_lines: list[str] = []
         if accounts:
             for acc in accounts:
-                provider_lines.extend(_render_account(acc, s, config=config, learned_burn_rates=learned_burn_rates))
+                provider_lines.extend(_render_account(acc, s, config=cfg, learned_burn_rates=learned_burn_rates))
         else:
             provider_lines.append(s.dim("(no provider data collected)"))
         sections.append(
@@ -150,7 +249,7 @@ def build_report_sections(
                 kind="tips",
             )
         )
-        detailed = _render_action_plan(alerts, s, width=width, waking_hours_per_day=waking_hours)
+        detailed = _render_action_plan(alert_list, s, width=width, waking_hours_per_day=waking_hours)
         detailed_lines = [line for line in detailed if line is not None]
         # Match classic full report: single plan when it fits; else detailed + glance.
         header_rows = 2  # title + rule in classic path
@@ -174,7 +273,7 @@ def build_report_sections(
         )
 
     else:
-        capacity = _capacity_summary_line(alerts, s)
+        capacity = _capacity_summary_line(alert_list, s)
         if capacity:
             sections.append(
                 ReportSection(
@@ -187,7 +286,7 @@ def build_report_sections(
 
     # Here the rule width and the usable width are the same thing: the panel
     # already spans the console, so `width` is a truthful clamp.
-    glance = _render_brief_action_plan(alerts, s, clamp_width=width, max_lines=ACTION_PLAN_MAX_LINES - 2)
+    glance = _render_brief_action_plan(alert_list, s, clamp_width=width, max_lines=ACTION_PLAN_MAX_LINES - 2)
     sections.append(
         ReportSection(
             title="Action plan — at a glance",
@@ -201,13 +300,19 @@ def build_report_sections(
 
 def alert_headline(alert: UseOrLoseAlert) -> str:
     """One-line headline for an alert (plain text)."""
-    icon = URGENCY_ICON.get(alert.urgency, "   ").strip() or "·"
-    who = alert.account or "default"
+    icon = _urgency_icon(alert.urgency)
+    provider_name = _provider_label(alert.provider)
+    who = _single_line_text(alert.account, "default")
+    label = _single_line_text(alert.window_label, "window")
     if alert.kind == "prepaid":
-        return f"{icon} {provider_display_name(alert.provider)} · {who} · {alert.window_label}"
-    when = _human_deadline(alert.days_until_reset, estimated=alert.deadline_is_estimated)
+        return f"{icon} {provider_name} · {who} · {label}"
+    when_val = _finite_float(alert.days_until_reset)
+    when = _human_deadline(when_val, estimated=bool(alert.deadline_is_estimated))
+    rem = _finite_float(alert.remaining_percent)
+    if rem is None:
+        rem_text = "?% left"
+    else:
+        rem_clamped = 0.0 if rem <= 0.0 else rem
+        rem_text = f"{rem_clamped:.0f}% left"
     verb = "pace" if alert.kind == "conserve" else "use"
-    return (
-        f"{icon} {provider_display_name(alert.provider)} · {who} · "
-        f"{alert.window_label}: {alert.remaining_percent:.0f}% left · {verb} {when}"
-    )
+    return f"{icon} {provider_name} · {who} · {label}: {rem_text} · {verb} {when}"
