@@ -115,3 +115,88 @@ def test_run_collectors_restores_the_terminal_before_returning(monkeypatch):
     except RuntimeError:
         pass
     assert events == ["save", "restore:token"]
+
+
+class _BadFilenoStream:
+    def __init__(self, result: object) -> None:
+        self._result = result
+
+    def isatty(self) -> bool:
+        return True
+
+    def fileno(self) -> object:
+        if isinstance(self._result, BaseException):
+            raise self._result
+        return self._result
+
+
+@pytest.mark.parametrize("bad_fileno", [True, -1, "1", OverflowError("too big"), RuntimeError("boom")])
+def test_terminal_fd_skips_invalid_fileno_results(monkeypatch, bad_fileno):
+    monkeypatch.setattr(tty.sys, "stdin", _BadFilenoStream(bad_fileno))
+    monkeypatch.setattr(tty.sys, "stdout", _Stream(is_tty=True, fd=1))
+    monkeypatch.setattr(tty.sys, "stderr", _Stream(is_tty=True, fd=2))
+    assert tty._terminal_fd() == 1
+
+
+@pytest.mark.parametrize("bad_fd", [True, False, -1, 10**20, None, "0"])
+def test_owns_terminal_rejects_invalid_fds(monkeypatch, bad_fd):
+    monkeypatch.setattr(tty.os, "tcgetpgrp", lambda fd: pytest.fail(f"tcgetpgrp called with {fd!r}"))
+    assert not tty._owns_terminal(bad_fd)
+
+
+@pytest.mark.parametrize("fg_pgrp", [0, -5])
+def test_owns_terminal_rejects_non_positive_pgrp(monkeypatch, fg_pgrp):
+    monkeypatch.setattr(tty.os, "tcgetpgrp", lambda fd: fg_pgrp)
+    monkeypatch.setattr(tty.os, "getpgrp", lambda: fg_pgrp)
+    assert not tty._owns_terminal(2)
+
+
+@pytest.mark.parametrize(
+    "bad_saved",
+    [
+        "01",
+        b"01",
+        {0: "a", 1: "b"},
+        (True, ["attrs"]),
+        (-1, ["attrs"]),
+        (1.5, ["attrs"]),
+        (10**30, ["attrs"]),
+        (2, "not-a-list"),
+        ("2", ["attrs"]),
+    ],
+)
+def test_restore_rejects_malformed_saved_without_termios_calls(monkeypatch, bad_saved):
+    import termios
+
+    monkeypatch.setattr(termios, "tcgetattr", lambda *_a: pytest.fail("tcgetattr called on invalid saved token"))
+    monkeypatch.setattr(termios, "tcsetattr", lambda *_a: pytest.fail("tcsetattr called on invalid saved token"))
+    restore_stdin_tty(bad_saved)
+
+
+@pytest.mark.parametrize("exc", [OverflowError("fd overflow"), TypeError("bad fd")])
+def test_save_returns_none_on_tcgetattr_errors(monkeypatch, exc):
+    import termios
+
+    _streams(monkeypatch, stdin=True, stdout=False, stderr=False)
+
+    def raise_exc(fd):
+        raise exc
+
+    monkeypatch.setattr(termios, "tcgetattr", raise_exc)
+    assert save_stdin_tty() is None
+
+
+def test_restore_handles_overflow_from_tcgetattr_and_tcsetattr(monkeypatch):
+    import termios
+
+    def raise_overflow(*_a):
+        raise OverflowError("fd overflow")
+
+    monkeypatch.setattr(termios, "tcgetattr", raise_overflow)
+    monkeypatch.setattr(termios, "tcsetattr", lambda *_a: pytest.fail("tcsetattr should not run after tcgetattr error"))
+    restore_stdin_tty((2, ["attrs"]))
+
+    monkeypatch.setattr(termios, "tcgetattr", lambda fd: ["raw"])
+    monkeypatch.setattr(tty, "_owns_terminal", lambda fd: True)
+    monkeypatch.setattr(termios, "tcsetattr", raise_overflow)
+    restore_stdin_tty((2, ["attrs"]))

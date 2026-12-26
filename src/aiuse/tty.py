@@ -19,13 +19,23 @@ import os
 import sys
 from typing import Any
 
+_MAX_FD = 2_147_483_647
+
+
+def _valid_fd(value: object) -> int | None:
+    if isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= _MAX_FD:
+        return value
+    return None
+
 
 def _terminal_fd() -> int | None:
     for stream in (sys.stdin, sys.stdout, sys.stderr):
         try:
             if stream is not None and stream.isatty():
-                return stream.fileno()
-        except (AttributeError, OSError, ValueError):
+                fd = _valid_fd(stream.fileno())
+                if fd is not None:
+                    return fd
+        except (AttributeError, OSError, ValueError, TypeError, RuntimeError, OverflowError):
             continue
     return None
 
@@ -45,7 +55,7 @@ def save_stdin_tty() -> Any | None:
         return None
     try:
         return (fd, termios.tcgetattr(fd))
-    except (termios.error, OSError, ValueError):
+    except (termios.error, OSError, ValueError, TypeError, OverflowError):
         return None
 
 
@@ -58,9 +68,13 @@ def _owns_terminal(fd: int) -> bool:
     process has no business resetting someone else's terminal anyway; the
     foreground shell restores it at its next prompt.
     """
+    valid = _valid_fd(fd)
+    if valid is None:
+        return False
     try:
-        return os.tcgetpgrp(fd) == os.getpgrp()
-    except (OSError, AttributeError):
+        fg = os.tcgetpgrp(valid)
+        return fg > 0 and fg == os.getpgrp()
+    except (OSError, AttributeError, TypeError, ValueError, OverflowError):
         return False
 
 
@@ -70,19 +84,23 @@ def restore_stdin_tty(saved: Any | None) -> None:
     A no-op when the attributes are unchanged (the common case) and when this
     process is not the terminal's foreground job (see ``_owns_terminal``).
     """
-    if saved is None:
+    if not isinstance(saved, tuple) or len(saved) != 2:
+        return
+    raw_fd, attrs = saved
+    fd = _valid_fd(raw_fd)
+    if fd is None:
+        return
+    if not isinstance(attrs, list):
         return
     try:
         import termios
     except ImportError:
         return
     try:
-        fd, attrs = saved
-        fd = int(fd)
         if termios.tcgetattr(fd) == attrs:
             return
         if not _owns_terminal(fd):
             return
         termios.tcsetattr(fd, termios.TCSADRAIN, attrs)
-    except (termios.error, OSError, ValueError, TypeError):
+    except (termios.error, OSError, ValueError, TypeError, OverflowError):
         return
