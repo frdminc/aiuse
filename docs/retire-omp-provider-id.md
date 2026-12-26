@@ -1,6 +1,6 @@
 # Design: Retire legacy `omp` internal provider ID (`#192`)
 
-**Status:** Draft design for [issue #192](https://github.com/frdminc/aiuse/issues/192) (2026-12-20)  
+**Status:** Approved design for [issue #192](https://github.com/frdminc/aiuse/issues/192) (drafted 2026-12-20; decisions finalized 2026-12-26)  
 **Builds on:** [`taxonomy-migration-plan.md`](taxonomy-migration-plan.md) (Phase 2 shipped `vendor`, `pool_id: "anthropic:claude_api"`, `transports: ["pi"]`, and `POOL: claude-api`)
 
 ## 1. Context
@@ -13,8 +13,8 @@ emits `"provider": "omp"` (with `pool_family: "claude"` and
 API spend pool (`POOL: openai-api`).
 
 This doc inventories every verified `omp` reference across `aiuse` and its
-downstream `djbclark-ade` consumers, names the four open design forks, and
-proposes a three-phase migration path.
+downstream `djbclark-ade` consumers, records the four finalized operator design
+decisions, and lays out the agreed three-phase migration path.
 
 ## 2. Verified touchpoint inventory
 
@@ -57,31 +57,37 @@ Counts are from `rg` / `graft grep` against `main` (`86a17f2`, 2026-12-20).
 
 `bin/quota_signals.py` has `0` `omp` references.
 
-## 3. Design forks (for operator selection)
+## 3. Design decisions (decided 2026-12-26)
 
-1. **Canonical replacement `provider` ID:**
-   - **`claude-api` (recommended):** matches the board `POOL` label, `PROVIDER_DISPLAY_NAMES`, existing `PROVIDER_ID_ALIASES`, and pairs cleanly with `openai-api`.
-   - `anthropic-api`: vendor-named per `taxonomy-migration-plan.md` §4, but diverges from the board's `POOL: claude-api` label.
-   - Freeze `provider` in 1.x and migrate consumers strictly to `pool_id: "anthropic:claude_api"` first without changing the emitted `provider` string yet.
-2. **Scope (`omp` alone vs `omp` + `pi` together in Schema 2.0):**
-   - **Pair `"omp" → "claude-api"` with `"pi" → "openai-api"` in one Schema 2.0 bump (recommended):** eliminates both retired/overloaded TUI names from `provider` at once.
-   - Rename `omp` only and defer `pi` to a separate migration.
-3. **On-disk state and history continuity:**
-   - Keep `"omp"` permanently in `PROVIDER_ID_ALIASES` as a read/config/CLI alias; accept both `[credits.claude-api]` and `[credits.omp]`; read both `omp-claude.json` and `claude-api-claude.json` agent-note files; map history series keys across `omp_claude` so 90-day learned burn rates never split.
-   - Alternative: clean break with a one-shot state migration script (higher risk across multi-host fleets).
-4. **Deprecated modules (`src/aiuse/collectors/omp_agent_db.py`, `src/aiuse/omp_rate_events.py`):**
-   - **Keep disabled-by-default for passive compatibility** through Schema 2.0 (lower risk if any host still carries historical logs/DBs).
-   - Remove both modules outright in Schema 2.0.
+1. **Canonical replacement `provider` ID — Decided: `claude-api`.**
+   Matches the board `POOL` label, `PROVIDER_DISPLAY_NAMES`, and existing
+   `PROVIDER_ID_ALIASES`, and pairs cleanly with `openai-api`. Rejected
+   `anthropic-api` (diverges from the board `POOL: claude-api` label) and
+   keeping `provider` frozen as `omp` in 1.x.
+2. **Schema 2.0 scope — Decided: pair `"omp" → "claude-api"` with `"pi" → "openai-api"` in one Schema 2.0 bump.**
+   Eliminates both retired/overloaded TUI names from `provider` at once.
+   Rejected renaming `omp` alone and deferring `pi`.
+3. **On-disk state and history continuity — Decided: keep legacy `"omp"` and `"pi"` aliases permanently.**
+   Keep both in `PROVIDER_ID_ALIASES` as read/config/CLI aliases; accept
+   `[credits.claude-api]` alongside `[credits.omp]` and `[credits.openai-api]`
+   alongside `[credits.pi]`; accept both old and new agent-note filenames
+   (`claude-api-claude.json` / `omp-claude.json` and OpenAI API equivalents);
+   map history series keys across `omp_claude` and `omp_openai` so 90-day
+   learned burn rates never split across multi-host fleets. Rejected a one-shot
+   on-disk state migration script.
+4. **Deprecated modules (`src/aiuse/collectors/omp_agent_db.py`, `src/aiuse/omp_rate_events.py`) — Decided: keep both disabled-by-default through Schema 2.0.**
+   Preserves passive compatibility on hosts carrying historical logs or DBs.
+   Rejected removing both modules outright in Schema 2.0.
 
 ## 4. Three-phase cutover plan
 
 1. **Phase A — Non-breaking `aiuse` 1.x prep:**
    - Fix stale `PROVIDER_CLI_BINARIES["omp"]` (`"omp"` → `"pi"`).
-   - Accept `[credits.claude-api]` alongside `[credits.omp]` and `claude-api` in CLI commands (`set-credits`, `note-exhausted`, `gate`) and state loaders (agent notes, rate gates, credit overrides).
-   - Update stale `omp TUI` wording in `models_hint`, `SEMANTICS`, and docs (retaining explicit `omp` legacy-alias notes).
+   - Accept `[credits.claude-api]` alongside `[credits.omp]` and `[credits.openai-api]` alongside `[credits.pi]`, plus `claude-api` and `openai-api` in CLI commands (`set-credits`, `note-exhausted`, `gate`) and state loaders (agent notes, rate gates, credit overrides).
+   - Update stale `omp TUI` wording in `models_hint`, `SEMANTICS`, and docs (retaining explicit legacy-alias notes).
 2. **Phase B — `djbclark-ade` consumer cutover:**
-   - Update `config/ade.toml` and `bin/route_agent.py` to match by `pool_id == "anthropic:claude_api"` (with `claude-api` / `omp` fallback while fleet hosts upgrade).
-   - Drop the dead `omp_anthropic_ready()` (`~/.omp/agent/agent.db`) readiness probe if confirmed unused on all hosts.
-   - Confirm `bin/ade-net-resume` handles both `claude-api` and `omp`.
+   - Update `config/ade.toml` and `bin/route_agent.py` to match by `pool_id` (`"anthropic:claude_api"` and `"openai:openai_api"`) with `claude-api`/`omp` and `openai-api`/`pi` fallbacks while fleet hosts upgrade.
+   - Drop the dead `omp_anthropic_ready()` (`~/.omp/agent/agent.db`) readiness probe once confirmed unused on all hosts.
+   - Confirm `bin/ade-net-resume` handles both old and new IDs (`claude-api`/`omp` and `openai-api`/`pi`).
 3. **Phase C — `aiuse` Schema 2.0 cutover:**
-   - Emit `"provider": "claude-api"` (and `"openai-api"` if paired per fork #2), bump `SCHEMA_VERSION` to `"2.0"`, keep `omp` input/history aliases for continuity, and verify all snapshots, history series, tests, and live routing consumers.
+   - Emit `"provider": "claude-api"` and `"provider": "openai-api"`, bump `SCHEMA_VERSION` to `"2.0"`, retain permanent `omp` and `pi` input/config/CLI/history aliases for continuity, keep `omp_agent_db.py` and `omp_rate_events.py` disabled-by-default, and verify all snapshots, history series, tests, and live routing consumers.
