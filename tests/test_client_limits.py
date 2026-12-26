@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 from datetime import datetime, timedelta, timezone
 
@@ -144,3 +145,108 @@ def test_collection_adds_a_note_to_antigravity_rows(monkeypatch):
     _apply_client_limit_notes([agy, other], {})
     assert agy.notes == [LIMIT["message"]]
     assert other.notes == []
+
+
+def test_lookback_minutes_guards_invalid_and_extreme_values():
+    default = client_limits.DEFAULT_LOOKBACK_MINUTES
+    for bad_config in (None, "bad", [], 42, {"analysis": "bad"}):
+        assert client_limits.lookback_minutes(bad_config) == default
+    for bad_value in (True, False, float("nan"), "nan", float("inf"), float("-inf"), "inf", "-inf", 10**400):
+        assert client_limits.lookback_minutes({"analysis": {"agy_cli_lockout_minutes": bad_value}}) == default
+    assert client_limits.lookback_minutes({"analysis": {"agy_cli_lockout_minutes": -5}}) == 0.0
+    neg_zero = client_limits.lookback_minutes({"analysis": {"agy_cli_lockout_minutes": -0.0}})
+    assert neg_zero == 0.0
+    assert math.copysign(1.0, neg_zero) == 1.0
+    max_minutes = client_limits._MAX_LOOKBACK_MINUTES
+    assert client_limits.lookback_minutes({"analysis": {"agy_cli_lockout_minutes": max_minutes + 10}}) == max_minutes
+
+
+def test_line_time_handles_year_9999_rollover_and_astimezone_overflow(monkeypatch):
+    match = client_limits._LINE.match(
+        "I0101 00:00:01.000000    1 run.go:1] Run: attempt 1 failed (RESOURCE_EXHAUSTED (code 429))"
+    )
+    assert match is not None
+    assert client_limits._line_time(match, 9999, 12) is None
+
+    class _OverflowDatetime(datetime):
+        def astimezone(self, tz=None):
+            raise OverflowError("year out of range")
+
+    class _FakeDatetime:
+        @staticmethod
+        def strptime(date_string: str, fmt: str) -> _OverflowDatetime:
+            dt = datetime.strptime(date_string, fmt)
+            return _OverflowDatetime(dt.year, dt.month, dt.day, dt.hour, dt.minute, dt.second, dt.microsecond)
+
+    monkeypatch.setattr(client_limits, "datetime", _FakeDatetime)
+    assert client_limits._line_time(match, 2026, 1) is None
+
+
+def test_scan_agy_cli_lockout_huge_lookback_and_naive_now(tmp_path):
+    assert client_limits.scan_agy_cli_lockout(lookback=timedelta.max, now=NOW, log_dir=tmp_path) is None
+    at = NOW - timedelta(minutes=5)
+    _write_log(tmp_path, _name(at), [_failed(at, 1)])
+    limit = client_limits.scan_agy_cli_lockout(now=NOW.replace(tzinfo=None), log_dir=tmp_path)
+    assert limit is not None
+    assert limit["last_limited_at"] == at.isoformat()
+
+
+def test_scan_agy_cli_lockout_skips_vanished_entry_and_closes_scandir(tmp_path, monkeypatch):
+    at = NOW - timedelta(minutes=5)
+    good_name = _name(at)
+    _write_log(tmp_path, good_name, [_failed(at, 1)])
+    real_scandir = os.scandir
+    with real_scandir(tmp_path) as it:
+        real_entries = list(it)
+    state = {"entered": False, "exited": False}
+
+    class _VanishedIsFile:
+        name = "cli-vanished-isfile.log"
+        path = str(tmp_path / "cli-vanished-isfile.log")
+
+        def is_file(self) -> bool:
+            raise FileNotFoundError("vanished before is_file")
+
+        def stat(self) -> os.stat_result:
+            raise AssertionError("should not stat")
+
+    class _VanishedStat:
+        name = "cli-vanished-stat.log"
+        path = str(tmp_path / "cli-vanished-stat.log")
+
+        def is_file(self) -> bool:
+            return True
+
+        def stat(self) -> os.stat_result:
+            raise FileNotFoundError("vanished before stat")
+
+    class _FakeScandir:
+        def __enter__(self):
+            state["entered"] = True
+            return iter([_VanishedIsFile(), _VanishedStat(), *real_entries])
+
+        def __exit__(self, exc_type, exc, tb):
+            state["exited"] = True
+            return False
+
+    monkeypatch.setattr(client_limits.os, "scandir", lambda _path: _FakeScandir())
+    limit = client_limits.scan_agy_cli_lockout(now=NOW, log_dir=tmp_path)
+    assert state == {"entered": True, "exited": True}
+    assert limit is not None
+    assert limit["runs"] == 1
+    assert limit["failed_attempts"] == 1
+    assert limit["evidence"] == str(tmp_path / good_name)
+
+
+def test_scan_agy_cli_lockout_sanitizes_control_chars_in_error(tmp_path):
+    at = NOW - timedelta(minutes=5)
+    noisy_line = (
+        f"I{_glog_stamp(at)}    2773 run.go:395] Run: attempt 1 failed "
+        "(RESOURCE_EXHAUSTED\x1b[31m\t(code 429\x00\x7f): boom), retrying in 4s"
+    )
+    _write_log(tmp_path, _name(at), [noisy_line])
+    limit = client_limits.scan_agy_cli_lockout(now=NOW, log_dir=tmp_path)
+    assert limit is not None
+    assert limit["error"] == "RESOURCE_EXHAUSTED [31m (code 429  )"
+    assert all(ord(ch) >= 32 and ord(ch) != 127 for ch in limit["error"])
+    assert client_limits._clean_error("\x00 err\t\x1b\x7f\n") == "err"

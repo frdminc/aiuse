@@ -24,6 +24,7 @@ only by ageing out of the lookback window.
 
 from __future__ import annotations
 
+import math
 import os
 import re
 from datetime import datetime, timedelta, timezone
@@ -33,8 +34,10 @@ from typing import Any
 from aiuse.models import utcnow
 
 DEFAULT_LOOKBACK_MINUTES = 60.0
+_MAX_LOOKBACK_MINUTES = 43200.0
 # Never read more than this many recent log files per scan (each is ~200 lines).
 _MAX_FILES = 50
+_CTRL_RE = re.compile(r"[\x00-\x1f\x7f]")
 
 _LINE = re.compile(
     r"^[IWEF](?P<month>\d\d)(?P<day>\d\d) (?P<clock>\d\d:\d\d:\d\d(?:\.\d+)?)\s+\d+\s+\S+\]\s+"
@@ -43,20 +46,30 @@ _LINE = re.compile(
 _FILE_DATE = re.compile(r"cli-(?P<year>\d{4})(?P<month>\d\d)(?P<day>\d\d)_")
 
 
+def _clean_error(text: str) -> str:
+    return _CTRL_RE.sub(" ", text).strip()
+
+
 def agy_cli_log_dir() -> Path:
     return Path.home() / ".gemini" / "antigravity-cli" / "log"
 
 
-def lookback_minutes(config: dict[str, Any] | None) -> float:
+def lookback_minutes(config: Any) -> float:
     """``analysis.agy_cli_lockout_minutes`` (0 disables the scan)."""
-    analysis = (config or {}).get("analysis")
+    if not isinstance(config, dict):
+        return DEFAULT_LOOKBACK_MINUTES
+    analysis = config.get("analysis")
     value = analysis.get("agy_cli_lockout_minutes") if isinstance(analysis, dict) else None
-    if value is None:
+    if value is None or isinstance(value, bool):
         return DEFAULT_LOOKBACK_MINUTES
     try:
-        return max(0.0, float(value))
-    except (TypeError, ValueError):
+        parsed = float(value)
+    except (TypeError, ValueError, OverflowError):
         return DEFAULT_LOOKBACK_MINUTES
+    if not math.isfinite(parsed):
+        return DEFAULT_LOOKBACK_MINUTES
+    clamped = min(_MAX_LOOKBACK_MINUTES, max(0.0, parsed))
+    return 0.0 if clamped == 0 else clamped
 
 
 def _line_time(match: re.Match[str], file_year: int, file_month: int) -> datetime | None:
@@ -71,7 +84,10 @@ def _line_time(match: re.Match[str], file_year: int, file_month: int) -> datetim
             naive = datetime.strptime(f"{year}-{month:02d}-{day:02d} {clock}", "%Y-%m-%d %H:%M:%S")
         except ValueError:
             return None
-    return naive.astimezone().astimezone(timezone.utc)
+    try:
+        return naive.astimezone().astimezone(timezone.utc)
+    except (OSError, OverflowError, ValueError):
+        return None
 
 
 def scan_agy_cli_lockout(
@@ -84,20 +100,31 @@ def scan_agy_cli_lockout(
     if lookback.total_seconds() <= 0:
         return None
     now = now or utcnow()
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
     directory = log_dir if log_dir is not None else agy_cli_log_dir()
-    since = now - lookback
     try:
-        entries = [entry for entry in os.scandir(directory) if entry.name.startswith("cli-") and entry.is_file()]
-    except OSError:
+        since = now - lookback
+        since_ts = since.timestamp()
+        future_cap = now + timedelta(minutes=5)
+    except (OverflowError, OSError, ValueError):
         return None
     recent: list[tuple[float, Path]] = []
-    for entry in entries:
-        try:
-            mtime = entry.stat().st_mtime
-        except OSError:
-            continue
-        if mtime >= since.timestamp():
-            recent.append((mtime, Path(entry.path)))
+    try:
+        with os.scandir(directory) as it:
+            for entry in it:
+                if not entry.name.startswith("cli-"):
+                    continue
+                try:
+                    if not entry.is_file():
+                        continue
+                    mtime = entry.stat().st_mtime
+                except OSError:
+                    continue
+                if mtime >= since_ts:
+                    recent.append((mtime, Path(entry.path)))
+    except OSError:
+        return None
     recent.sort(reverse=True)
 
     failed_attempts = 0
@@ -110,22 +137,22 @@ def scan_agy_cli_lockout(
         file_year = int(named["year"]) if named else now.year
         file_month = int(named["month"]) if named else now.month
         try:
-            text = path.read_text(encoding="utf-8", errors="replace")
+            with path.open("r", encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    if "RESOURCE_EXHAUSTED" not in line:
+                        continue
+                    match = _LINE.match(line)
+                    if match is None:
+                        continue
+                    at = _line_time(match, file_year, file_month)
+                    if at is None or at < since or at > future_cap:
+                        continue
+                    failed_attempts += 1
+                    runs.add(path.name)
+                    if last_at is None or at > last_at:
+                        last_at, last_error, evidence = at, _clean_error(match["error"]), path
         except OSError:
             continue
-        for line in text.splitlines():
-            if "RESOURCE_EXHAUSTED" not in line:
-                continue
-            match = _LINE.match(line)
-            if match is None:
-                continue
-            at = _line_time(match, file_year, file_month)
-            if at is None or at < since or at > now + timedelta(minutes=5):
-                continue
-            failed_attempts += 1
-            runs.add(path.name)
-            if last_at is None or at > last_at:
-                last_at, last_error, evidence = at, match["error"], path
     if last_at is None:
         return None
     minutes_ago = max(0, int((now - last_at).total_seconds() // 60))
@@ -150,7 +177,7 @@ def scan_agy_cli_lockout(
     }
 
 
-def load_client_limits(config: dict[str, Any] | None = None) -> dict[str, list[dict[str, Any]]]:
+def load_client_limits(config: Any = None) -> dict[str, list[dict[str, Any]]]:
     """Provider -> active per-client limits, read passively at report time."""
     minutes = lookback_minutes(config)
     limits: dict[str, list[dict[str, Any]]] = {}
