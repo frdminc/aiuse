@@ -22,7 +22,7 @@ project's guides by the job they help you do; most people only need one or two.
 - [`../packaging/install-deps.sh`](../packaging/install-deps.sh) — install/check optional source tools.
 - [`collectors-caut-openusage.md`](collectors-caut-openusage.md) — caut, caam, OpenUsage.ai, and OpenUsage.sh are deprecated (overlap); happy to re-add them.
 - [`macos-keychain-trust.md`](macos-keychain-trust.md) — `aiuse trust` and macOS Keychain prompts.
-- [`sync-cookies.md`](sync-cookies.md) — `aiuse sync-cookies` for syncing macOS Cursor/Grok sessions to a headless Linux box.
+- [`sync-cookies.md`](sync-cookies.md) — `aiuse sync-cookies` for syncing macOS Grok sessions to a headless Linux box.
 - [`../config/config.example.toml`](../config/config.example.toml) — annotated configuration example.
 - [`../completions/`](../completions/) — bash and zsh completions.
 

@@ -52,7 +52,7 @@ grouping see [`index.md`](index.md).
 - `docs/collectors-caut-openusage.md` — caut + OpenUsage install, config, multi-source cross-check priority. **Read when:** New collectors / doctor PATH / site install.
 - `docs/caam.md` — caam (Coding Agent Account Manager) vault-profile limits; consumed-percent mapping, redaction, provider ids. **Read when:** caam rows / new-source priority / vault vs live login.
 - `docs/macos-keychain-trust.md` — Operator guide: `aiuse trust` — stable codesign for caut, Keychain Always Allow. **Read when:** Keychain dialogs / cargo reinstall of caut.
-- `docs/sync-cookies.md` — `aiuse sync-cookies`: push/ingest CodexBar Cursor & Grok web cookies from a Mac to a headless Linux box. **Read when:** cursor/grok auth errors on a headless box or cookie-drop setup.
+- `docs/sync-cookies.md` — `aiuse sync-cookies`: push/ingest CodexBar Grok web cookies from a Mac to a headless Linux box. **Read when:** grok auth errors on a headless box or cookie-drop setup.
 - `docs/macos-keychain-trust-plan.md` — Implementation plan for `aiuse trust` (shipped). **Read when:** Historical design notes.
 - `docs/claude-local-usage.md` — Local `stats-cache` / JSONL / ccusage vs subscription 5h/7d %. **Read when:** When someone proposes parsing `~/.claude` instead of cswap.
 - `docs/code-review-2026-07-23.html` — Adversarial code review (45 findings) that the plan was derived from. Open in a browser. **Read when:** For the _why_ behind a plan step.

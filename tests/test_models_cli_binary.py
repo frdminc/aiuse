@@ -90,7 +90,7 @@ def test_schema16_taxonomy_fields_and_legacy_aliases():
     assert provider_pool_id("pi") == "openai:openai_api"
     assert provider_pool_id("antigravity", "gemini_argon") == "google:gemini_argon"
     assert provider_pool_id("opencode-go") == "opencode:go"
-    assert provider_transports("cursor") == ["cursor-agent", "pi"]
+    assert provider_transports("cursor") == ["cursor-agent"]
 
     acc_dict = AccountUsage(source="codexbar", provider="omp").to_dict()
     assert acc_dict["vendor"] == "anthropic"

@@ -122,7 +122,7 @@ SEMANTICS: dict[str, Any] = {
     "aiuse_version": "the aiuse build (package version) that COLLECTED the data, schema 1.7 additive; on an envelope or snapshot it is the build that took the readings, which is not necessarily the build serving them (a cache file keeps its collector's version). Absent or null means unknown: records written by 5.1.3 or earlier never carry it. Use it to find, discount or recompute data collected by a build with a known bug (docs/data-corrections.md)",
     "vendor": "billing vendor authority (schema 1.6 additive bridge; e.g. anthropic, openai, google, cursor)",
     "pool_id": "canonical <vendor>:<pool_family> identifier (schema 1.6 additive bridge; e.g. anthropic:subscription, openai:codex, google:gemini_argon)",
-    "transports": "client harnesses/transports that can spend this pool (schema 1.6 additive bridge; e.g. ['claude'], ['cursor-agent', 'pi'])",
+    "transports": "client harnesses/transports that can spend this pool (schema 1.6 additive bridge; e.g. ['claude'], ['cursor-agent'])",
     "pace_percent": "round((pace_ratio - 1) * 100); positive ahead, negative behind even spend; null when exhausted or unclocked",
     "pace_ratio": "unblended used fraction / elapsed fraction (minimum elapsed 0.05), at snapshot collection time",
     "pace_early": "true when window elapsed fraction is below 0.10 (early in the window, pace is noisy); false when pace is null or not early",

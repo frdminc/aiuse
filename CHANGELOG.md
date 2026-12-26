@@ -12,6 +12,16 @@ Releases before 3.9.0 are in the
 
 ## [Unreleased]
 
+### Changed
+
+- Retired Cursor Keychain extraction from `aiuse sync-cookies` (`PROVIDERS` is
+  now `("grok",)`; `cursor` payloads are rejected and legacy `cursor.json`
+  drops are shredded without applying, while Grok cookie sync remains intact).
+- Dropped `"pi"` from `PROVIDER_TRANSPORTS["cursor"]` (now
+  `["cursor-agent"]`) following `pi-cursor-provider` retirement.
+- Documented the unified SuperGrok Heavy weekly pool shared across GrokBot,
+  Cursor, GrokBuild, Bugbot, and GrokChat (verified 2026-12-26).
+
 ## [5.11.6] - 2026-12-25
 
 ### Added

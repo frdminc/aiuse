@@ -26,11 +26,15 @@ percentages per row; aiuse treats **total** as the monthly ceiling row and
 **auto** / **third-party** as breakdown sub-rows whose effective headroom is
 `min(own, total)`.
 
-**Grok-bot family (2026-10-14):** Cursor Grok Bot weekly allowance (counted on
-your Cursor account; not shared with Grok app/CLI/grok.com usage; size may come
-from a linked SuperGrok plan). It is not one of the monthly Cursor pools. aiuse
-keys it on the stable window id `cursor-grok-bot` (never the display title
-alone). Display label is exactly `grok-bot`; config/JSON family is `grok_bot`.
+**Grok-bot family (updated 2026-12-26):** Historically tracked as a standalone
+Cursor Grok Bot weekly allowance keyed on the stable window id `cursor-grok-bot`
+(never the display title alone; display label `grok-bot`, config/JSON family
+`grok_bot`). Live verification on 2026-12-26 confirmed that on SuperGrok Heavy
+(`unified_ultra`), GrokBot, Cursor, GrokBuild, Bugbot, and GrokChat share one
+unified 100% weekly pool and shared Extra Usage Credits with identical reset
+times. `pi-cursor-provider` is retired (`PROVIDER_TRANSPORTS["cursor"]` is
+`["cursor-agent"]`); generic Cursor provider support remains for external
+users and non-unified plans.
 
 Without fixed slot labels, `_slot_label` fell back to “monthly quota (N)”.
 On-demand was ignored (only OpenCode Zen’s `providerCost` was read initially).
