@@ -7,7 +7,9 @@ resolved cookie, so aiuse does the extraction on the Mac and feeds
 
 Cursor Keychain cookie sync was retired on 2026-12-26 along with `cursor-agent`
 and `pi-cursor-provider` (SuperGrok Heavy shares one unified weekly pool across
-GrokBot, Cursor, GrokBuild, Bugbot, and GrokChat).
+GrokBot, Cursor, GrokBuild, Bugbot, and GrokChat). Legacy `cursor.json` drop
+files are shredded without applying so credentials from older hosts never linger
+on disk.
 
 ```
 Mac:  aiuse sync-cookies push --to grok-bot-box       # extract + ssh into the drop dir

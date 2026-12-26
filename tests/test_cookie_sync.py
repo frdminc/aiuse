@@ -97,15 +97,15 @@ def test_ingest_rejects_symlink_and_oversized_drop(tmp_path: Path, monkeypatch):
     victim = tmp_path / "victim.txt"
     victim.write_text("keep me intact")
     (drop / "grok.json").symlink_to(victim)
-    (drop / "cursor.json").write_text("ignored legacy drop")
+    (drop / "cursor.json").symlink_to(victim)
 
     results = cs.ingest(drop)
 
     assert "symlink" in results["grok"]
-    assert "cursor" not in results
+    assert results["cursor"] == "retired: shredded without applying"
     assert victim.read_text() == "keep me intact"
     assert not (drop / "grok.json").is_symlink()
-    assert (drop / "cursor.json").exists()
+    assert not (drop / "cursor.json").is_symlink()
 
     (drop / "grok.json").write_text("x" * (cs._MAX_DROP_BYTES + 1))
     results = cs.ingest(drop)
@@ -155,15 +155,27 @@ def test_ingest_applies_via_stdin_shreds_and_records_status(tmp_path: Path, monk
     results = cs.ingest(drop, codexbar=str(fake))
 
     assert results["grok"] == "applied"
-    assert "cursor" not in results
+    assert results["cursor"] == "retired: shredded without applying"
     assert out.read_text() == secret
     assert "SECRETVALUE" not in (tmp_path / "argv.txt").read_text()
     assert not (drop / "grok.json").exists()
-    assert (drop / "cursor.json").exists()
+    assert not (drop / "cursor.json").exists()
     status = json.loads(cs.status_path().read_text())
     assert status["grok"]["expires_at"] == "2027-01-01T00:00:00Z"
+    assert "cursor" not in status
     assert "SECRETVALUE" not in cs.status_path().read_text()
     assert oct(cs.status_path().stat().st_mode & 0o777) == "0o600"
+
+
+def test_run_ingest_shreds_retired_cursor_drop_with_zero_exit(tmp_path: Path, capsys):
+    drop = tmp_path / "drop"
+    drop.mkdir()
+    (drop / "cursor.json").write_text('{"provider": "cursor", "cookie_header": "WorkosCursorSessionToken=secret"}')
+    rc = cs.run_sync_cookies_command(["ingest", "--drop-dir", str(drop)])
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert "cursor: retired: shredded without applying" in out
+    assert not (drop / "cursor.json").exists()
 
 
 def test_ingest_missing_dir_is_noop(tmp_path: Path):

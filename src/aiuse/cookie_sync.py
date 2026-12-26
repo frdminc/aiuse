@@ -35,6 +35,7 @@ from pathlib import Path
 from typing import Any
 
 PROVIDERS = ("grok",)
+_RETIRED_PROVIDERS = ("cursor",)
 SCHEMA = 1
 DEFAULT_DROP_DIR = "/var/lib/aiuse-cookie-drop"
 _CHROME_ROOT = Path.home() / "Library/Application Support/Google/Chrome"
@@ -342,6 +343,11 @@ def ingest(directory: Path | None = None, *, codexbar: str | None = None) -> dic
             results[provider] = f"failed: {exc.__class__.__name__}: {exc}"[:200]
         finally:
             _shred(path)
+    for retired in _RETIRED_PROVIDERS:
+        path = d / f"{retired}.json"
+        if path.is_symlink() or path.is_file():
+            _shred(path)
+            results[retired] = "retired: shredded without applying"
     return results
 
 
@@ -363,7 +369,7 @@ def run_ingest(args: argparse.Namespace) -> int:
     rc = 0
     for provider, outcome in results.items():
         print(f"{provider}: {outcome}")
-        if outcome != "applied":
+        if outcome != "applied" and not outcome.startswith("retired:"):
             rc = 1
     return rc
 
