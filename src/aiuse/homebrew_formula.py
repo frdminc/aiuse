@@ -24,18 +24,55 @@ _COMMANDS = frozenset({"aiuse", "ai"})
 _CAAM_REL = "libexec/lib/python*/site-packages/aiuse/collectors/caam.py"
 
 
+def _as_valid_str(value: object) -> str | None:
+    if isinstance(value, str) and "\x00" not in value:
+        return value
+    return None
+
+
+def _as_valid_prefix(value: object) -> Path | None:
+    if not isinstance(value, Path):
+        return None
+    try:
+        if "\x00" in os.fspath(value):
+            return None
+    except (OSError, TypeError, ValueError):
+        return None
+    return value
+
+
+def _is_executable_file(path: Path) -> bool:
+    try:
+        return path.is_file() and os.access(path, os.X_OK)
+    except (OSError, ValueError):
+        return False
+
+
+def _has_caam(prefix: Path) -> bool:
+    try:
+        return any(prefix.glob(_CAAM_REL))
+    except (OSError, ValueError):
+        return False
+
+
 def formula_command(argv0: str, prefixes: tuple[Path, ...] | None = None) -> Path | None:
     """Formula binary for this command, if that install contains the caam collector."""
     if prefixes is None:
         prefixes = FORMULA_PREFIXES
-    name = Path(argv0).name
+    raw = _as_valid_str(argv0)
+    if not raw:
+        return None
+    name = Path(raw).name
     if name not in _COMMANDS:
         return None
-    for prefix in prefixes:
-        binary = prefix / "bin" / name
-        if not os.access(binary, os.X_OK):
+    for raw_prefix in prefixes:
+        prefix = _as_valid_prefix(raw_prefix)
+        if prefix is None:
             continue
-        if any(prefix.glob(_CAAM_REL)):
+        binary = prefix / "bin" / name
+        if not _is_executable_file(binary):
+            continue
+        if _has_caam(prefix):
             return binary
     return None
 
@@ -44,11 +81,19 @@ def formula_status_line(prefixes: tuple[Path, ...] | None = None) -> str:
     """One doctor line. Does not exec."""
     if prefixes is None:
         prefixes = FORMULA_PREFIXES
-    for prefix in prefixes:
-        if (prefix / "bin" / "aiuse").is_file():
-            if any(prefix.glob(_CAAM_REL)):
-                return f"Homebrew formula: {prefix} (includes the caam collector)"
-            return f"Homebrew formula: {prefix} (no caam collector; this install is used)"
+    for raw_prefix in prefixes:
+        prefix = _as_valid_prefix(raw_prefix)
+        if prefix is None:
+            continue
+        try:
+            if not (prefix / "bin" / "aiuse").is_file():
+                continue
+            has_caam = _has_caam(prefix)
+        except (OSError, ValueError):
+            continue
+        if has_caam:
+            return f"Homebrew formula: {prefix} (includes the caam collector)"
+        return f"Homebrew formula: {prefix} (no caam collector; this install is used)"
     return "Homebrew formula: not installed"
 
 
@@ -67,16 +112,25 @@ def prefer_homebrew_formula() -> None:
     try:
         if Path(argv0).resolve() == target.resolve():
             return
-    except OSError:
-        pass
-    package_file = Path(__file__).resolve()
-    for prefix in FORMULA_PREFIXES:
-        try:
-            package_file.relative_to(prefix.resolve())
+    except (OSError, RuntimeError, ValueError):
+        if os.path.normpath(argv0) == os.path.normpath(os.fspath(target)):
             return
-        except (ValueError, OSError):
-            continue
-    os.execv(os.fspath(target), [os.fspath(target), *sys.argv[1:]])
+    package_file: Path | None
+    try:
+        package_file = Path(__file__).resolve()
+    except (OSError, RuntimeError):
+        package_file = None
+    if package_file is not None:
+        for prefix in FORMULA_PREFIXES:
+            try:
+                package_file.relative_to(prefix.resolve())
+                return
+            except (ValueError, OSError, RuntimeError):
+                continue
+    try:
+        os.execv(os.fspath(target), [os.fspath(target), *sys.argv[1:]])
+    except OSError:
+        return
 
 
 def reexec_target(
@@ -92,8 +146,13 @@ def reexec_target(
     """
     if os.environ.get("PYTEST_CURRENT_TEST") or os.environ.get("AIUSE_SKIP_HOMEBREW_FORMULA"):
         return None
-    mod_path = Path(module_file)
-    missing = not mod_path.exists()
+    try:
+        mod_path = Path(module_file)
+        if "\x00" in os.fspath(mod_path):
+            return None
+        missing = not mod_path.exists()
+    except (OSError, TypeError, ValueError):
+        return None
     cmd = argv0 if argv0 is not None else (sys.argv[0] if sys.argv else "aiuse")
     target = formula_command(cmd, prefixes)
     if target is None and missing:
@@ -104,11 +163,18 @@ def reexec_target(
         if "Cellar" in mod_path.parts:
             try:
                 mod_path.resolve().relative_to(target.resolve().parent.parent)
-            except (ValueError, OSError):
+            except ValueError:
                 return target
+            except (OSError, RuntimeError):
+                if not Path(os.path.normpath(os.fspath(mod_path))).is_relative_to(
+                    Path(os.path.normpath(os.fspath(target.parent.parent)))
+                ):
+                    return target
         return None
     if missing and cmd:
-        candidate = Path(cmd)
-        if os.access(candidate, os.X_OK):
-            return candidate
+        cmd_str = _as_valid_str(cmd)
+        if cmd_str:
+            candidate = Path(cmd_str)
+            if _is_executable_file(candidate):
+                return candidate
     return None
