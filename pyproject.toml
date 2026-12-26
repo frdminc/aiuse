@@ -35,6 +35,7 @@ Changelog = "https://github.com/frdminc/aiuse/releases"
 
 [project.optional-dependencies]
 chrome-refresh = ["browser-cookie3>=0.19"]
+mcp = ["mcp>=1.10,<2"]
 dev = [
   "bandit>=1.7.9",
   "jsonschema>=4.0",

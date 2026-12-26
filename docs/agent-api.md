@@ -1,9 +1,10 @@
-# Agent API (loopback HTTP)
+# Agent API (loopback HTTP and MCP stdio)
 
 **Issue #5 (MVP, shipped):** `aiuse serve` exposes read-only ranking JSON on
 **127.0.0.1 only** for multi-step agents. It is not a model proxy and does not
-emit credentials. Full MCP stdio remains an optional follow-up if agents need
-native MCP (see [`handoff.md`](handoff.md)).
+emit credentials. **Issue #11:** `aiuse mcp` serves the same payloads (plus
+`available`) as read-only MCP tools over stdio for hosts that speak MCP; see
+[MCP stdio](#mcp-stdio-aiuse-mcp) below.
 
 ## Start
 
@@ -68,11 +69,78 @@ curl -sS 'http://127.0.0.1:28787/v1/suggest' | jq .
 curl -sS 'http://127.0.0.1:28787/v1/ladder?refresh=1' | jq '.alerts[0]'
 ```
 
-## Non-goals (this MVP)
+## MCP stdio (`aiuse mcp`)
 
-- Full MCP stdio server (optional follow-up: [#11](https://github.com/frdminc/aiuse/issues/11))
-- Binding non-loopback interfaces
+[Issue #11](https://github.com/frdminc/aiuse/issues/11). `aiuse mcp` is a thin,
+read-only [MCP](https://modelcontextprotocol.io/) server over stdin/stdout built
+on the optional official `mcp` Python SDK:
+
+```bash
+pip install 'aiuse[mcp]'      # or: uv pip install -e '.[mcp]'
+```
+
+The SDK is imported lazily so every other `aiuse` command works without it.
+`aiuse mcp` reuses `serve._ServeState` and the same payload builders as
+`aiuse serve` (plus `selfdescribe` helpers for `available`), so there is no
+second scoring path, no routing, no leases, no credentials in output, and no
+listening port.
+
+| Tool        | Matches                    | Arguments                       |
+| ----------- | -------------------------- | ------------------------------- |
+| `health`    | `GET /v1/health`           | none                            |
+| `suggest`   | `GET /v1/suggest`          | `refresh` (bool, default false) |
+| `ladder`    | `GET /v1/ladder`           | `refresh` (bool, default false) |
+| `status`    | `GET /v1/status`           | `refresh` (bool, default false) |
+| `snapshot`  | `GET /v1/snapshot`         | `refresh` (bool, default false) |
+| `available` | `aiuse --available --json` | `refresh` (bool, default false) |
+
+Each successful result returns both `structuredContent` and the same JSON as
+text in `content[0].text`. Failed collects or invalid arguments return a tool
+result with `isError: true` rather than a protocol error.
+
+**Cache vs live collect:** every tool except `health` follows the
+[Caching](#caching) order above (`--max-age`, default 3600 s). When the cache
+is stale or `refresh: true` is passed, the tool runs a blocking live collect
+(external CLI subprocesses, network requests, and snapshot persistence when
+config allows). `--config` and `--timeout` apply as usual. While serving,
+`stdin` (fd 0) is redirected to `/dev/null` and `stdout` (fd 1) is redirected to
+`stderr` so collector subprocesses and stray prints cannot steal input from or
+corrupt the JSON-RPC stream.
+
+### Host configuration
+
+Use the absolute path from `command -v aiuse` (GUI hosts often do not inherit
+your shell `PATH`).
+
+**Claude Desktop** (`~/Library/Application Support/Claude/claude_desktop_config.json`)
+and **Cursor** (`~/.cursor/mcp.json` or `.cursor/mcp.json` in a project):
+
+```json
+{
+  "mcpServers": {
+    "aiuse": {
+      "command": "/path/to/aiuse",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+Pass `["mcp", "--max-age", "3600"]` (or `["mcp", "--config", "/path/to/config.toml"]`)
+if you want explicit cache bounds or config selection.
+
+**Claude Code:**
+
+```bash
+claude mcp add aiuse -- "$(command -v aiuse)" mcp
+```
+
+## Non-goals
+
+- Request routing, model registry, task budgets, LiteLLM leases (quotabot territory)
+- Binding non-loopback interfaces; MCP over HTTP (stdio only for now)
 - Auth / multi-user serving
+- Replacing `aiuse serve`
 
 ## Related
 

@@ -87,6 +87,7 @@ config & setup:
   aiuse status / prompt       one-line status for shell prompts / status bars
   aiuse suggest               single best pool to burn next (or nothing urgent)
   aiuse serve                 loopback HTTP API for agents (127.0.0.1 only)
+  aiuse mcp                   read-only MCP stdio server (optional extra: aiuse[mcp])
   aiuse watch                 full-screen board (q/esc quit · u now · a all; screen-only sweep; default 10m)
   aiuse sample                scheduled entry point: collects hourly when idle, every 15m when a
                            window moved, every 3m in a burst (docs/attribution.md)
@@ -181,6 +182,11 @@ def build_parser() -> argparse.ArgumentParser:
         help=argparse.SUPPRESS,
     )
     p.add_argument(
+        "--mcp",
+        action="store_true",
+        help=argparse.SUPPRESS,
+    )
+    p.add_argument(
         "--watch",
         action="store_true",
         help=argparse.SUPPRESS,
@@ -241,7 +247,7 @@ def build_parser() -> argparse.ArgumentParser:
         type=float,
         default=3600.0,
         metavar="SECONDS",
-        help="Max age of cached snapshot for serve without ?refresh=1 (default 3600)",
+        help="Max age of cached snapshot for serve / mcp without a refresh (default 3600)",
     )
     p.add_argument(
         "--print-completion",
@@ -492,6 +498,8 @@ def _normalize_argv(argv: list[str] | None) -> list[str] | None:
         return ["--suggest", *raw[1:]]
     if head == "serve":
         return ["--serve", *raw[1:]]
+    if head == "mcp":
+        return ["--mcp", *raw[1:]]
     if head == "schema":
         return ["--schema", *raw[1:]]
     if head == "watch":
@@ -599,9 +607,11 @@ def _main_inner(argv: list[str] | None = None) -> int:
         return _print_completion(args.print_completion)
     if args.doctor:
         return _run_doctor(config_path=args.config, timeout_override=args.timeout)
-    if (args.include or args.exclude) and (getattr(args, "serve", False) or getattr(args, "sample", False)):
+    if (args.include or args.exclude or args.providers) and (
+        getattr(args, "serve", False) or getattr(args, "mcp", False) or getattr(args, "sample", False)
+    ):
         print(
-            "error: --include/--exclude do not apply to serve or sample (they would record partial data)",
+            "error: --include/--exclude/--providers do not apply to serve, mcp, or sample (they would record partial data)",
             file=sys.stderr,
         )
         return 2
@@ -612,6 +622,14 @@ def _main_inner(argv: list[str] | None = None) -> int:
             port=int(args.port),
             config_path=args.config,
             max_age_seconds=float(args.max_age),
+        )
+    if getattr(args, "mcp", False):
+        from aiuse.mcp_server import run_mcp_stdio
+
+        return run_mcp_stdio(
+            config_path=args.config,
+            max_age_seconds=float(args.max_age),
+            timeout_override=args.timeout,
         )
     if args.show_included is not None or args.show_excluded:
         return _run_show_selection(args)
