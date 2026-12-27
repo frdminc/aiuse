@@ -89,6 +89,11 @@ def test_collect_grok_parses_plan_window_and_product_pools(monkeypatch):
     assert row.usage_credits.remaining == 14.46
     assert any("GrokBuild 93% used" in note for note in row.notes)
     assert any("GrokChat 7% used" in note for note in row.notes)
+    assert isinstance(row.raw, dict)
+    assert row.raw["productUsage"] == [
+        {"product": "GrokBuild", "usagePercent": 93.0},
+        {"product": "GrokChat", "usagePercent": 7.0},
+    ]
 
 
 def test_collect_grok_without_period_keeps_wallet_only_row(monkeypatch):
@@ -192,6 +197,35 @@ def test_merge_grok_extra_credits_folds_into_codexbar_row():
     assert any("Extra Usage Credits" in note for note in accounts[0].notes)
     # Host windows win: the billing window must not duplicate beside them.
     assert [w.label for w in accounts[0].windows] == ["Grok usage limit"]
+
+
+def test_merge_grok_extra_credits_folds_into_grok_bot_and_build_rows():
+    for alias in ("grok-bot", "grok-build"):
+        host = AccountUsage(
+            source="tokscale",
+            provider=alias,
+            account="user@example.com",
+            billing_kind=BillingKind.SUBSCRIPTION_WINDOW,
+            windows=[QuotaWindow(label="Grok weekly quota", used_percent=54.0, remaining_percent=46.0)],
+        )
+        billing = AccountUsage(
+            source="grok_billing",
+            provider="grok",
+            account="user@example.com",
+            usage_credits=UsageCredits(remaining=11.46, currency="USD"),
+            notes=["Plan pools: Cursor 37% used"],
+            raw={"productUsage": [{"product": "Cursor", "usagePercent": 37.0}]},
+        )
+        accounts = [host, billing]
+        _merge_grok_extra_credits(accounts)
+
+        assert len(accounts) == 1
+        assert accounts[0].source == "tokscale"
+        assert accounts[0].usage_credits is not None
+        assert accounts[0].usage_credits.remaining == 11.46
+        assert isinstance(accounts[0].raw, dict)
+        assert accounts[0].raw["productUsage"] == [{"product": "Cursor", "usagePercent": 37.0}]
+        assert "Plan pools: Cursor 37% used" in accounts[0].notes
 
 
 def test_merge_grok_folds_plan_window_into_windowless_host():

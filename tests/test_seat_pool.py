@@ -31,6 +31,11 @@ from aiuse.seat_pool import resolve_route, shared_pools
         ("pi/anthropic/claude-sonnet-5-5", "anthropic:claude_api"),
         ("pi/anthropic-api/claude-opus-5", "anthropic:anthropic_api"),
         ("pi/xai-oauth/grok-4", "grok:default"),
+        ("grok-bot", "grok:default"),
+        ("grok-bot/grok-4", "grok:default"),
+        ("pi/grok-bot/grok-4", "grok:default"),
+        ("grok-build/grok-4", "grok:default"),
+        ("bugbot", "grok:default"),
         ("pi/google/gemini-2.5-pro", "google:gemini"),
         ("pi/venice/llama-3.3", "venice:default"),
         ("venice", "venice:default"),
@@ -38,7 +43,7 @@ from aiuse.seat_pool import resolve_route, shared_pools
         ("cursor/auto", "cursor:auto"),
         ("cursor/default", "cursor:auto"),
         ("cursor/composer-2", "cursor:auto"),
-        ("cursor/grok-bot", "cursor:grok_bot"),
+        ("cursor/grok-bot", "grok:default"),
         ("cursor/claude-sonnet-4-5", "cursor:third_party"),
         ("pi/cursor/claude-sonnet-4-5", "cursor:third_party"),
         ("opencode/go/glm", "opencode:go"),
@@ -91,11 +96,18 @@ def test_shared_pools_only_reports_collisions_and_gating_pools():
     dup = [resolve_route("claude/a"), resolve_route("claude/a")]
     assert shared_pools(dup) == {"anthropic:subscription": ["claude/a", "claude/a"]}
 
-    # Coupled gating pools: Cursor monthly ceiling and omp shared-Claude rate gate.
+    # Coupled gating pools: Cursor monthly ceiling, unified Grok weekly pool, and omp shared-Claude rate gate.
     cursor_pair = [resolve_route("cursor/auto"), resolve_route("cursor/claude-sonnet-4-5")]
-    assert shared_pools(cursor_pair) == {"cursor:total": ["cursor/auto", "cursor/claude-sonnet-4-5"]}
+    assert shared_pools(cursor_pair) == {
+        "cursor:total": ["cursor/auto", "cursor/claude-sonnet-4-5"],
+        "grok:default": ["cursor/auto", "cursor/claude-sonnet-4-5"],
+    }
     cursor_grok = [resolve_route("cursor/auto"), resolve_route("cursor/grok-bot")]
-    assert shared_pools(cursor_grok) == {}
+    assert shared_pools(cursor_grok) == {"grok:default": ["cursor/auto", "cursor/grok-bot"]}
+
+    for peer in ("grok-bot", "bugbot", "cursor/grok-bot", "cursor/auto", "cursor/claude-sonnet-4-5", "cursor"):
+        assert "grok:default" in shared_pools([resolve_route("grok/grok-4"), resolve_route(peer)])
+    assert shared_pools([resolve_route("grok/grok-4"), resolve_route("claude/claude-opus-5-5")]) == {}
 
     omp_claude = [resolve_route("claude/claude-opus-5-5"), resolve_route("omp/anthropic/claude-sonnet-5-5")]
     assert shared_pools(omp_claude) == {
@@ -114,7 +126,13 @@ def test_cli_distinct_exit_codes(capsys):
     assert "SHARED POOL cursor:total" in capsys.readouterr().err
     assert main(["pool-of", "--distinct", "claude/claude-opus-5-5", "omp/anthropic/claude-sonnet-5-5"]) == 1
     assert "SHARED POOL anthropic:subscription" in capsys.readouterr().err
-    assert main(["pool-of", "--distinct", "cursor/auto", "cursor/grok-bot"]) == 0
+    assert main(["pool-of", "--distinct", "cursor/auto", "cursor/grok-bot"]) == 1
+    assert "SHARED POOL grok:default" in capsys.readouterr().err
+    assert main(["pool-of", "--distinct", "grok/grok-4", "grok-bot"]) == 1
+    assert "SHARED POOL grok:default" in capsys.readouterr().err
+    assert main(["pool-of", "--distinct", "grok/grok-4", "bugbot"]) == 1
+    assert "SHARED POOL grok:default" in capsys.readouterr().err
+    assert main(["pool-of", "--distinct", "grok/grok-4", "claude/claude-opus-5-5"]) == 0
     capsys.readouterr()
     assert main(["pool-of", "--distinct", "claude/a", "nonesuch/b"]) == 2
     assert "UNRESOLVED" in capsys.readouterr().out

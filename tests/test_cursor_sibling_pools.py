@@ -77,7 +77,9 @@ def test_exhausted_monthly_pools_ride_on_the_grok_bot_entry():
     assert "auto until 2026-12-04" in grok["models_hint"]
     assert "third_party until 2026-12-04" in grok["models_hint"]
     assert "on_demand" not in grok["models_hint"]
-    assert grok["models_hint"].startswith("Cursor Grok Bot weekly allowance")
+    assert grok["models_hint"].startswith("Grok Bot weekly allowance")
+    assert grok["pool_id"] == "grok:default"
+    assert grok["vendor"] == "grok"
 
 
 def test_healthy_cursor_keeps_cli_binary_and_lists_grok_bot_as_sibling():

@@ -518,7 +518,8 @@ available_at}` with `pool_family` one of `total`, `auto`, `third_party`,
   plan-rejected `cursor-agent` model still read as usable (2026-11-13).
   **`cursor-agent`'s own models draw the monthly `auto` / `third_party` pools**
   (the `total` row is their ceiling and `on_demand` the overflow spend cap);
-  **`grok_bot` is the Grok Bot weekly allowance, a separate meter.** The
+  **`grok_bot` draws the unified Grok / The X Subscription weekly pool
+  (`grok:default`, vendor `grok`, transports `["grok"]`).** The
   `grok_bot` entry therefore reports `cli_binary: null` (it was
   `cursor-agent`) and its `models_hint` says it is not drawn by cursor-agent's
   models and names every monthly pool that is out, with its reset. `reason`

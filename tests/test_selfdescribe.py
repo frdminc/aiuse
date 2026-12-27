@@ -335,6 +335,74 @@ def test_expired_note_is_advisory_only(tmp_path, monkeypatch):
     assert snap["accounts"][0]["usable_now"] is True
 
 
+def test_agent_note_extends_reset_on_already_exhausted_window():
+    from aiuse.analysis.selfdescribe import enrich_snapshot, unavailable_pools
+
+    measured_reset = utcnow() + timedelta(days=2)
+    later_hold = utcnow() + timedelta(days=4)
+    earlier_note = utcnow() + timedelta(days=1)
+
+    def _exhausted_grok() -> dict:
+        return {
+            "collected_at": utcnow().isoformat(),
+            "accounts": [
+                {
+                    "source": "codexbar",
+                    "provider": "grok",
+                    "account": "user@example.com",
+                    "billing_kind": "subscription_window",
+                    "windows": [
+                        {
+                            "label": "Grok usage limit",
+                            "used_percent": 100.0,
+                            "remaining_percent": 0.0,
+                            "resets_at": measured_reset.isoformat(),
+                            "window_minutes": 10080,
+                        }
+                    ],
+                }
+            ],
+        }
+
+    # Earlier/equal note does not override measured state_source or reset.
+    snap_earlier = enrich_snapshot(
+        _exhausted_grok(),
+        notes=[
+            {
+                "provider": "grok",
+                "pool_family": None,
+                "resets_at": earlier_note.isoformat(),
+                "reason": "earlier hold",
+                "source": "agent-reported",
+            }
+        ],
+    )
+    w_earlier = snap_earlier["accounts"][0]["windows"][0]
+    assert w_earlier["state"] == "exhausted"
+    assert "state_source" not in w_earlier
+    assert "agent_reported" not in w_earlier
+    assert unavailable_pools(snap_earlier)[0]["available_at"] == measured_reset.isoformat()
+
+    # Strictly later note attaches agent_reported and extends available_at.
+    snap_later = enrich_snapshot(
+        _exhausted_grok(),
+        notes=[
+            {
+                "provider": "grok",
+                "pool_family": None,
+                "resets_at": later_hold.isoformat(),
+                "reason": "operator hold",
+                "source": "agent-reported",
+            }
+        ],
+    )
+    w_later = snap_later["accounts"][0]["windows"][0]
+    assert w_later["state"] == "exhausted"
+    assert w_later["state_source"] == "agent-reported"
+    assert w_later["agent_reported"]["resets_at"] == later_hold.isoformat()
+    assert unavailable_pools(snap_later)[0]["available_at"] == later_hold.isoformat()
+
+
 def test_parse_resets_in():
     from aiuse.agent_notes import parse_resets_in
 

@@ -228,9 +228,16 @@ def test_grok_bot_models_hint():
     enriched = enrich_snapshot(data)
     grok = next(w for w in enriched["accounts"][0]["windows"] if w.get("pool_family") == "grok_bot")
     assert grok["models_hint"] == (
-        "Cursor Grok Bot weekly allowance (counted on your Cursor account; "
-        "not shared with Grok app/CLI/grok.com usage; size may come from a linked SuperGrok plan)"
+        "Grok Bot weekly allowance — draws the unified Grok / X Subscription weekly pool "
+        "(shared across Grok Bot, Grok Build, legacy Cursor, Bugbot, and Grok Chat; "
+        "overflow draws shared prepaid Additional Usage credits)"
     )
+    from aiuse.analysis.selfdescribe import pool_entries
+
+    entry = next(p for p in pool_entries(enriched) if p.get("pool_family") == "grok_bot")
+    assert entry["pool_id"] == "grok:default"
+    assert entry["vendor"] == "grok"
+    assert entry["transports"] == ["grok"]
 
 
 def test_available_hides_ceiling_and_hidden_pools(tmp_path, monkeypatch, capsys):

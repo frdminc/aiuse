@@ -79,7 +79,11 @@ def collect_grok(*, timeout: float = 15.0) -> list[AccountUsage]:
             windows=[window] if window is not None else [],
             usage_credits=UsageCredits(remaining=balance_usd, currency="USD") if balance_usd is not None else None,
             notes=notes,
-            raw={"prepaidBalance": config.get("prepaidBalance"), "currentPeriod": config.get("currentPeriod")},
+            raw={
+                "prepaidBalance": config.get("prepaidBalance"),
+                "currentPeriod": config.get("currentPeriod"),
+                "productUsage": config.get("productUsage"),
+            },
         )
     ]
 

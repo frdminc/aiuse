@@ -336,7 +336,10 @@ enabled = false
 # [plans.codex]  # OpenAI / ChatGPT Codex (Plus $20 / Pro Lite $100 / Pro $200; openai/chatgpt aliases)
 # monthly_price = 200
 #
-# [plans.cursor]
+# [plans.cursor]  # transitioned onto unified Grok / The X Subscription weekly pool (grok:default)
+# monthly_price = 200
+#
+# [plans.grok]  # SuperGrok / The X Subscription unified weekly pool + prepaid Additional Usage credits
 # monthly_price = 200
 #
 # [plans.gemini]  # Antigravity (Google AI Pro $20 / Ultra $199.99)

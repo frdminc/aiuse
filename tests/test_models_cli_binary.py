@@ -81,13 +81,20 @@ def test_schema16_taxonomy_fields_and_legacy_aliases():
     assert canonical_provider("opencode") == "opencode-go"
     assert canonical_provider("oc-zen") == "opencode-zen"
     assert canonical_provider("cline") == "clinepass"
+    assert canonical_provider("grok-bot") == "grok"
+    assert canonical_provider("grok_bot") == "grok"
+    assert provider_cli_binary("grok-bot") == "grok"
 
     assert provider_vendor("claude") == "anthropic"
     assert provider_vendor("omp") == "anthropic"
     assert provider_vendor("omp", pool_family="openai_api") == "openai"
+    assert provider_vendor("grok") == "grok"
+    assert provider_vendor("cursor", pool_family="grok_bot") == "grok"
     assert provider_pool_id("claude") == "anthropic:subscription"
     assert provider_pool_id("omp") == "anthropic:claude_api"
     assert provider_pool_id("pi") == "openai:openai_api"
+    assert provider_pool_id("grok") == "grok:default"
+    assert provider_pool_id("cursor", pool_family="grok_bot") == "grok:default"
     assert provider_pool_id("antigravity", "gemini_argon") == "google:gemini_argon"
     assert provider_pool_id("opencode-go") == "opencode:go"
     assert provider_transports("cursor") == ["cursor-agent"]
@@ -109,4 +116,7 @@ def test_schema16_taxonomy_fields_and_legacy_aliases():
     assert snap["accounts"][0]["transports"] == ["codex"]
     assert snap["semantics"]["taxonomy_version"] == "1.6"
     assert SEMANTICS["provider_to_vendor"]["claude"] == "anthropic"
+    assert SEMANTICS["provider_to_vendor"]["grok"] == "grok"
     assert SEMANTICS["pool_id_map"]["opencode-zen"] == "opencode:zen"
+    assert SEMANTICS["pool_id_map"]["grok"] == "grok:default"
+    assert SEMANTICS["pool_id_map"]["cursor/grok_bot"] == "grok:default"

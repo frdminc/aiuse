@@ -179,6 +179,8 @@ PROVIDER_ID_ALIASES: dict[str, str] = {
     "agy": "antigravity",
     "github-copilot": "copilot",
     "grok-build": "grok",
+    "grok-bot": "grok",
+    "grok_bot": "grok",
     "supergrok": "grok",
     "opencodego": "opencode-go",
     "opencode": "opencode-go",
@@ -295,6 +297,7 @@ PROVIDER_VENDORS: dict[str, str] = {
     "codex": "openai",
     "pi": "openai",
     "cursor": "cursor",
+    "grok": "grok",
     "zai": "zai",
     "clinepass": "clinepass",
     "opencode-go": "opencode",
@@ -332,6 +335,8 @@ def provider_vendor(provider: str, pool_family: str | None = None) -> str:
     key = canonical_provider(provider)
     if key == "omp" and pool_family == "openai_api":
         return "openai"
+    if key == "cursor" and pool_family == "grok_bot":
+        return "grok"
     return PROVIDER_VENDORS.get(key, key)
 
 
@@ -339,6 +344,8 @@ def provider_pool_id(provider: str, pool_family: str | None = None) -> str:
     """Canonical ``<vendor>:<pool_family>`` identifier (Schema 1.6+)."""
     key = canonical_provider(provider)
     family = (pool_family or "").strip()
+    if key == "cursor" and family == "grok_bot":
+        return "grok:default"
     vendor = provider_vendor(key, pool_family=family or None)
     if key == "claude":
         return f"{vendor}:{'subscription' if family in ('', 'default') else family}"

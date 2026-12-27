@@ -28,10 +28,12 @@ from aiuse.models import (
     COPILOT_FREE_CHAT_WINDOW_ID,
     PROVIDER_ID_ALIASES,
     AccountUsage,
+    BillingKind,
     CrossCheck,
     QuotaWindow,
     Snapshot,
     canonical_provider,
+    classify_window_minutes,
     provider_display_name,
     utcnow,
 )
@@ -658,40 +660,52 @@ def _apply_client_limit_notes(accounts: list[AccountUsage], config: dict[str, An
 
 
 def _merge_grok_extra_credits(accounts: list[AccountUsage]) -> None:
-    """Fold Grok Extra Usage Credits into CodexBar/OpenUsage grok rows.
+    """Fold Grok Extra Usage Credits into CodexBar/OpenUsage/tokscale grok rows.
 
     The billing row is a supplement: when another collector already carries a
-    ``grok`` row, the wallet folds in as ``usage_credits`` (and the billing
-    plan window fills a host that has none) and the standalone row is dropped.
-    When nothing else reports grok (e.g. CodexBar disabled), the row is kept —
+    canonical ``grok`` row (``grok``, ``grok-build``, ``grok-bot``), the wallet
+    folds in as ``usage_credits`` (plus ``productUsage`` metadata and the billing
+    plan window when a host has none) and the standalone row is dropped. When
+    nothing else reports grok (e.g. CodexBar disabled), the row is kept —
     dropping it would hide a known prepaid wallet behind a missing host row.
     """
     extra = next(
         (
             account
             for account in accounts
-            if account.provider == "grok"
+            if canonical_provider(account.provider) == "grok"
             and account.source == "grok_billing"
             and (account.usage_credits is not None or account.windows)
         ),
         None,
     )
-    has_host = any(account.provider == "grok" and account.source != "grok_billing" for account in accounts)
+    has_host = any(
+        canonical_provider(account.provider) == "grok" and account.source != "grok_billing" for account in accounts
+    )
     keep_standalone = extra is not None and not has_host
     accounts[:] = [
         account
         for account in accounts
-        if not (account.provider == "grok" and account.source == "grok_billing" and not keep_standalone)
+        if not (
+            canonical_provider(account.provider) == "grok" and account.source == "grok_billing" and not keep_standalone
+        )
     ]
     if extra is None or not has_host:
         return
+    product_usage = extra.raw.get("productUsage") if isinstance(extra.raw, dict) else None
     for account in accounts:
-        if account.provider != "grok":
+        if canonical_provider(account.provider) != "grok":
             continue
         if account.usage_credits is None and extra.usage_credits is not None:
             account.usage_credits = extra.usage_credits
         if not account.windows and extra.windows:
             account.windows = list(extra.windows)
+        if isinstance(product_usage, list):
+            if isinstance(account.raw, dict):
+                if not isinstance(account.raw.get("productUsage"), list):
+                    account.raw = {**account.raw, "productUsage": copy.deepcopy(product_usage)}
+            elif account.raw is None:
+                account.raw = {"productUsage": copy.deepcopy(product_usage)}
         for note in extra.notes:
             if note not in account.notes:
                 account.notes.append(note)
@@ -812,6 +826,7 @@ def _select_and_cross_check(
     drops every other source for that provider.
     """
 
+    raw_providers = {id(account): (account.provider or "").strip().lower().replace(" ", "-") for account in accounts}
     for account in accounts:
         account.provider = _canonical_provider(account.provider)
     _drop_reset_passed_windows(accounts)
@@ -826,6 +841,8 @@ def _select_and_cross_check(
         by_source: dict[str, list[AccountUsage]] = defaultdict(list)
         for account in rows:
             by_source[account.source].append(account)
+        if provider == "grok":
+            _dedupe_same_source_grok(by_source, raw_providers)
 
         pin = pinned_usage_source(usage_sources, provider)
         acp_rows = list(by_source.get(ACP_SOURCE, []))
@@ -902,37 +919,186 @@ def _select_and_cross_check(
             )
         )
 
-    _drop_duplicate_grok_bot_rows(selected, checks)
+    _consolidate_unified_grok_rows(selected, checks)
     return selected, checks
 
 
-def _drop_duplicate_grok_bot_rows(selected: list[AccountUsage], checks: list[CrossCheck]) -> None:
-    """Drop the standalone ``grok-bot`` row when Cursor's grok-bot pool exists.
+def _dedupe_same_source_grok(by_source: dict[str, list[AccountUsage]], raw_providers: dict[int, str]) -> None:
+    """Collapse duplicate canonical ``grok`` rows emitted by one source.
 
-    CodexBar reports the Cursor Grok Bot weekly allowance as a cursor pool
-    (window id ``cursor-grok-bot``); tokscale reports the same allowance as a
-    standalone ``grok-bot`` provider. Shown side by side they read as two
-    quotas when only one exists (2026-11-10). The cursor pool wins; the
-    standalone row survives only when no cursor grok-bot pool was collected.
+    After ``grok-bot`` and ``grok-build`` alias to ``grok``, a single source
+    such as ``tokscale`` may report both rows for the same seat. When a source
+    does not carry two distinct non-empty account emails, keep one row (live
+    data, windows, account, non-``grok-bot`` raw provider) and fold missing
+    metadata and notes from the dropped rows onto it.
+    """
+    for source, source_rows in list(by_source.items()):
+        if source == ACP_SOURCE or len(source_rows) <= 1:
+            continue
+        emails = {(row.account or "").strip().casefold() for row in source_rows if (row.account or "").strip()}
+        if len(emails) >= 2:
+            continue
+        winner = max(
+            source_rows,
+            key=lambda row: (
+                _has_live_data(row),
+                bool(row.windows),
+                bool((row.account or "").strip()),
+                raw_providers.get(id(row), "") not in ("grok-bot", "grok_bot"),
+            ),
+        )
+        for row in source_rows:
+            if row is winner:
+                continue
+            if winner.usage_credits is None and row.usage_credits is not None:
+                winner.usage_credits = row.usage_credits
+            if not winner.account and row.account:
+                winner.account = row.account
+            if isinstance(row.raw, dict) and isinstance(row.raw.get("productUsage"), list):
+                if isinstance(winner.raw, dict):
+                    if not isinstance(winner.raw.get("productUsage"), list):
+                        winner.raw = {**winner.raw, "productUsage": copy.deepcopy(row.raw["productUsage"])}
+                elif winner.raw is None:
+                    winner.raw = {"productUsage": copy.deepcopy(row.raw["productUsage"])}
+            for note in row.notes:
+                if note not in winner.notes:
+                    winner.notes.append(note)
+        by_source[source] = [winner]
+
+
+def _grok_has_cursor_product(account: AccountUsage) -> bool:
+    """True when Grok billing reports Cursor spending the unified pool."""
+    raw_products = account.raw.get("productUsage") if isinstance(account.raw, dict) else None
+    if isinstance(raw_products, list):
+        for item in raw_products:
+            if isinstance(item, dict) and str(item.get("product") or "").strip().casefold() == "cursor":
+                return True
+    return any(note.startswith("Plan pools:") and "cursor " in note.casefold() for note in account.notes)
+
+
+def _cursor_is_unified_plan(account: AccountUsage) -> bool:
+    """True when a Cursor row's plan label names the unified X Subscription / Grok plan."""
+    plan = (account.plan or "").casefold()
+    return any(marker in plan for marker in ("unified", "supergrok", "x subscription", "grok"))
+
+
+def _cursor_matches_grok_weekly_reset(cursor: AccountUsage, grok: AccountUsage) -> bool:
+    """True when a Cursor non-on-demand weekly window shares Grok's reset clock."""
+    from aiuse.analysis.selfdescribe import pool_family_id
+
+    cursor_weekly = [
+        window
+        for window in cursor.windows
+        if pool_family_id("cursor", window.label, window.window_id) != "on_demand"
+        and classify_window_minutes(window.window_minutes) == "weekly"
+        and window.resets_at is not None
+    ]
+    grok_resets = [window.resets_at for window in grok.windows if window.resets_at is not None]
+    return any(
+        cw.resets_at is not None and abs((cw.resets_at - gr).total_seconds()) <= 120
+        for cw in cursor_weekly
+        for gr in grok_resets
+    )
+
+
+def _consolidate_unified_grok_rows(selected: list[AccountUsage], checks: list[CrossCheck]) -> None:
+    """Consolidate unified/legacy ``cursor`` rows onto the live ``grok`` weekly pool.
+
+    Under The X Subscription, Grok Bot, Grok Build, legacy Cursor, Bugbot, and
+    Grok Chat draw from one unified weekly pool per seat plus shared prepaid
+    Additional Usage credits. Standalone ``grok-bot`` rows already alias onto
+    ``grok``; this pass folds matching ``cursor`` rows (and ``cursor-grok-bot``
+    windows) onto the live ``grok`` winner while leaving distinct account emails
+    and standalone legacy Cursor snapshots intact.
     """
     from aiuse.analysis.selfdescribe import pool_family_id
 
-    def has_grok_bot_pool(account: AccountUsage) -> bool:
-        return any(pool_family_id("cursor", window.label, window.window_id) == "grok_bot" for window in account.windows)
-
-    cursor_winners = [account for account in selected if account.provider == "cursor" and has_grok_bot_pool(account)]
-    if not cursor_winners or not any(account.provider == "grok-bot" for account in selected):
+    grok_winners = [account for account in selected if account.provider == "grok" and _has_live_data(account)]
+    if not grok_winners:
         return
-    dropped_sources = sorted({account.source for account in selected if account.provider == "grok-bot"})
-    selected[:] = [account for account in selected if account.provider != "grok-bot"]
-    checks[:] = [check for check in checks if check.provider != "grok-bot"]
-    note = (
-        f"Grok Bot standalone row hidden (reported by {', '.join(dropped_sources)}): "
-        "the same Cursor Grok Bot allowance this grok-bot pool measures."
-    )
-    for account in cursor_winners:
-        if note not in account.notes:
-            account.notes = [*account.notes, note]
+
+    dropped_cursor_ids: set[int] = set()
+    dropped_sources_by_grok: dict[int, set[str]] = defaultdict(set)
+    folded_window_sources_by_grok: dict[int, set[str]] = defaultdict(set)
+
+    for cursor in selected:
+        if cursor.provider != "cursor" or not _has_live_data(cursor):
+            continue
+        c_email = (cursor.account or "").strip().casefold()
+        matches = [
+            grok
+            for grok in grok_winners
+            if not c_email or not (grok.account or "").strip() or (grok.account or "").strip().casefold() == c_email
+        ]
+        if not matches:
+            continue
+
+        grok_bot_windows = [
+            window
+            for window in cursor.windows
+            if pool_family_id("cursor", window.label, window.window_id) == "grok_bot"
+        ]
+        other_windows = [
+            window
+            for window in cursor.windows
+            if pool_family_id("cursor", window.label, window.window_id) != "grok_bot"
+        ]
+        if grok_bot_windows:
+            for grok in matches:
+                if not grok.windows:
+                    donated = copy.deepcopy(grok_bot_windows[0])
+                    donated.label = "Grok weekly quota"
+                    donated.window_id = "primary"
+                    grok.windows = [donated]
+                    grok.billing_kind = BillingKind.SUBSCRIPTION_WINDOW
+
+        remaining_core = [
+            window
+            for window in other_windows
+            if pool_family_id("cursor", window.label, window.window_id) != "on_demand"
+        ]
+        same_email = bool(c_email) and any((grok.account or "").strip().casefold() == c_email for grok in matches)
+        unified_signal = (
+            any(_grok_has_cursor_product(grok) for grok in matches)
+            or _cursor_is_unified_plan(cursor)
+            or any(_cursor_matches_grok_weekly_reset(cursor, grok) for grok in matches)
+        )
+        fold_entire = (not remaining_core) or unified_signal or same_email
+        if fold_entire:
+            dropped_cursor_ids.add(id(cursor))
+            for grok in matches:
+                dropped_sources_by_grok[id(grok)].add(cursor.source)
+                if unified_signal and cursor.account and not grok.account:
+                    grok.account = cursor.account
+        elif grok_bot_windows:
+            cursor.windows = other_windows
+            for grok in matches:
+                folded_window_sources_by_grok[id(grok)].add(cursor.source)
+
+    for grok in grok_winners:
+        dropped_sources = sorted(dropped_sources_by_grok.get(id(grok), ()))
+        if dropped_sources:
+            note = (
+                f"Legacy cursor row consolidated onto unified Grok weekly pool "
+                f"(reported by {', '.join(dropped_sources)}): The X Subscription shares one weekly pool "
+                "across Grok Bot, Grok Build, legacy Cursor, Bugbot, and Grok Chat."
+            )
+            if note not in grok.notes:
+                grok.notes = [*grok.notes, note]
+        folded_sources = sorted(folded_window_sources_by_grok.get(id(grok), ()))
+        if folded_sources:
+            note = (
+                f"Cursor grok-bot window folded into unified Grok weekly pool "
+                f"(reported by {', '.join(folded_sources)}): The X Subscription shares one weekly pool "
+                "across Grok Bot, Grok Build, legacy Cursor, Bugbot, and Grok Chat."
+            )
+            if note not in grok.notes:
+                grok.notes = [*grok.notes, note]
+
+    if dropped_cursor_ids:
+        selected[:] = [account for account in selected if id(account) not in dropped_cursor_ids]
+        if not any(account.provider == "cursor" for account in selected):
+            checks[:] = [check for check in checks if check.provider != "cursor"]
 
 
 def _rows_from_primary(

@@ -1,5 +1,5 @@
 import time
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 
 from aiuse.collectors.runner import (
     _consolidate_accounts,
@@ -7,7 +7,7 @@ from aiuse.collectors.runner import (
     _select_and_cross_check,
     run_collectors,
 )
-from aiuse.models import AccountUsage, BillingKind, QuotaWindow
+from aiuse.models import AccountUsage, BillingKind, QuotaWindow, UsageCredits
 
 
 def _account(source: str, provider: str, *, error: str | None = None) -> AccountUsage:
@@ -85,7 +85,7 @@ def _cursor_with_grok_bot_pool() -> AccountUsage:
     )
 
 
-def test_standalone_grok_bot_row_hidden_when_cursor_pool_exists():
+def test_standalone_grok_bot_row_consolidates_with_cursor_pool_without_grok():
     cursor = _cursor_with_grok_bot_pool()
     standalone = AccountUsage(
         source="tokscale",
@@ -93,22 +93,251 @@ def test_standalone_grok_bot_row_hidden_when_cursor_pool_exists():
         billing_kind=BillingKind.SUBSCRIPTION_WINDOW,
         windows=[QuotaWindow(label="Grok Bot Weekly", used_percent=36.92, remaining_percent=63.08)],
     )
-    accounts, checks = _select_and_cross_check([cursor, standalone], cswap_authoritative=True)
-    assert [account.provider for account in accounts] == ["cursor"]
-    assert all(check.provider != "grok-bot" for check in checks)
-    assert any("standalone row hidden" in note for note in accounts[0].notes)
+    accounts, _checks = _select_and_cross_check([cursor, standalone], cswap_authoritative=True)
+    by_provider = {account.provider: account for account in accounts}
+    assert set(by_provider) == {"cursor", "grok"}
+    assert [w.label for w in by_provider["cursor"].windows] == ["total"]
+    assert any("grok-bot window folded" in note for note in by_provider["grok"].notes)
 
-
-def test_standalone_grok_bot_row_survives_without_cursor_pool():
-    standalone = AccountUsage(
+    cursor_only_grok_bot = AccountUsage(
+        source="codexbar",
+        provider="cursor",
+        billing_kind=BillingKind.SUBSCRIPTION_WINDOW,
+        windows=[
+            QuotaWindow(
+                label="grok-bot",
+                used_percent=36.98,
+                remaining_percent=63.02,
+                window_minutes=10080,
+                window_id="cursor-grok-bot",
+            ),
+            QuotaWindow(label="on-demand", used_percent=10.0, window_minutes=43200, window_id="on-demand"),
+        ],
+    )
+    standalone2 = AccountUsage(
         source="tokscale",
         provider="grok-bot",
         billing_kind=BillingKind.SUBSCRIPTION_WINDOW,
         windows=[QuotaWindow(label="Grok Bot Weekly", used_percent=36.92, remaining_percent=63.08)],
     )
-    cursor_without_pool = _account("codexbar", "cursor")
-    accounts, _checks = _select_and_cross_check([cursor_without_pool, standalone], cswap_authoritative=True)
-    assert sorted(account.provider for account in accounts) == ["cursor", "grok-bot"]
+    accounts2, checks2 = _select_and_cross_check([cursor_only_grok_bot, standalone2], cswap_authoritative=True)
+    assert [account.provider for account in accounts2] == ["grok"]
+    assert all(check.provider != "cursor" for check in checks2)
+    assert any("Legacy cursor row consolidated" in note for note in accounts2[0].notes)
+
+
+def test_codexbar_grok_and_tokscale_grok_bot_collapse_to_single_grok_row():
+    grok = AccountUsage(
+        source="codexbar",
+        provider="grok",
+        account="user@example.com",
+        billing_kind=BillingKind.SUBSCRIPTION_WINDOW,
+        windows=[
+            QuotaWindow(label="Grok usage limit", used_percent=100.0, remaining_percent=0.0, window_minutes=10080)
+        ],
+    )
+    tokscale_bot = AccountUsage(
+        source="tokscale",
+        provider="grok-bot",
+        account="user@example.com",
+        billing_kind=BillingKind.SUBSCRIPTION_WINDOW,
+        windows=[QuotaWindow(label="Grok Bot Weekly", used_percent=54.0, remaining_percent=46.0)],
+    )
+    accounts, _checks = _select_and_cross_check([grok, tokscale_bot], cswap_authoritative=True)
+    assert [(a.source, a.provider) for a in accounts] == [("codexbar", "grok")]
+
+
+def test_tokscale_grok_build_and_grok_bot_dedupe_to_single_grok_row():
+    grok_build = AccountUsage(
+        source="tokscale",
+        provider="grok-build",
+        billing_kind=BillingKind.SUBSCRIPTION_WINDOW,
+        windows=[QuotaWindow(label="Grok weekly quota", used_percent=5.0, remaining_percent=95.0)],
+    )
+    grok_bot = AccountUsage(
+        source="tokscale",
+        provider="grok-bot",
+        billing_kind=BillingKind.SUBSCRIPTION_WINDOW,
+        windows=[QuotaWindow(label="Grok weekly quota", used_percent=54.0, remaining_percent=46.0)],
+        notes=["from grok-bot"],
+    )
+    accounts, _checks = _select_and_cross_check([grok_bot, grok_build], cswap_authoritative=True)
+    assert len(accounts) == 1
+    assert (accounts[0].source, accounts[0].provider) == ("tokscale", "grok")
+    assert accounts[0].windows[0].used_percent == 5.0
+    assert "from grok-bot" in accounts[0].notes
+
+
+def test_same_email_grok_and_cursor_consolidate_keeping_credits():
+    grok = AccountUsage(
+        source="codexbar",
+        provider="grok",
+        account="user@example.com",
+        billing_kind=BillingKind.SUBSCRIPTION_WINDOW,
+        usage_credits=UsageCredits(remaining=11.46, currency="USD"),
+        windows=[QuotaWindow(label="Grok usage limit", used_percent=100.0, window_minutes=10080)],
+    )
+    cursor = AccountUsage(
+        source="codexbar",
+        provider="cursor",
+        account="user@example.com",
+        billing_kind=BillingKind.SUBSCRIPTION_WINDOW,
+        windows=[
+            QuotaWindow(label="total", used_percent=50.0, window_minutes=43200, window_id="primary"),
+            QuotaWindow(label="auto", used_percent=37.0, window_minutes=43200, window_id="secondary"),
+            QuotaWindow(label="grok-bot", used_percent=54.0, window_minutes=10080, window_id="cursor-grok-bot"),
+        ],
+    )
+    accounts, checks = _select_and_cross_check([grok, cursor], cswap_authoritative=True)
+    assert [a.provider for a in accounts] == ["grok"]
+    assert accounts[0].usage_credits is not None
+    assert accounts[0].usage_credits.remaining == 11.46
+    assert all(check.provider != "cursor" for check in checks)
+    assert any("Legacy cursor row consolidated" in note for note in accounts[0].notes)
+
+
+def test_grok_product_usage_cursor_consolidates_anonymous_cursor_row():
+    grok = AccountUsage(
+        source="codexbar",
+        provider="grok",
+        billing_kind=BillingKind.SUBSCRIPTION_WINDOW,
+        windows=[QuotaWindow(label="Grok usage limit", used_percent=100.0, window_minutes=10080)],
+        raw={
+            "productUsage": [{"product": "GrokBuild", "usagePercent": 5.0}, {"product": "Cursor", "usagePercent": 37.0}]
+        },
+    )
+    cursor = AccountUsage(
+        source="codexbar",
+        provider="cursor",
+        account="user@example.com",
+        billing_kind=BillingKind.SUBSCRIPTION_WINDOW,
+        windows=[QuotaWindow(label="auto", used_percent=37.0, window_minutes=43200, window_id="secondary")],
+    )
+    accounts, _checks = _select_and_cross_check([grok, cursor], cswap_authoritative=True)
+    assert [a.provider for a in accounts] == ["grok"]
+    assert accounts[0].account == "user@example.com"
+
+
+def test_cursor_unified_plan_and_matching_weekly_reset_consolidate():
+    reset = datetime(2026, 12, 28, 20, 39, 13, tzinfo=timezone.utc)
+    grok = AccountUsage(
+        source="codexbar",
+        provider="grok",
+        billing_kind=BillingKind.SUBSCRIPTION_WINDOW,
+        windows=[QuotaWindow(label="Grok usage limit", used_percent=100.0, resets_at=reset, window_minutes=10080)],
+    )
+    unified_cursor = AccountUsage(
+        source="codexbar",
+        provider="cursor",
+        plan="Cursor unified_ultra",
+        billing_kind=BillingKind.SUBSCRIPTION_WINDOW,
+        windows=[QuotaWindow(label="auto", used_percent=37.0, window_minutes=43200, window_id="secondary")],
+    )
+    accounts, _checks = _select_and_cross_check([grok, unified_cursor], cswap_authoritative=True)
+    assert [a.provider for a in accounts] == ["grok"]
+
+    grok2 = AccountUsage(
+        source="codexbar",
+        provider="grok",
+        billing_kind=BillingKind.SUBSCRIPTION_WINDOW,
+        windows=[QuotaWindow(label="Grok usage limit", used_percent=100.0, resets_at=reset, window_minutes=10080)],
+    )
+    reset_cursor = AccountUsage(
+        source="codexbar",
+        provider="cursor",
+        billing_kind=BillingKind.SUBSCRIPTION_WINDOW,
+        windows=[
+            QuotaWindow(
+                label="auto",
+                used_percent=37.0,
+                resets_at=reset + timedelta(seconds=60),
+                window_minutes=10080,
+                window_id="secondary",
+            )
+        ],
+    )
+    accounts2, _checks2 = _select_and_cross_check([grok2, reset_cursor], cswap_authoritative=True)
+    assert [a.provider for a in accounts2] == ["grok"]
+
+
+def test_distinct_email_grok_and_cursor_stay_separate_seats():
+    grok = AccountUsage(
+        source="codexbar",
+        provider="grok",
+        account="alice@example.com",
+        billing_kind=BillingKind.SUBSCRIPTION_WINDOW,
+        windows=[QuotaWindow(label="Grok usage limit", used_percent=20.0, window_minutes=10080)],
+    )
+    cursor = AccountUsage(
+        source="codexbar",
+        provider="cursor",
+        account="bob@corp.com",
+        billing_kind=BillingKind.SUBSCRIPTION_WINDOW,
+        windows=[QuotaWindow(label="auto", used_percent=37.0, window_minutes=43200, window_id="secondary")],
+    )
+    accounts, _checks = _select_and_cross_check([grok, cursor], cswap_authoritative=True)
+    assert sorted((a.provider, a.account) for a in accounts) == [
+        ("cursor", "bob@corp.com"),
+        ("grok", "alice@example.com"),
+    ]
+
+
+def test_wallet_only_grok_billing_receives_cursor_grok_bot_weekly_window():
+    reset = datetime(2026, 12, 28, 20, 39, 13, tzinfo=timezone.utc)
+    wallet = AccountUsage(
+        source="grok_billing",
+        provider="grok",
+        usage_credits=UsageCredits(remaining=16.57, currency="USD"),
+    )
+    cursor = AccountUsage(
+        source="codexbar",
+        provider="cursor",
+        billing_kind=BillingKind.SUBSCRIPTION_WINDOW,
+        windows=[
+            QuotaWindow(
+                label="grok-bot",
+                used_percent=54.0,
+                remaining_percent=46.0,
+                resets_at=reset,
+                window_minutes=10080,
+                window_id="cursor-grok-bot",
+            )
+        ],
+    )
+    accounts, _checks = _select_and_cross_check([wallet, cursor], cswap_authoritative=True)
+    assert [a.provider for a in accounts] == ["grok"]
+    assert accounts[0].usage_credits is not None
+    assert accounts[0].usage_credits.remaining == 16.57
+    assert accounts[0].billing_kind == BillingKind.SUBSCRIPTION_WINDOW
+    assert len(accounts[0].windows) == 1
+    assert accounts[0].windows[0].label == "Grok weekly quota"
+    assert accounts[0].windows[0].window_id == "primary"
+    assert accounts[0].windows[0].used_percent == 54.0
+
+
+def test_anonymous_legacy_cursor_strips_grok_bot_and_keeps_monthly_auto():
+    grok = AccountUsage(
+        source="codexbar",
+        provider="grok",
+        account="user@example.com",
+        billing_kind=BillingKind.SUBSCRIPTION_WINDOW,
+        windows=[QuotaWindow(label="Grok usage limit", used_percent=20.0, window_minutes=10080)],
+    )
+    cursor = AccountUsage(
+        source="codexbar",
+        provider="cursor",
+        account=None,
+        billing_kind=BillingKind.SUBSCRIPTION_WINDOW,
+        windows=[
+            QuotaWindow(label="auto", used_percent=40.0, window_minutes=43200, window_id="secondary"),
+            QuotaWindow(label="grok-bot", used_percent=54.0, window_minutes=10080, window_id="cursor-grok-bot"),
+        ],
+    )
+    accounts, _checks = _select_and_cross_check([grok, cursor], cswap_authoritative=True)
+    by_provider = {a.provider: a for a in accounts}
+    assert set(by_provider) == {"grok", "cursor"}
+    assert [w.label for w in by_provider["cursor"].windows] == ["auto"]
+    assert any("grok-bot window folded" in note for note in by_provider["grok"].notes)
 
 
 def test_gemini_weekly_does_not_match_claude_gpt_weekly():

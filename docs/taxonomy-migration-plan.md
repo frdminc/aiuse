@@ -38,7 +38,7 @@ External industry context (e.g., Anthropic 1M standard pricing on Claude 4.6+, C
   - `anthropic:subscription`, `anthropic:claude_api` (replacing `omp`)
   - `openai:codex`, `openai:openai_api` (replacing `pi`)
   - `google:gemini`, `google:gemini_argon`, `google:claude_gpt`
-  - `cursor:auto`, `cursor:third_party`, `cursor:grok_bot`, `cursor:total`
+  - `cursor:auto`, `cursor:third_party`, `cursor:total` (`cursor/grok_bot` and `grok` / `grok-bot` / `bugbot` share `grok:default`)
   - `opencode:go`, `opencode:zen`
   - `clinepass:default`, `zai:default`, `deepseek:default`, `aws:bedrock`, `sipb:default`
 - **`transports`** (`list[str]`): clients/harnesses that can spend that pool (e.g. `["claude"]`, `["pi"]`, `["codex"]`, `["cursor-agent", "pi"]`, `["paseo"]`). Replaces the 1:1 `PROVIDER_CLI_BINARIES` assumption.

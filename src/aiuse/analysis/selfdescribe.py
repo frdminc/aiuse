@@ -108,8 +108,9 @@ SEMANTICS: dict[str, Any] = {
         "antigravity/claude_gpt": "google:claude_gpt",
         "cursor/auto": "cursor:auto",
         "cursor/third_party": "cursor:third_party",
-        "cursor/grok_bot": "cursor:grok_bot",
+        "cursor/grok_bot": "grok:default",
         "cursor/total": "cursor:total",
+        "grok": "grok:default",
         "opencode-go": "opencode:go",
         "opencode-zen": "opencode:zen",
         "clinepass": "clinepass:default",
@@ -147,7 +148,7 @@ SEMANTICS: dict[str, Any] = {
     "stale": "age_seconds > the pool's fresh limit (per-provider, see fresh); the reading is old enough to hide a fresh exhaustion — re-collect before trusting an ok state",
     "stale_reason": "present on a stale pool/account: why the reading is old — its age against the pool's fresh limit, plus the collector's own note when a throttled (query_min_interval) or backed-off query reused an earlier payload; dispatchers quote it when they refuse a stale pool",
     "refresh_blocked_by_gate": "present on a stale pool/account of a gated provider (antigravity: one live query per 15 minutes, query_min_interval): true while the next live query is not yet allowed, so --live would only return the same reused reading; false once a re-collect can refresh it. refreshable_at is when the gate opens (read from the throttle state: the last query's time plus the interval in force, stretched after repeated empty answers, and pushed back by a timeout backoff; the reading's own time plus the interval only when there is no state) and gate_remaining_seconds counts down to it (0 once open). A stale entry with refresh_blocked_by_gate true is waiting on the gate, not abandoned: retry at refreshable_at instead of looping on --live. Absent for providers with no query gate",
-    "sibling_pools": "on every Cursor routing entry: the account's other pools, whatever their state {pool_family (total | auto | third_party | on_demand | grok_bot), kind, label, state, usable_now, reason (only when usable_now is false), headroom_percent, available_at}. --available lists only usable pools, so with the monthly auto / third_party pools exhausted the shortlist kept cursor/grok_bot at ~80% headroom while cursor-agent's own models were plan-rejected; this field is where the exhausted pools show. The grok_bot entry is the Grok Bot weekly allowance, not cursor-agent headroom: its cli_binary is null and its models_hint names the monthly pools that are out. A spent total ceiling makes the auto and third_party entries usable_now false too (reason monthly total exhausted, available_at the ceiling's reset, the later of the two when the entry's own window is out too). Omitted when the account reports a single pool",
+    "sibling_pools": "on every Cursor routing entry: the account's other pools, whatever their state {pool_family (total | auto | third_party | on_demand | grok_bot), kind, label, state, usable_now, reason (only when usable_now is false), headroom_percent, available_at}. --available lists only usable pools, so with the monthly auto / third_party pools exhausted the shortlist kept cursor/grok_bot at ~80% headroom while cursor-agent's own models were plan-rejected; this field is where the exhausted pools show. The grok_bot entry is the Grok Bot weekly allowance drawing the unified Grok / X Subscription weekly pool (grok:default), not cursor-agent monthly headroom: its cli_binary is null and its models_hint names the monthly pools that are out. A spent total ceiling makes the auto and third_party entries usable_now false too (reason monthly total exhausted, available_at the ceiling's reset, the later of the two when the entry's own window is out too). Omitted when the account reports a single pool",
     "stale_pools": "--available and serve /v1/snapshot envelopes: usable_now entries whose own reading is past their pool's fresh limit; the envelope's top-level fresh is true only when this list is empty and the snapshot itself is fresh. Do not route on a stale usable entry without re-collecting (--live): a burst drain or a reused query can have emptied it between reads",
     "summary_lines": "one human line per pool; always shows used AND left, never a bare percentage",
     "agent_notes": "exhaustion overrides reported by agents (source: agent-reported); expire at their reset time, after which a live collector reading wins; also auto-persisted from recent acp-run logs that show Individual quota / QUOTA_EXHAUSTED with a multi-day reset",
@@ -197,9 +198,24 @@ SEMANTICS: dict[str, Any] = {
 
 _GEMINI_SHARED_HINT = "agy models — gemini-* models draw this pool"
 
+_GROK_UNIFIED_HINT = (
+    "Unified Grok / X Subscription weekly pool (shared across Grok Bot, Grok Build, "
+    "legacy Cursor, Bugbot, and Grok Chat; overflow draws shared prepaid Additional Usage credits)"
+)
+_CURSOR_GROK_BOT_HINT = (
+    "Grok Bot weekly allowance — draws the unified Grok / X Subscription weekly pool "
+    "(shared across Grok Bot, Grok Build, legacy Cursor, Bugbot, and Grok Chat; "
+    "overflow draws shared prepaid Additional Usage credits)"
+)
+
 # (substring, family, models_hint) matched against the lowercased window label,
 # first hit wins. Claude families are routing views of one shared pool.
 _FAMILY_RULES: dict[str, list[tuple[str, str, str]]] = {
+    "grok": [
+        ("weekly", "default", _GROK_UNIFIED_HINT),
+        ("usage limit", "default", _GROK_UNIFIED_HINT),
+        ("plan", "default", _GROK_UNIFIED_HINT),
+    ],
     "antigravity": [
         ("claude/gpt", "claude_gpt", "agy models — claude-* / gpt-* models draw this pool"),
         ("gemini", "gemini", _GEMINI_SHARED_HINT),
@@ -219,12 +235,12 @@ _FAMILY_RULES: dict[str, list[tuple[str, str, str]]] = {
         (
             "grok-bot",
             "grok_bot",
-            "Cursor Grok Bot weekly allowance (counted on your Cursor account; not shared with Grok app/CLI/grok.com usage; size may come from a linked SuperGrok plan)",
+            _CURSOR_GROK_BOT_HINT,
         ),
         (
             "grok bot",
             "grok_bot",
-            "Cursor Grok Bot weekly allowance (counted on your Cursor account; not shared with Grok app/CLI/grok.com usage; size may come from a linked SuperGrok plan)",
+            _CURSOR_GROK_BOT_HINT,
         ),
         ("auto", "auto", "Cursor Auto/Composer models (breakdown of total)"),
         ("total", "total", "Cursor total monthly usage (ceiling)"),
@@ -442,10 +458,7 @@ def enrich_window(window: dict[str, Any], *, provider: str) -> dict[str, Any]:
         window["pool_family"] = family
     if provider == "cursor":
         if wid == "cursor-grok-bot" or family == "grok_bot":
-            window["models_hint"] = (
-                "Cursor Grok Bot weekly allowance (counted on your Cursor account; "
-                "not shared with Grok app/CLI/grok.com usage; size may come from a linked SuperGrok plan)"
-            )
+            window["models_hint"] = _CURSOR_GROK_BOT_HINT
         elif family in ("auto", "third_party"):
             window["quota_scope"] = "model_sublimit"
             window["shared_pool_family"] = "total"
@@ -501,9 +514,20 @@ def _depleted_window_reset(window: Mapping[str, Any]) -> datetime | None:
 def _apply_note_to_window(window: dict[str, Any], note: Mapping[str, Any]) -> bool:
     blocked = _is_blocked_note(note)
     target_state = "blocked" if blocked else "exhausted"
-    if window.get("state") == target_state:
+    if window.get("state") == "blocked" and not blocked:
         return False
-    if window.get("state") == "exhausted" and not blocked:
+    note_reset = parse_dt(note.get("resets_at"))
+    own_reset = parse_dt(window.get("resets_at"))
+    existing_reported = window.get("agent_reported")
+    existing_reported_reset = (
+        parse_dt(existing_reported.get("resets_at")) if isinstance(existing_reported, Mapping) else None
+    )
+    current_resets = [dt for dt in (own_reset, existing_reported_reset) if dt is not None]
+    current_reset = max(current_resets) if current_resets else None
+    extends_reset = note_reset is not None and current_reset is not None and note_reset > current_reset
+    if window.get("state") == target_state and not extends_reset:
+        return False
+    if window.get("state") == "exhausted" and not blocked and not extends_reset:
         return False
     window["state"] = target_state
     window["state_source"] = "agent-reported"
@@ -1848,7 +1872,11 @@ def pool_entries(
                             else "pool"
                         )
                     ),
-                    "transports": list(account.get("transports") or provider_transports(provider)),
+                    "transports": (
+                        provider_transports("grok")
+                        if (provider == "cursor" and family == "grok_bot")
+                        else list(account.get("transports") or provider_transports(provider))
+                    ),
                     "cli_binary": account.get("cli_binary"),
                     "usable_now": usable,
                     "binding_window": "monthly budget"
@@ -1943,7 +1971,8 @@ _CURSOR_POOL_KIND = {
 }
 
 _CURSOR_GROK_BOT_NOTE = (
-    "Not drawn by cursor-agent's own models: they spend the monthly auto / third-party pools (see sibling_pools)"
+    "Draws the unified Grok / X Subscription weekly pool (grok:default), not cursor-agent's legacy monthly "
+    "auto / third-party pools (see sibling_pools)"
 )
 
 
@@ -2002,14 +2031,15 @@ def _attach_sibling_pools(account: Mapping[str, Any], entries: list[dict[str, An
     """Name a Cursor account's other pools on each of its routing entries.
 
     ``--available`` lists only usable pools, and Cursor reports several that
-    differ in what spends them: the monthly Auto and third-party pools are what
-    ``cursor-agent`` models draw, the Grok Bot weekly allowance is a separate
-    meter. With the monthly pools exhausted the shortlist kept ``cursor`` /
-    ``grok_bot`` at ~80% headroom, so a plan-rejected Cursor model still read as
-    usable (2026-11-13). Every Cursor entry now carries ``sibling_pools`` (the
-    account's other pools in any state, with their own reset) and the
-    Grok Bot entry drops ``cli_binary``: ``cursor-agent`` does not spend it.
-    Only the five known Cursor families are named, so no upstream text is echoed.
+    differ in what spends them: the legacy monthly Auto and third-party pools
+    are what ``cursor-agent`` models draw, while ``grok_bot`` draws the unified
+    Grok / X Subscription weekly pool (``grok:default``). With the monthly pools
+    exhausted the shortlist kept ``cursor`` / ``grok_bot`` at ~80% headroom, so
+    a plan-rejected Cursor model still read as usable (2026-11-13). Every Cursor
+    entry now carries ``sibling_pools`` (the account's other pools in any state,
+    with their own reset) and the Grok Bot entry drops ``cli_binary``:
+    ``cursor-agent`` does not spend it. Only the five known Cursor families are
+    named, so no upstream text is echoed.
     """
     by_family: dict[str, list[dict[str, Any]]] = {}
     for window in account.get("windows") or []:

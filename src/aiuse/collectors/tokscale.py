@@ -190,7 +190,7 @@ def _metric_label(provider: str, label: str) -> str:
             "7-day": "GitHub Copilot weekly quota",
             "session": "GitHub Copilot session quota",
         }.get(key, f"GitHub Copilot {label}")
-    if provider == "grok-build" and key == "weekly":
+    if provider in ("grok-build", "grok-bot") and key == "weekly":
         return "Grok weekly quota"
     return f"{provider.replace('-', ' ').title()} {label}"
 

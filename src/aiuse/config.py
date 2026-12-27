@@ -215,9 +215,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "cursor": {
             "name": "Cursor Pro / Ultra",
             "notes": (
-                "Pro $20, Pro+ $60, Ultra $200 (50x included pool; third-party models billed at API "
-                "list price from prepaid/on-demand credits; no free cursor-api). "
-                "Pools: total (monthly umbrella), auto, third-party, on-demand, grok-bot (weekly)."
+                "Pro $20, Pro+ $60, Ultra $200. Transitioned onto the unified Grok / "
+                "The X Subscription weekly pool (grok:default); legacy monthly pools: "
+                "total (umbrella), auto, third-party, on-demand."
             ),
             "monthly_price": 20,
         },
@@ -228,7 +228,11 @@ DEFAULT_CONFIG: dict[str, Any] = {
         },
         "grok": {
             "name": "SuperGrok",
-            "notes": "SuperGrok ($30/mo). Credits / rate windows reset on a short cycle.",
+            "notes": (
+                "SuperGrok / The X Subscription unified weekly pool (shared across "
+                "Grok Build, Grok Bot, legacy Cursor, Bugbot, and Grok Chat) plus "
+                "shared prepaid Additional Usage credits."
+            ),
             "monthly_price": 30,
         },
         "gemini": {
@@ -936,6 +940,8 @@ _DEAD_PLAN_KEYS: dict[str, str] = {
     "github-copilot": "copilot",
     "supergrok": "grok",
     "grok-build": "grok",
+    "grok-bot": "grok",
+    "grok_bot": "grok",
 }
 
 

@@ -16,12 +16,14 @@ Extra Usage Credits are invisible to it. The native `grok_billing` collector
 supplements grok rows with that wallet instead of forking a second provider
 identity.
 
-**Unified SuperGrok Heavy weekly pool (verified 2026-12-26):** Live checks
-confirmed that SuperGrok Heavy shares a single unified 100% weekly pool (and
-shared Extra Usage Credits wallet) across GrokBot, Cursor, GrokBuild, Bugbot,
-and GrokChat with identical weekly reset times. Subscribers on SuperGrok Heavy
-should track native `grok` (and disable duplicate `cursor` rows if retiring
-Cursor CLI / `pi-cursor-provider`).
+**Unified Grok / The X Subscription weekly pool (updated 2026-12-27):** Under
+**The X Subscription**, Grok Bot no longer has a separate pool: Grok Bot,
+Grok Build, legacy Cursor, Bugbot, and Grok Chat all draw from **one unified
+weekly pool per paid seat** (`grok:default`), and overflow draws from the
+shared prepaid Additional Usage credits wallet (identical weekly reset times).
+Canonical provider `grok-bot` / `grok_bot` aliases onto `grok`, and matching
+legacy `cursor` rows consolidate onto the live `grok` weekly pool during
+collection.
 
 ## Source: the local `grok` CLI's billing endpoint
 
@@ -47,10 +49,16 @@ from the other sources, as before.
 
 - Emitted as `usage_credits.remaining` on canonical provider `grok`, source
   `grok_billing`.
-- The runner folds it into any other live grok row (CodexBar / OpenUsage /
-  tokscale) and drops the standalone row. When **no** other collector reports
-  grok, the standalone row is kept so a known prepaid wallet is not hidden
-  behind a disabled source.
+- The runner folds it into any other live canonical `grok` row (`grok`,
+  `grok-build`, `grok-bot` from CodexBar / OpenUsage / tokscale), including
+  `raw["productUsage"]` metadata, and drops the standalone row. When **no**
+  other collector reports grok, the standalone row is kept so a known prepaid
+  wallet is not hidden behind a disabled source.
+- Matching `cursor` rows (same account email, `productUsage` listing `Cursor`,
+  unified plan label, matching weekly reset clock, or `grok-bot` / `on-demand`
+  only) consolidate onto the live `grok` winner so `grok`, `grok-bot`, and
+  legacy `cursor` are never modeled as separate independent pools. Distinct
+  account emails stay separate seats.
 - The ladder and matrix append `· $X.XX extra credits` (or `extra credits
 empty` at zero) to the grok line. The wallet is inventory, not a clock: in
   the matrix it renders as a trailing note and never suppresses the reset

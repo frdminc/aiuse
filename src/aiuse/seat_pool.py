@@ -43,6 +43,10 @@ _HARNESS_PROVIDER: dict[str, str] = {
     "claude": "claude",
     "codex": "codex",
     "grok": "grok",
+    "grok-bot": "grok",
+    "grok_bot": "grok",
+    "grok-build": "grok",
+    "bugbot": "grok",
     "copilot": "copilot",
     "cursor": "cursor",
     "cursor-agent": "cursor",
@@ -71,6 +75,10 @@ _SEGMENT_ALIASES: dict[str, str] = {
     "cline-pass": "clinepass",
     "anthropic": "omp",
     "xai-oauth": "grok",
+    "grok-bot": "grok",
+    "grok_bot": "grok",
+    "grok-build": "grok",
+    "bugbot": "grok",
     "google": "antigravity",
 }
 
@@ -182,8 +190,11 @@ def _resolve_cursor_family(rest: list[str], *, from_multi_harness: bool) -> tupl
 def _gating_pool_ids(provider: str, family: str | None, pool_id: str, rest: list[str]) -> list[str]:
     """Return ``pool_id`` plus any hard-coupled ceiling or rate-gate pools."""
     gating = [pool_id]
-    if provider == "cursor" and family in ("auto", "third_party"):
-        gating.append("cursor:total")
+    if provider == "cursor":
+        if family in ("auto", "third_party"):
+            gating.extend(["cursor:total", "grok:default"])
+        elif family == "total":
+            gating.append("grok:default")
     elif provider == "omp" and family in ("claude", "anthropic_api"):
         gating.append("anthropic:subscription")
     elif provider == "claude" and any("fable" in seg.casefold() for seg in rest):

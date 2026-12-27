@@ -21,18 +21,22 @@ is a finding, never silence.
 
 `harness[/provider-or-account[/...]]`, the shape agent harnesses already print.
 
-- **Harness fixes the provider** (`claude`, `codex`, `grok`, `copilot`,
-  `devin`, `muse`, `zcode`, `codewhale`, `qwen`, `cline`): the rest is a model
-  id and cannot change the pool. `claude/claude-opus-5-5` is
-  `anthropic:subscription` whatever the model, because Claude model caps are
+- **Harness fixes the provider** (`claude`, `codex`, `grok`, `grok-bot`,
+  `grok_bot`, `grok-build`, `bugbot`, `copilot`, `devin`, `muse`, `zcode`,
+  `codewhale`, `qwen`, `cline`): the rest is a model id and cannot change the
+  pool. `grok-bot`, `grok-build`, and `bugbot` all resolve to `grok:default`
+  (the unified Grok / The X Subscription weekly pool). `claude/claude-opus-5-5`
+  is `anthropic:subscription` whatever the model, because Claude model caps are
   sublimits of one shared pool (`gating_pool_ids` also records
   `anthropic:fable` for Fable models).
 - **Cursor** (`cursor`, `cursor-agent`) maps sub-pools explicitly: `auto` /
   `default` / `composer*` is `cursor:auto`, `grok-bot` / `grok_bot` is
-  `cursor:grok_bot`, any other model is `cursor:third_party`, and bare `cursor`
-  is the conservative umbrella `cursor:total`. Both `cursor:auto` and
-  `cursor:third_party` include `cursor:total` in `gating_pool_ids` because the
-  monthly ceiling stops both.
+  `grok:default` (unified Grok / The X Subscription weekly pool), any other
+  model is `cursor:third_party`, and bare `cursor` is the conservative umbrella
+  `cursor:total`. `cursor:auto` and `cursor:third_party` include both
+  `cursor:total` and `grok:default` in `gating_pool_ids`, and `cursor:total`
+  includes `grok:default`, because The X Subscription shares one weekly pool
+  across Grok Bot, Grok Build, legacy Cursor, Bugbot, and Grok Chat.
 - **omp** (`omp`, `claude-api`, `claudeplatform`, `anthropic-api`): `omp`,
   `omp/claude-*`, and `omp/anthropic/...` resolve to `anthropic:claude_api`,
   `omp/anthropic-api` to `anthropic:anthropic_api`, and `omp/openai/...` to
@@ -75,8 +79,10 @@ the two collide, or when either is missing from `[seats]` or does not resolve.
   runs, and it says nothing about headroom (use `--available`).
 - `--distinct` compares each route's `gating_pool_ids` (nominal pool plus
   conservative hard-coupled ceilings and rate gates): `cursor:auto` and
-  `cursor:third_party` collide on `cursor:total`, and `omp` Anthropic routes
-  collide with `claude` on `anthropic:subscription` (`rate_gated_by` in
+  `cursor:third_party` collide on `cursor:total` (and `grok:default`), all
+  `cursor` / `grok-bot` / `bugbot` routes collide with `grok` on
+  `grok:default`, and `omp` Anthropic routes collide with `claude` on
+  `anthropic:subscription` (`rate_gated_by` in
   [`json-contract.md`](json-contract.md)), while `omp/openai/...` does not.
   Separate sub-accounts on one provider (`clinepass-work` vs
   `clinepass-personal`) still share one nominal `pool_id` (`clinepass:default`).

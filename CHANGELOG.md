@@ -21,6 +21,24 @@ Releases before 3.9.0 are in the
   `["cursor-agent"]`) following `pi-cursor-provider` retirement.
 - Documented the unified SuperGrok Heavy weekly pool shared across GrokBot,
   Cursor, GrokBuild, Bugbot, and GrokChat (verified 2026-12-26).
+- Consolidated `grok`, `grok-bot` / `grok_bot`, `bugbot`, and matching legacy
+  `cursor` rows onto the single unified Grok / The X Subscription weekly pool
+  (`grok:default`, vendor `grok`) plus shared prepaid Additional Usage credits:
+  `grok-bot` / `grok_bot` alias to `grok` (with same-source deduplication),
+  `grok_billing` folds `productUsage` metadata alongside `usage_credits` onto
+  canonical `grok` rows, matching `cursor` rows fold onto live `grok` rows
+  (preserving distinct account emails and standalone legacy Cursor snapshots),
+  `SEMANTICS["pool_id_map"]` maps `grok` and `cursor/grok_bot` to
+  `grok:default`, `selfdescribe.py` replaces the outdated "not shared with Grok"
+  hints, and `aiuse pool-of --distinct` gates `grok`, `grok-bot`, `grok-build`,
+  `bugbot`, and `cursor` routes onto `grok:default`.
+
+### Fixed
+
+- Agent-reported exhaustion notes with a strictly later `resets_at` now extend
+  `available_at` on already measured-exhausted windows instead of returning
+  early (matching `_depleted_window_reset`'s `max(own_reset, reported_reset)`
+  contract).
 
 ## [5.11.6] - 2026-12-25
 

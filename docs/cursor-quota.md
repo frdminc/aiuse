@@ -26,15 +26,15 @@ percentages per row; aiuse treats **total** as the monthly ceiling row and
 **auto** / **third-party** as breakdown sub-rows whose effective headroom is
 `min(own, total)`.
 
-**Grok-bot family (updated 2026-12-26):** Historically tracked as a standalone
-Cursor Grok Bot weekly allowance keyed on the stable window id `cursor-grok-bot`
-(never the display title alone; display label `grok-bot`, config/JSON family
-`grok_bot`). Live verification on 2026-12-26 confirmed that on SuperGrok Heavy
-(`unified_ultra`), GrokBot, Cursor, GrokBuild, Bugbot, and GrokChat share one
-unified 100% weekly pool and shared Extra Usage Credits with identical reset
-times. `pi-cursor-provider` is retired (`PROVIDER_TRANSPORTS["cursor"]` is
-`["cursor-agent"]`); generic Cursor provider support remains for external
-users and non-unified plans.
+**Grok-bot family (updated 2026-12-27):** Keyed on the stable window id
+`cursor-grok-bot` (never the display title alone; display label `grok-bot`,
+config/JSON family `grok_bot`). Under **The X Subscription**, Grok Bot no
+longer has a separate pool: Grok Bot, Grok Build, legacy Cursor, Bugbot, and
+Grok Chat all draw from **one unified weekly pool per paid seat**
+(`grok:default`, vendor `grok`) plus shared prepaid Additional Usage credits.
+`pi-cursor-provider` is retired (`PROVIDER_TRANSPORTS["cursor"]` is
+`["cursor-agent"]`); generic legacy Cursor provider support remains for
+external users and distinct non-unified accounts.
 
 Without fixed slot labels, `_slot_label` fell back to “monthly quota (N)”.
 On-demand was ignored (only OpenCode Zen’s `providerCost` was read initially).
@@ -49,22 +49,22 @@ Cursor exposes:
 - **third-party** — named third-party models at provider rates (breakdown; not
   scored for headline pace).
 - **on-demand** — pay-as-you-go dollar cap (`providerCost`); separate from total.
-- **grok-bot** — Cursor Grok Bot weekly allowance (counted on your Cursor
-  account; not shared with Grok app/CLI/grok.com usage; size may come from a
-  linked SuperGrok plan); never capped by total. Usage past the allowance
-  overflows to Cursor on-demand spend if on-demand is enabled.
+- **grok-bot** — Grok Bot weekly allowance drawing the unified Grok / The X
+  Subscription weekly pool (`grok:default`, shared across Grok Bot, Grok Build,
+  legacy Cursor, Bugbot, and Grok Chat; overflow draws shared prepaid Additional
+  Usage credits). Never capped by Cursor's legacy monthly `total`.
 
 Both **total**, **auto**, and **third-party** reset with the billing cycle
 (use-or-lose). **On-demand** is a spend cap, not a prepaid wallet. **grok-bot**
 is weekly.
 
-| Pool (aiuse label) | What burns it                                                                                                                                              |
-| ------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **total**          | All monthly Cursor subscription usage (umbrella meter)                                                                                                     |
-| **auto**           | Cursor Auto/Composer model selection                                                                                                                       |
-| **third-party**    | Third-party models at that model’s API price                                                                                                               |
-| **on-demand**      | Pay-as-you-go spend against the configured dollar cap                                                                                                      |
-| **grok-bot**       | Cursor Grok Bot weekly allowance (counted on your Cursor account; not shared with Grok app/CLI/grok.com usage; size may come from a linked SuperGrok plan) |
+| Pool (aiuse label) | What burns it                                                                                                                                                |
+| ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| **total**          | All monthly Cursor subscription usage (umbrella meter)                                                                                                       |
+| **auto**           | Cursor Auto/Composer model selection                                                                                                                         |
+| **third-party**    | Third-party models at that model’s API price                                                                                                                 |
+| **on-demand**      | Pay-as-you-go spend against the configured dollar cap                                                                                                        |
+| **grok-bot**       | Grok Bot weekly allowance — draws the unified Grok / The X Subscription weekly pool (`grok:default`); overflow draws shared prepaid Additional Usage credits |
 
 CodexBar percentages for total, auto, and third-party are independent readings;
 aiuse does not derive one from the others.
@@ -99,21 +99,24 @@ Canonical pricing table:
    them again (operator-only).
 6. `[hidden_pools]` drops configured rows at collection; `[analysis.excluded_pools]`
    omits them from `--available` routing only.
-7. Deduplicate the standalone **grok-bot** provider row (tokscale reports the
-   same Cursor Grok Bot weekly allowance as its own provider; resets match the
-   cursor pool to the second). When a cursor account carries the `grok_bot`
-   pool, the runner drops the standalone row and its cross-checks and notes
-   the fold on the cursor row (2026-11-10: the matrix showed the same window
-   twice — `Grok Bot` and `cursor grok-bot`). Without the cursor pool the
-   standalone row survives, so a tokscale-only reading is not hidden.
+7. Consolidate standalone **grok-bot** and matching legacy **cursor** rows
+   onto canonical `grok` (`grok:default`). `grok-bot` / `grok_bot` alias
+   directly to `grok` (and same-source duplicates collapse to one row unless
+   they carry distinct account emails). When a live `grok` row exists, any
+   matching `cursor` row (same email, `productUsage` listing `Cursor`, unified
+   plan label, matching weekly reset clock, or `grok-bot` / `on-demand` only)
+   consolidates onto `grok` (donating a `cursor-grok-bot` weekly window when
+   `grok` has none). Legacy `account=None` Cursor rows with remaining monthly
+   pools strip `cursor-grok-bot` while keeping their monthly pools. Distinct
+   account emails and snapshots with no live `grok` row stay intact.
 
 `aiuse` sets no on-demand cap of its own — the figure is whatever Cursor reports.
 
 ## Routing view: `sibling_pools` (2026-11-13)
 
-`aiuse --available` lists only usable pools. The monthly **auto** and
-**3rd-party** pools are what `cursor-agent` models spend; **grok-bot** is a
-separate weekly meter. When the monthly pools are exhausted the shortlist used to
+`aiuse --available` lists only usable pools. The legacy monthly **auto** and
+**3rd-party** pools are what `cursor-agent` models spend; **grok-bot** draws
+the unified Grok / The X Subscription weekly pool (`grok:default`). When the monthly pools are exhausted the shortlist used to
 keep a lone `cursor` / `grok_bot` entry at ~80% headroom while the plan rejected
 every Cursor model. Now every Cursor entry carries `sibling_pools` (the other
 pools in any state, with their own reset), the `grok_bot` entry has
