@@ -340,6 +340,131 @@ def test_anonymous_legacy_cursor_strips_grok_bot_and_keeps_monthly_auto():
     assert any("grok-bot window folded" in note for note in by_provider["grok"].notes)
 
 
+def test_anonymous_cursor_with_matching_grok_bot_reset_keeps_monthly_pools():
+    reset = datetime(2026, 12, 28, 20, 39, 13, tzinfo=timezone.utc)
+    grok = AccountUsage(
+        source="codexbar",
+        provider="grok",
+        account="user@example.com",
+        billing_kind=BillingKind.SUBSCRIPTION_WINDOW,
+        windows=[QuotaWindow(label="Grok usage limit", used_percent=20.0, resets_at=reset, window_minutes=10080)],
+    )
+    cursor = AccountUsage(
+        source="codexbar",
+        provider="cursor",
+        account=None,
+        billing_kind=BillingKind.SUBSCRIPTION_WINDOW,
+        windows=[
+            QuotaWindow(label="total", used_percent=50.0, window_minutes=43200, window_id="primary"),
+            QuotaWindow(label="auto", used_percent=40.0, window_minutes=43200, window_id="secondary"),
+            QuotaWindow(label="third-party", used_percent=10.0, window_minutes=43200, window_id="tertiary"),
+            QuotaWindow(
+                label="grok-bot",
+                used_percent=54.0,
+                resets_at=reset + timedelta(seconds=30),
+                window_minutes=10080,
+                window_id="cursor-grok-bot",
+            ),
+        ],
+    )
+    accounts, _checks = _select_and_cross_check([grok, cursor], cswap_authoritative=True)
+    by_provider = {a.provider: a for a in accounts}
+    assert set(by_provider) == {"grok", "cursor"}
+    assert [w.label for w in by_provider["cursor"].windows] == ["total", "auto", "third-party"]
+    assert any("grok-bot window folded" in note for note in by_provider["grok"].notes)
+
+
+def test_multiple_grok_seats_ignore_anonymous_cursor_row():
+    grok_a = AccountUsage(
+        source="grok_billing",
+        provider="grok",
+        account="alice@example.com",
+        usage_credits=UsageCredits(remaining=10.0, currency="USD"),
+    )
+    grok_b = AccountUsage(
+        source="grok_billing",
+        provider="grok",
+        account="bob@example.com",
+        usage_credits=UsageCredits(remaining=20.0, currency="USD"),
+    )
+    cursor = AccountUsage(
+        source="codexbar",
+        provider="cursor",
+        account=None,
+        billing_kind=BillingKind.SUBSCRIPTION_WINDOW,
+        windows=[
+            QuotaWindow(
+                label="grok-bot",
+                used_percent=100.0,
+                remaining_percent=0.0,
+                window_minutes=10080,
+                window_id="cursor-grok-bot",
+            )
+        ],
+    )
+    accounts, _checks = _select_and_cross_check([grok_a, grok_b, cursor], cswap_authoritative=True)
+    grok_rows = [a for a in accounts if a.provider == "grok"]
+    assert len(grok_rows) == 2
+    assert all(not a.windows for a in grok_rows)
+    assert any(a.provider == "cursor" for a in accounts)
+
+
+def test_wallet_only_grok_preserves_cursor_monthly_or_donates_unified_weekly():
+    reset = datetime(2026, 12, 28, 20, 39, 13, tzinfo=timezone.utc)
+    wallet_weekly = AccountUsage(
+        source="grok_billing",
+        provider="grok",
+        account="user@example.com",
+        usage_credits=UsageCredits(remaining=12.0, currency="USD"),
+    )
+    unified_cursor = AccountUsage(
+        source="codexbar",
+        provider="cursor",
+        account="user@example.com",
+        plan="Cursor unified_ultra",
+        billing_kind=BillingKind.SUBSCRIPTION_WINDOW,
+        windows=[
+            QuotaWindow(label="auto", used_percent=37.0, resets_at=reset, window_minutes=10080, window_id="secondary")
+        ],
+    )
+    accounts_w, _ = _select_and_cross_check([wallet_weekly, unified_cursor], cswap_authoritative=True)
+    assert [a.provider for a in accounts_w] == ["grok"]
+    assert len(accounts_w[0].windows) == 1
+    assert accounts_w[0].windows[0].label == "Grok weekly quota"
+    assert accounts_w[0].windows[0].used_percent == 37.0
+
+    wallet_monthly = AccountUsage(
+        source="grok_billing",
+        provider="grok",
+        account="user@example.com",
+        usage_credits=UsageCredits(remaining=0.0, currency="USD"),
+    )
+    monthly_cursor = AccountUsage(
+        source="codexbar",
+        provider="cursor",
+        account="user@example.com",
+        billing_kind=BillingKind.SUBSCRIPTION_WINDOW,
+        windows=[QuotaWindow(label="auto", used_percent=20.0, window_minutes=43200, window_id="secondary")],
+    )
+    accounts_m, _ = _select_and_cross_check([wallet_monthly, monthly_cursor], cswap_authoritative=True)
+    assert sorted(a.provider for a in accounts_m) == ["cursor", "grok"]
+
+
+def test_hidden_pools_grok_default_hides_aliased_grok_bot_row():
+    from aiuse.collectors.runner import _apply_hidden_pools
+
+    grok_bot = AccountUsage(
+        source="tokscale",
+        provider="grok-bot",
+        billing_kind=BillingKind.SUBSCRIPTION_WINDOW,
+        windows=[QuotaWindow(label="Grok weekly quota", used_percent=12.0, window_minutes=10080)],
+    )
+    accounts = [grok_bot]
+    hidden = _apply_hidden_pools(accounts, {"hidden_pools": {"grok/default": "hide unified grok"}})
+    assert accounts == []
+    assert "grok/default" in hidden
+
+
 def test_gemini_weekly_does_not_match_claude_gpt_weekly():
     gemini = QuotaWindow(
         label="Gemini weekly",

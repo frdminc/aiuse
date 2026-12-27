@@ -618,16 +618,17 @@ def _apply_hidden_pools(accounts: list[AccountUsage], config: dict[str, Any]) ->
     hidden: dict[str, str] = {}
     kept: list[AccountUsage] = []
     for account in accounts:
+        provider = canonical_provider(account.provider)
         had_windows = bool(account.windows)
         kept_windows: list = []
         for window in account.windows:
-            family = pool_family_id(account.provider, window.label, window.window_id)
+            family = pool_family_id(provider, window.label, window.window_id)
             matched = next(
-                (reason for p, f, reason in rules if window_matches_rule(account.provider, family, p, f)),
+                (reason for p, f, reason in rules if window_matches_rule(provider, family, p, f)),
                 None,
             )
             if matched:
-                key = f"{account.provider}/{family}" if family else account.provider
+                key = f"{provider}/{family}" if family else provider
                 hidden[key] = matched
             else:
                 kept_windows.append(window)
@@ -983,13 +984,13 @@ def _cursor_is_unified_plan(account: AccountUsage) -> bool:
 
 
 def _cursor_matches_grok_weekly_reset(cursor: AccountUsage, grok: AccountUsage) -> bool:
-    """True when a Cursor non-on-demand weekly window shares Grok's reset clock."""
+    """True when a non-grok-bot, non-on-demand Cursor weekly window shares Grok's reset clock."""
     from aiuse.analysis.selfdescribe import pool_family_id
 
     cursor_weekly = [
         window
         for window in cursor.windows
-        if pool_family_id("cursor", window.label, window.window_id) != "on_demand"
+        if pool_family_id("cursor", window.label, window.window_id) not in ("on_demand", "grok_bot")
         and classify_window_minutes(window.window_minutes) == "weekly"
         and window.resets_at is not None
     ]
@@ -1025,12 +1026,17 @@ def _consolidate_unified_grok_rows(selected: list[AccountUsage], checks: list[Cr
         if cursor.provider != "cursor" or not _has_live_data(cursor):
             continue
         c_email = (cursor.account or "").strip().casefold()
-        matches = [
-            grok
-            for grok in grok_winners
-            if not c_email or not (grok.account or "").strip() or (grok.account or "").strip().casefold() == c_email
-        ]
-        if not matches:
+        if c_email:
+            exact = [grok for grok in grok_winners if (grok.account or "").strip().casefold() == c_email]
+            if exact:
+                matches = exact
+            elif len(grok_winners) == 1 and not (grok_winners[0].account or "").strip():
+                matches = grok_winners
+            else:
+                continue
+        elif len(grok_winners) == 1:
+            matches = grok_winners
+        else:
             continue
 
         grok_bot_windows = [
@@ -1043,15 +1049,6 @@ def _consolidate_unified_grok_rows(selected: list[AccountUsage], checks: list[Cr
             for window in cursor.windows
             if pool_family_id("cursor", window.label, window.window_id) != "grok_bot"
         ]
-        if grok_bot_windows:
-            for grok in matches:
-                if not grok.windows:
-                    donated = copy.deepcopy(grok_bot_windows[0])
-                    donated.label = "Grok weekly quota"
-                    donated.window_id = "primary"
-                    grok.windows = [donated]
-                    grok.billing_kind = BillingKind.SUBSCRIPTION_WINDOW
-
         remaining_core = [
             window
             for window in other_windows
@@ -1063,7 +1060,25 @@ def _consolidate_unified_grok_rows(selected: list[AccountUsage], checks: list[Cr
             or _cursor_is_unified_plan(cursor)
             or any(_cursor_matches_grok_weekly_reset(cursor, grok) for grok in matches)
         )
-        fold_entire = (not remaining_core) or unified_signal or same_email
+        donation_source: QuotaWindow | None = None
+        if grok_bot_windows:
+            donation_source = grok_bot_windows[0]
+        elif unified_signal or same_email:
+            donation_source = next(
+                (window for window in remaining_core if classify_window_minutes(window.window_minutes) == "weekly"),
+                None,
+            )
+        if donation_source is not None:
+            for grok in matches:
+                if not grok.windows:
+                    donated = copy.deepcopy(donation_source)
+                    donated.label = "Grok weekly quota"
+                    donated.window_id = "primary"
+                    grok.windows = [donated]
+                    grok.billing_kind = BillingKind.SUBSCRIPTION_WINDOW
+
+        has_untransferred_sub = bool(remaining_core) and any(not grok.windows for grok in matches)
+        fold_entire = ((not remaining_core) or unified_signal or same_email) and not has_untransferred_sub
         if fold_entire:
             dropped_cursor_ids.add(id(cursor))
             for grok in matches:
