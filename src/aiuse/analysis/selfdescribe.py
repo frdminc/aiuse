@@ -259,7 +259,7 @@ _FAMILY_RULES: dict[str, list[tuple[str, str, str]]] = {
         (
             "api key",
             "anthropic_api",
-            "Pi — Anthropic API key (Console credits): anthropic/claude-* models; spent apart from the Claude plan windows (the shared-window rate gate still applies); balance unknown",
+            "Anthropic API key (Console credits): anthropic/claude-* models; spent apart from the Claude plan windows (the shared-window rate gate still applies); balance unknown",
         ),
         (
             "credits",
@@ -690,8 +690,8 @@ def enrich_account(
     family_hint = (
         "openai_api" if (canonical_provider(provider) == "omp" and account.get("source") == OMP_OPENAI_SOURCE) else None
     )
-    if canonical_provider(provider) == "omp" and account.get("cli_binary") in (None, "omp"):
-        account["cli_binary"] = provider_cli_binary(provider)
+    if canonical_provider(provider) == "omp" and account.get("cli_binary") in (None, "omp", "pi"):
+        account["cli_binary"] = provider_cli_binary(provider, source=account.get("source"))
     if not account.get("vendor"):
         account["vendor"] = provider_vendor(provider, pool_family=family_hint)
     if not account.get("pool_id"):

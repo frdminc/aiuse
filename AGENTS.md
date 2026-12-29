@@ -259,6 +259,9 @@ Full path-by-path map with "read when" hints:
   watch is the first collect (2026-10-29: Bedrock `??` / `[UNKNOWN]`). Do not
   pass `--all-providers` or press `a` unless djbclark asked for that sweep in
   this session.
+- For fixture-based CLI smoke tests, disable snapshot persistence and patch
+  `aiuse.analysis.history.snapshot_dir` to a temporary directory.
+  `XDG_CACHE_HOME` alone does not isolate aiuse's live snapshot directory.
 - **Always run `aiuse` and `aiuse --json` after making a fix to make sure it
   took** (with `AIUSE_SKIP_HOMEBREW_FORMULA=1` when testing working-tree code),
   and verify the affected row(s) are no longer errored or empty.

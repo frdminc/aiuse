@@ -279,14 +279,18 @@ def provider_config_key(provider: str) -> str:
     return PROVIDER_CONFIG_ALIASES.get(key, key)
 
 
-def provider_cli_binary(provider: str) -> str | None:
+def provider_cli_binary(provider: str, *, source: str | None = None) -> str | None:
     """The local CLI binary that consumes this provider's quota, if any.
 
     Resolves through canonical_provider, so any collector/vendor spelling
     (`gemini`, `opencodego`, `grok-build`) maps to the same binary as the
     canonical id. Returns None for providers with no local CLI.
     """
-    return PROVIDER_CLI_BINARIES.get(canonical_provider(provider))
+    canonical = canonical_provider(provider)
+    if canonical == "omp" and source in {"omp_agent_db", "omp_models_yml"}:
+        # These passive collectors describe credentials in oh-my-pi's stores.
+        return "omp"
+    return PROVIDER_CLI_BINARIES.get(canonical)
 
 
 # Billing vendor authority keyed by canonical provider id (Schema 1.6+).
@@ -854,7 +858,7 @@ class AccountUsage:
             "vendor": vendor,
             "pool_id": pool_id,
             "transports": transports,
-            "cli_binary": provider_cli_binary(self.provider),
+            "cli_binary": provider_cli_binary(self.provider, source=self.source),
             "account": self.account,
             "plan": self.plan,
             "billing_kind": self.billing_kind.value,

@@ -98,7 +98,7 @@ def test_enabled_api_key_is_usable_with_unknown_headroom(tmp_path):
     assert pool["usable_now"] is True
     assert pool["headroom_percent"] is None
     assert pool["pool_family"] == "anthropic_api"
-    assert pool["cli_binary"] == "pi"
+    assert pool["cli_binary"] == "omp"
     assert pool["available_at"] is None
     snap = enrich_snapshot(Snapshot(collected_at=NOW, accounts=[row]).to_dict(), now=NOW)
     assert [p["provider"] for p in available_pools(snap)] == ["omp"]
@@ -171,6 +171,7 @@ def test_openai_models_yml_route_is_usable_without_agent_db(tmp_path):
     assert row.raw == {"models_yml": str(models), "openai_api_key_configured": True}
     pool = _pool(row)
     assert pool["pool_family"] == "openai_api"
+    assert pool["cli_binary"] == "omp"
     assert pool["models_hint"] == "OpenAI API key in legacy oh-my-pi records (platform credits): openai/gpt-* models"
     assert pool["usable_now"] is True
     assert pool["headroom_percent"] is None
