@@ -521,7 +521,7 @@ def _attach_config_grant_clock(
     config: Mapping[str, Any] | None,
 ) -> None:
     """Fill ``expires_at`` from ``[credits.omp]`` when CodexBar did not supply one."""
-    if provider != OVERRIDE_PROVIDER:
+    if provider != OVERRIDE_PROVIDER or account.get("error"):
         return
     grant = load_grant_params(provider, config)
     if grant is None:

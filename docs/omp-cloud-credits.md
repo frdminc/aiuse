@@ -59,6 +59,19 @@ parse as **UTC midnight** on that day (CodexBar Console labeling convention).
 3. **Anthropic Admin API `cost_report`** (optional) — org-wide API spend since
    `granted_at`, not promotional-only; do not treat tier spend caps as the grant.
 
+### When Claude Platform reports an error
+
+If the Console session expired, sign in to the linked Claude Console organization
+and refresh Claude Platform in CodexBar. For a Keychain or cookie access error,
+check CodexBar's Claude Platform browser source on the signed-in Mac.
+Verify that `codexbar usage --provider claudeplatform --format json` returns
+usage for the linked organization. Keep browser credentials private.
+
+An unrecognized grant means the lookup returned data without a supported grant
+or prepaid balance. Check the linked organization's current billing page before
+recording a verified figure with `aiuse set-credits omp`. Use the current grant's
+start and expiry. A previous grant's dates cannot establish this month's balance.
+
 ## How aiuse models it
 
 `collectors/codexbar.py:_omp_from_claudeplatform_row` maps the Claude Platform

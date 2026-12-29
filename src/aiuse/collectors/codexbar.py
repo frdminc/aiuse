@@ -942,8 +942,7 @@ def _live_omp_supplement(
 
     When the widget snapshot lacks usable Claude Platform credits, issue one live
     ``codexbar usage --provider claudeplatform`` (through the query gate).
-    Best-effort: failure leaves the run without ``omp`` rather than failing
-    cached rows.
+    Preserve Claude Platform's provider errors without failing other cached rows.
     """
     # Query name is ``claudeplatform`` but skip_providers uses canonical ``omp``
     # (see ``_codexbar_query_skipped``). Respect the operator disable path here too.
@@ -2091,6 +2090,23 @@ def _subscription_grant_from_usage(usage: dict[str, Any]) -> tuple[float, float,
     return None
 
 
+def _claude_platform_error(row: dict[str, Any]) -> str | None:
+    """Distinguish a failed Console lookup from a successful response without a grant."""
+    error = row.get("error")
+    if not error and not _row_is_offline(row):
+        return None
+    # Never echo arbitrary provider text, which may contain private browser details.
+    message = error.get("message") if isinstance(error, dict) else error
+    reason = f"{message or ''} {row.get('diagnostic') or ''}".casefold()
+    if "keychain" in reason:
+        return "Check browser Keychain access in CodexBar."
+    if "session expired" in reason or "sign in" in reason:
+        return "Sign in to Claude Console, then refresh CodexBar."
+    if "cookie" in reason:
+        return "Check Claude Platform cookies in CodexBar."
+    return "Check Claude Platform provider status in CodexBar."
+
+
 def _omp_from_claudeplatform_row(row: dict[str, Any]) -> AccountUsage | None:
     """Claude Console subscription API credits (``subscription_api_credit``), not cloud-session credits.
 
@@ -2112,6 +2128,17 @@ def _omp_from_claudeplatform_row(row: dict[str, Any]) -> AccountUsage | None:
         org_raw = org_raw.strip()
     account = _display_account(org_raw or row.get("account") or usage.get("accountEmail"))
     source_tag = str(row.get("source") or "auto")
+
+    if error := _claude_platform_error(row):
+        return AccountUsage(
+            source="codexbar",
+            provider="omp",
+            account=account,
+            console_organization=org_raw,
+            billing_kind=BillingKind.SUBSCRIPTION_WINDOW,
+            credits_label="Claude API credits",
+            error=error,
+        )
 
     grant = _subscription_grant_from_usage(usage)
     if grant is None:

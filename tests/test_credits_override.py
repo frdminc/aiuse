@@ -85,6 +85,22 @@ def test_expires_at_in_account_json_and_from_codexbar_row():
     assert account.to_dict()["expires_at"] == EXPIRY.isoformat()
 
 
+def test_console_failure_does_not_inherit_expired_clock_and_accepts_verified_override():
+    from aiuse.collectors.codexbar import _from_row
+
+    account = _from_row({"provider": "claudeplatform", "error": {"message": "Claude Console session expired."}})
+    config = {"credits": {"omp": {"grant_total_usd": 200, "granted_at": "2026-09-01", "expires_at": "2026-10-01"}}}
+    snap = _snap(account)
+    apply_credit_overrides(snap, {}, now=NOW, config=config)
+    assert _omp(snap).get("expires_at") is None
+    assert not _omp(snap).get("grant_expired")
+    assert _omp(snap)["error"]
+    apply_credit_overrides(snap, _override(), now=NOW, config=config)
+    assert _omp(snap)["error"] is None
+    assert _omp(snap)["balance_usd"] == 95.57
+    assert _omp(snap)["expires_at"] == EXPIRY.isoformat()
+
+
 def test_override_beats_older_codexbar_100_percent():
     snap = _snap(_codexbar_omp(updated=NOW - timedelta(hours=1)))
     apply_credit_overrides(snap, _override(), now=NOW)

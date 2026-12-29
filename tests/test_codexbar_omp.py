@@ -73,8 +73,45 @@ def test_from_row_without_subscription_grant_returns_omp_error():
     }
     account = _from_row(row)
     assert account.provider == "omp"
-    assert account.error
+    assert "recognizable subscription API credit grant" in account.error
     assert account.balance_usd is None
+
+
+@pytest.mark.parametrize(
+    ("failure", "expected"),
+    [
+        ({"error": {"kind": "provider", "code": 1, "message": "Claude Console session expired. Sign in."}}, "Sign in"),
+        ({"error": "Chrome cookie access needs Keychain permission"}, "Keychain"),
+        ({"error": {"message": "unexpected vendor text"}}, "CodexBar"),
+        ({"source": "offline", "diagnostic": "Claude Console session expired"}, "Sign in"),
+    ],
+)
+def test_platform_failure_precedes_placeholder_balance_and_grant(failure, expected):
+    row = _claudeplatform_row(primary_desc="$100 of $200 left")
+    row.update(failure)
+    account = _from_row(row)
+    assert account.provider == "omp"
+    assert expected in account.error
+    assert "unexpected vendor text" not in account.error
+    assert account.balance_usd is None and not account.windows
+    assert account.expires_at is None
+
+
+def test_cached_run_reports_claude_console_session_failure(monkeypatch):
+    row = {"provider": "claude-platform", "error": {"message": "Claude Console session expired."}}
+    monkeypatch.setattr("aiuse.collectors.codexbar._query_providers", lambda *a, **k: [("claudeplatform", [row])])
+    (account,) = _live_omp_supplement(
+        [],
+        skip_providers=None,
+        timeout=1.0,
+        min_intervals=None,
+        backoff=None,
+        provider_list=["claudeplatform"],
+        was_discovery=False,
+    )
+    assert account.provider == "omp"
+    assert "Sign in" in account.error
+    assert account.balance_usd is None and not account.windows
 
 
 def test_from_row_maps_claudeplatform_to_omp():

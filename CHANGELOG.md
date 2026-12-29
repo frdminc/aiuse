@@ -35,6 +35,8 @@ Releases before 3.9.0 are in the
 
 ### Fixed
 
+- Claude API credits now distinguish CodexBar sign-in and Keychain failures
+  from missing grant data. Failed lookups no longer inherit an old grant expiry.
 - Agent-reported exhaustion notes with a strictly later `resets_at` now extend
   `available_at` on already measured-exhausted windows instead of returning
   early (matching `_depleted_window_reset`'s `max(own_reset, reported_reset)`
