@@ -215,19 +215,15 @@ def load_overrides(
     # invalid (future-dated, expired, too old) reading can never hide a valid override.
     # Read API state first, then the anchor once: never validate against one
     # operator version while selecting another version of that same file.
-    api_entries = _load_file(readings_file(), "admin-api")
-    operator_entries = _load_file(overrides_path(), OVERRIDE_SOURCE)
+    api_candidates = _load_file(readings_file(), "admin-api")
+    operator_candidates = _load_file(overrides_path(), OVERRIDE_SOURCE)
+    operator_entries = _select_entries(operator_candidates, now=now)
+    # A console anchor can outlive the seven-day display limit on its balance.
+    anchor = operator_entries.get("pi") or _select_entries(operator_candidates).get("pi")
+    api_entries = _select_entries(api_candidates, now=now, pi_anchor=anchor)
     for entries, source in ((operator_entries, OVERRIDE_SOURCE), (api_entries, "admin-api")):
-        for provider, entry in entries.items():
+        for provider, valid in entries.items():
             if _config_hides_omp(config, provider):
-                continue
-            if provider == "pi" and source == "admin-api":
-                anchor = operator_entries.get(provider)
-                # A later API observation must not revive a superseded operator anchor.
-                if anchor is not None and not _matches_anchor(entry, anchor):
-                    continue
-            valid, _why = _safe_clean(entry, now=now)
-            if valid is None:
                 continue
             if source == "admin-api":
                 has_admin.add(provider)
@@ -250,8 +246,8 @@ def load_overrides(
 
 
 def load_file_entry(path: Path, source: str, provider: str = OVERRIDE_PROVIDER) -> dict[str, Any] | None:
-    """One structurally valid credit entry (no time rules), or None."""
-    return _load_file(path, source).get(CREDIT_PROVIDER_ALIASES.get(provider, provider))
+    """Prefer a current reading, retaining older grant metadata when the balance ages out."""
+    return _state_entries(path, source).get(CREDIT_PROVIDER_ALIASES.get(provider, provider))
 
 
 def load_grant_params(
@@ -272,6 +268,7 @@ def load_grant_params(
 
 
 def _load_file(path: Path, source: str) -> dict[str, dict[str, Any]]:
+    """Keep the original spellings until all selection rules have been applied."""
     try:
         with path.open("rb") as handle:
             blob = handle.read(MAX_FILE_BYTES + 1)
@@ -300,10 +297,42 @@ def _load_file(path: Path, source: str) -> dict[str, dict[str, Any]]:
             print(f"aiuse: ignoring {provider} credit override: {why}", file=sys.stderr)
             continue
         entry["source"] = source
-        # Keep the canonical entry authoritative when both spellings exist.
-        if provider not in out or key == provider:
+        out[key] = entry
+    return out
+
+
+def _select_entries(
+    candidates: Mapping[str, dict[str, Any]],
+    *,
+    now: datetime | None = None,
+    pi_anchor: Mapping[str, Any] | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Pick each pool's newest eligible reading, breaking ties in favor of its legacy key."""
+    out: dict[str, dict[str, Any]] = {}
+    for key, entry in candidates.items():
+        provider = CREDIT_PROVIDER_ALIASES[key]
+        if now is not None and _safe_clean(entry, now=now)[0] is None:
+            continue
+        if provider == "pi" and pi_anchor is not None and not _matches_anchor(entry, pi_anchor):
+            continue
+        current = out.get(provider)
+        observed = parse_dt(entry["observed_at"]) or _EPOCH
+        previous = parse_dt(current["observed_at"]) if current else None
+        if previous is None or observed > previous or (observed == previous and key == provider):
             out[provider] = entry
     return out
+
+
+def _state_entries(path: Path, source: str) -> dict[str, dict[str, Any]]:
+    """Keep durable anchors without losing a valid alias when rewriting another pool."""
+    candidates = _load_file(path, source)
+    durable = _select_entries(candidates)
+    if len(durable) == len(candidates):
+        return durable
+    anchor = None
+    if source == "admin-api" and "pi" in durable:
+        anchor = load_file_entry(overrides_path(), OVERRIDE_SOURCE, "pi")
+    return durable | _select_entries(candidates, now=utcnow(), pi_anchor=anchor)
 
 
 def _safe_clean(raw: Any, *, now: datetime | None = None) -> tuple[dict[str, Any] | None, str | None]:
@@ -352,7 +381,7 @@ def save_credit_entry(
                 raise ValueError("operator anchor changed during refresh; retry")
         if path.exists() and path.stat().st_size > MAX_FILE_BYTES:
             raise ValueError("existing credit state exceeds 64 KiB; refusing to overwrite")
-        data = _load_file(path, source)
+        data = _state_entries(path, source)
         current = data.get(provider)
         if current is not None:
             if inherit_granted and source == OVERRIDE_SOURCE:
