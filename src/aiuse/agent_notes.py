@@ -22,11 +22,16 @@ from pathlib import Path
 from typing import Any
 
 from aiuse.analysis.history import snapshot_dir
-from aiuse.models import parse_dt, utcnow
+from aiuse.models import canonical_provider, parse_dt, utcnow
 from aiuse.timefmt import format_clock
 
 _UNIT_SECONDS = {"d": 86400.0, "h": 3600.0, "m": 60.0, "s": 1.0}
 _RESPEC = re.compile(r"(\d+(?:\.\d+)?)\s*([dhms])", re.IGNORECASE)
+
+
+def _note_provider(provider: str) -> str:
+    canonical = canonical_provider(provider)
+    return canonical if canonical in {"omp", "pi"} else provider
 
 
 def notes_dir() -> Path:
@@ -65,6 +70,7 @@ def write_note(
     evidence_provider: str | None = None,
     evidence_model: str | None = None,
 ) -> Path:
+    provider = _note_provider(provider)
     directory = notes_dir()
     directory.mkdir(parents=True, exist_ok=True)
     directory.chmod(0o700)
@@ -149,6 +155,10 @@ def load_active_notes(
                 note = json.loads(entry.read_text(encoding="utf-8"))
             except (json.JSONDecodeError, OSError):
                 continue
+            if not isinstance(note, dict):
+                continue
+            if isinstance(note.get("provider"), str):
+                note["provider"] = _note_provider(note["provider"])
             resets = parse_dt(note.get("resets_at"))
             is_blocked = _is_non_resettable_block(note)
             if resets is None and not is_blocked:
@@ -215,7 +225,7 @@ def run_note_exhausted(argv: list[str]) -> int:
         prog="aiuse note-exhausted",
         description="Record an agent-reported exhaustion override (advisory; expires at its reset time).",
     )
-    parser.add_argument("provider", help="provider id as it appears in aiuse --json (e.g. codex, antigravity)")
+    parser.add_argument("provider", help="provider id or API pool alias (e.g. codex, claude-api, openai-api)")
     parser.add_argument(
         "--family", default=None, help="pool family for split vendors (e.g. claude_gpt, gemini, gemini_argon, fable)"
     )

@@ -455,3 +455,21 @@ def test_agy_cli_burst_lockout_is_per_transport_without_emptying_pool(tmp_path):
     assert pools and all(p["usable_now"] is True for p in pools)
     assert all(p["transport_status"]["cli"]["usable"] is False for p in pools)
     assert all(p["transport_status"]["acp"]["usable"] is True for p in pools)
+
+
+def test_api_gate_alias_uses_evidence_and_tombstone_from_both_spellings(capsys):
+    assert _record(6.0)
+    path = rate_gates.store_path()
+    store = json.loads(path.read_text())
+    gates = store["gates"]
+    gates["claude-api"] = gates.pop("omp")
+    gates["omp"] = {"cleared_through": None, "evidence": []}
+    gates["openai-api"] = {"cleared_through": None, "evidence": []}
+    path.write_text(json.dumps(store))
+
+    assert rate_gates.run_gate_command(["status", "--provider", "claude-api", "--json"]) == 1
+    assert set(json.loads(capsys.readouterr().out)["gates"]) == {"omp"}
+    assert rate_gates.run_gate_command(["status", "--provider", "openai-api", "--json"]) == 0
+    assert set(json.loads(capsys.readouterr().out)["gates"]) == {"pi"}
+    assert rate_gates.run_gate_command(["clear", "claude-api"]) == 0
+    assert rate_gates.active_gate("omp") is None

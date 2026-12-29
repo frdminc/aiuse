@@ -33,6 +33,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+from aiuse.models import canonical_provider
+
 GATE_GRACE_SECONDS = 120.0
 # Longest block any source may claim (monthly windows are ~31d; a weekly
 # reset is 7d). Longer spans are rejected outright, never clamped — a clamped
@@ -42,7 +44,12 @@ _MAX_EVIDENCE_RECORDS = 50
 _PRUNE_AFTER = timedelta(days=1)
 _DEFAULT_STORE = "~/.local/state/aiuse/rate-gates.json"
 
-GATED_PROVIDERS = ("omp",)
+_API_GATE_PROVIDERS = ("omp", "pi")
+
+
+def _gate_provider(provider: str) -> str:
+    canonical = canonical_provider(provider)
+    return canonical if canonical in _API_GATE_PROVIDERS else provider
 
 
 def store_path() -> Path:
@@ -70,6 +77,27 @@ def load_store(path: str | Path | None = None) -> dict[str, Any]:
     gates = data.get("gates") if isinstance(data, dict) else None
     if not isinstance(gates, dict):
         return _empty_store()
+    for alias in ("claude-api", "openai-api"):
+        alternate = gates.pop(alias, None)
+        if not isinstance(alternate, dict):
+            continue
+        provider = _gate_provider(alias)
+        current = gates.get(provider)
+        if not isinstance(current, dict):
+            gates[provider] = alternate
+            continue
+        # A clear tombstone applies to evidence recorded under either spelling.
+        cleared = max(
+            (value for entry in (current, alternate) if (value := _parse(entry.get("cleared_through"))) is not None),
+            default=None,
+        )
+        current["cleared_through"] = cleared.isoformat() if cleared is not None else None
+        current["evidence"] = [
+            record
+            for entry in (current, alternate)
+            if isinstance(records := entry.get("evidence"), list)
+            for record in records
+        ]
     return {"schema_version": 1, "gates": gates}
 
 
@@ -115,6 +143,7 @@ def record_evidence(
     do not rewrite the file. Rejects already-expired and implausibly long
     blocks rather than clamping them.
     """
+    provider = _gate_provider(provider)
     moment = now or datetime.now(timezone.utc)
     if resets_at.tzinfo is None:
         resets_at = resets_at.replace(tzinfo=timezone.utc)
@@ -167,6 +196,7 @@ def active_gate(
     or before it, so replaying an old log after ``gate clear`` stays cleared
     while a genuinely new refusal re-gates.
     """
+    provider = _gate_provider(provider)
     moment = now or datetime.now(timezone.utc)
     gate = load_store(path)["gates"].get(provider)
     if not isinstance(gate, dict):
@@ -205,6 +235,7 @@ def clear_gate(
     path: str | Path | None = None,
 ) -> bool:
     """Tombstone the gate: evidence observed so far stays suppressed."""
+    provider = _gate_provider(provider)
     moment = now or datetime.now(timezone.utc)
     store = load_store(path)
     gate = store["gates"].get(provider)
@@ -286,14 +317,20 @@ def run_gate_command(argv: list[str] | None = None) -> int:
     """
     parser = argparse.ArgumentParser(
         prog="aiuse gate",
-        description="Inspect or clear the durable omp rate-gate latch.",
+        description="Inspect or clear durable API-pool rate-gate evidence.",
     )
     sub = parser.add_subparsers(dest="cmd", required=True)
     status = sub.add_parser("status", help="show active rate gates (exit 1 while gated)")
     status.add_argument("--json", action="store_true", help="machine-readable payload")
-    status.add_argument("--provider", choices=GATED_PROVIDERS, help="restrict to one provider")
+    status.add_argument(
+        "--provider",
+        type=_gate_provider,
+        choices=_API_GATE_PROVIDERS,
+        metavar="{claude-api,openai-api}",
+        help="restrict to one provider",
+    )
     clear = sub.add_parser("clear", help="tombstone a gate so old evidence stays suppressed")
-    clear.add_argument("provider", choices=GATED_PROVIDERS)
+    clear.add_argument("provider", type=_gate_provider, choices=_API_GATE_PROVIDERS, metavar="{claude-api,openai-api}")
     args = parser.parse_args(argv)
 
     if args.cmd == "clear":
@@ -304,9 +341,9 @@ def run_gate_command(argv: list[str] | None = None) -> int:
 
     ingest_omp_log_evidence()
     payload = gate_status()
-    entries = list(payload["gates"].values())
     if args.provider:
-        entries = [e for e in entries if e["provider"] == args.provider]
+        payload["gates"] = {key: value for key, value in payload["gates"].items() if key == args.provider}
+    entries = list(payload["gates"].values())
     if args.json:
         print(json.dumps(payload, indent=1, sort_keys=True))
     elif not entries:

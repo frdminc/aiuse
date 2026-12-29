@@ -866,3 +866,36 @@ def test_cli_partial_providers_writes_to_samples_not_latest(monkeypatch):
     assert json.loads(latest.read_text(encoding="utf-8")) == {"marker": "full"}
     samples = list(history.partial_sample_dir().glob("*.json"))
     assert samples
+
+
+def test_credit_aliases_use_legacy_keys_for_state_and_accept_config(tmp_path, monkeypatch):
+    from aiuse.analysis import history
+    from aiuse.config import credit_grant_from_config, credit_organization_name, pi_anthropic_organization_name
+
+    monkeypatch.setattr(history, "snapshot_dir", lambda: tmp_path / "snapshots")
+    path = overrides_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    entry = _override()["omp"]
+    path.write_text(json.dumps({"claude-api": entry, "openai-api": entry}))
+    assert set(load_overrides(now=NOW)) == {"omp", "pi"}
+
+    config = {
+        "credits": {
+            "claude-api": {"grant_total_usd": 200, "granted_at": "2026-10-19", "organization": "Claude alias"},
+            "openai-api": {
+                "grant_total_usd": 50,
+                "granted_at": "2026-10-19",
+                "anthropic_organization": "Pi route",
+            },
+        },
+    }
+    claude_grant = credit_grant_from_config(config, "omp")
+    openai_grant = credit_grant_from_config(config, "openai-api")
+    assert claude_grant is not None and claude_grant[0] == 200
+    assert openai_grant is not None and openai_grant[0] == 50
+    assert credit_organization_name(config) == "Claude alias"
+    assert pi_anthropic_organization_name(config) == "Pi route"
+
+    config["credits"]["omp"] = {"organization": "Legacy Claude"}
+    assert credit_organization_name(config, "claude-api") == "Legacy Claude"
+    assert credit_grant_from_config(config, "omp") is None

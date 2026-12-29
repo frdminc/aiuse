@@ -55,6 +55,7 @@ from aiuse.models import (
     classify_window_minutes,
     claude_model_scope,
     parse_dt,
+    provider_cli_binary,
     provider_pool_id,
     provider_transports,
     provider_vendor,
@@ -182,7 +183,7 @@ SEMANTICS: dict[str, Any] = {
     "headroom_usd": "dollar value of the binding window's remaining quota at the configured monthly_price",
     "spent_usd": "dollars already spent from an expiring dollar grant (claude-api), or a pay-as-you-go openai-api meter's organization OpenAI API spend; balance_usd (when known) is dollars left, windows[0].refill_capacity the grant size, windows[0].resets_at its expiry (no refill: unused dollars are lost then). Not usage_credits (an overage wallet)",
     "expires_at": "ISO time an expiring dollar grant lapses (claude-api); unused dollars are lost then. On accounts and on --available pool entries that have one",
-    "source": "which reading a claude-api (provider omp) or openai-api (provider pi) account carries: codexbar, admin-api (Admin API reading), or operator-override (aiuse set-credits; the console figure, preferred while it is at least as new as CodexBar or CodexBar shows more credits than it, since a grant never grows). Pool entries carry it with observed_at",
+    "source": "which reading a Pi API account carries (claude-api uses legacy provider ID omp; openai-api uses pi): codexbar, admin-api (Admin API reading), or operator-override (aiuse set-credits; the console figure, preferred while it is at least as new as CodexBar or CodexBar shows more credits than it, since a grant never grows). Pool entries carry it with observed_at",
     "observed_at": "ISO time of the reading an omp account/pool carries (the override's set time or CodexBar's updatedAt); age_seconds/stale derive from it",
     "superseded_reading": "present on an omp account when an operator override replaced the CodexBar reading: {source, observed_at, balance_usd} of the reading it replaced",
     "superseded_override": "present on an omp account when a fresher CodexBar reading won over an operator override or Admin API reading: {source, observed_at, remaining_usd} of the figure it passed over",
@@ -253,17 +254,17 @@ _FAMILY_RULES: dict[str, list[tuple[str, str, str]]] = {
         (
             "openai api key",
             "openai_api",
-            "omp TUI - OpenAI API key (platform credits): openai/gpt-* models",
+            "OpenAI API key in legacy oh-my-pi records (platform credits): openai/gpt-* models",
         ),
         (
             "api key",
             "anthropic_api",
-            "omp TUI — Anthropic API key (Console credits): anthropic/claude-* models; spent apart from the Claude plan windows (the shared-window rate gate still applies); balance unknown",
+            "Pi — Anthropic API key (Console credits): anthropic/claude-* models; spent apart from the Claude plan windows (the shared-window rate gate still applies); balance unknown",
         ),
         (
             "credits",
             "claude",
-            "omp TUI — Claude models via the API; an expiring dollar grant (cloud-session credits), not the Claude plan windows",
+            "Pi — Claude models via the API; an expiring dollar grant (cloud-session credits), not the Claude plan windows",
         ),
     ],
     "pi": [
@@ -470,7 +471,9 @@ def enrich_window(window: dict[str, Any], *, provider: str) -> dict[str, Any]:
     _, hint = window_family(provider, str(window.get("label") or ""), wid or None)
     # Antigravity's hint follows its family, so a stored pre-1.5 snapshot re-enriched
     # here swaps the Argon window's old "gemini-*" hint for its own.
-    if hint is not None and (window.get("models_hint") is None or provider == "antigravity"):
+    stored_hint = window.get("models_hint")
+    obsolete_omp_hint = provider == "omp" and isinstance(stored_hint, str) and stored_hint.startswith("omp TUI")
+    if hint is not None and (stored_hint is None or provider == "antigravity" or obsolete_omp_hint):
         window["models_hint"] = hint
     return window
 
@@ -687,6 +690,8 @@ def enrich_account(
     family_hint = (
         "openai_api" if (canonical_provider(provider) == "omp" and account.get("source") == OMP_OPENAI_SOURCE) else None
     )
+    if canonical_provider(provider) == "omp" and account.get("cli_binary") in (None, "omp"):
+        account["cli_binary"] = provider_cli_binary(provider)
     if not account.get("vendor"):
         account["vendor"] = provider_vendor(provider, pool_family=family_hint)
     if not account.get("pool_id"):

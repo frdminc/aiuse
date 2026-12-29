@@ -244,7 +244,7 @@ PROVIDER_CLI_BINARIES: dict[str, str] = {
     "deepseek": "codewhale",  # CodeWhale (formerly DeepSeek-TUI), DeepSeek's default provider; alias `codew`
     "opencode-go": "opencode",
     "opencode-zen": "opencode",
-    "omp": "omp",  # oh-my-pi TUI; spends the Claude cloud-session credits via the API
+    "omp": "pi",  # Pi consumes the Claude API credits pool
     "pi": "pi",  # Pi TUI; OpenAI API billing, not the Codex subscription
     "qwencloud": "qwen",  # Qwen Code TUI; `qwencloud` itself is the quota CLI
     "alibaba": "qwen",  # Bailian coding plan is spent via the qwen TUI (BAILIAN_CODING_PLAN_API_KEY)

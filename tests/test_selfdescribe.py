@@ -714,3 +714,33 @@ def test_reset_times_are_local_twelve_hour():
     assert _reset_fragment(soon.isoformat()) == f", resets {format_clock(soon)}"
     assert _reset_fragment(later.isoformat()) == f", resets {format_clock(later, date=True)}"
     assert _reset_fragment(soon.isoformat()).endswith(("am", "pm"))
+
+
+def test_api_note_aliases_write_legacy_keys_and_read_alternate_files(tmp_path, monkeypatch):
+    from aiuse import agent_notes
+
+    monkeypatch.setattr(agent_notes, "notes_dir", lambda: tmp_path)
+    for alias, provider in (("claude-api", "omp"), ("openai-api", "pi")):
+        assert agent_notes.run_note_exhausted([alias, "--resets-in", "1h"]) == 0
+        path = tmp_path / f"{provider}.json"
+        note = json.loads(path.read_text())
+        assert note["provider"] == provider
+        path.unlink()
+        (tmp_path / f"{alias}.json").write_text(json.dumps({**note, "provider": alias}))
+
+    notes = agent_notes.load_active_notes(discover_acp=False)
+    assert {note["provider"] for note in notes} == {"omp", "pi"}
+
+
+def test_cached_omp_row_advertises_pi_transport():
+    from aiuse.analysis.selfdescribe import enrich_account
+
+    account = {
+        "provider": "omp",
+        "cli_binary": "omp",
+        "windows": [{"label": "credits", "models_hint": "omp TUI — Claude models via the API"}],
+    }
+    enriched = enrich_account(account)
+    assert enriched["provider"] == "omp"
+    assert enriched["cli_binary"] == "pi"
+    assert enriched["windows"][0]["models_hint"].startswith("Pi — Claude")

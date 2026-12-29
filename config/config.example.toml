@@ -367,7 +367,8 @@ enabled = false
 
 # Claude API promotional grant (claude-api): fallback clock when Console/CodexBar omit
 # expiry. Dates use UTC midnight on that calendar day (Console convention).
-# [credits.omp]
+# Legacy table name: [credits.omp]
+# [credits.claude-api]
 # organization = "Freedom Included"  # Console org linked on claude.ai Billing → API credits
 # grant_total_usd = 200
 # granted_at = "2026-10-13"
@@ -376,7 +377,8 @@ enabled = false
 # Optional binding for Pi's direct anthropic/* API key route: when set, an
 # Anthropic organization spend-limit HTTP 400 seen by a Pi agent maps onto the
 # matching omp/claude organization row instead of being left unmapped.
-# [credits.pi]
+# Legacy table name: [credits.pi]
+# [credits.openai-api]
 # anthropic_organization = "Freedom Included"
 
 # Codex / OpenAI credits (the api-balance row): CodexBar reports a balance and no date, so

@@ -251,7 +251,7 @@ def load_overrides(
 
 def load_file_entry(path: Path, source: str, provider: str = OVERRIDE_PROVIDER) -> dict[str, Any] | None:
     """One structurally valid credit entry (no time rules), or None."""
-    return _load_file(path, source).get(provider)
+    return _load_file(path, source).get(CREDIT_PROVIDER_ALIASES.get(provider, provider))
 
 
 def load_grant_params(
@@ -262,7 +262,7 @@ def load_grant_params(
 
     The grant's parameters do not age, so the override's 7-day limit is not applied.
     """
-    entry = _load_file(overrides_path(), OVERRIDE_SOURCE).get(provider)
+    entry = load_file_entry(overrides_path(), OVERRIDE_SOURCE, provider)
     granted = parse_dt(entry.get("granted_at")) if entry else None
     if entry is not None and granted is not None:
         return float(entry["total_usd"]), granted, parse_dt(entry.get("expires_at"))
@@ -288,9 +288,10 @@ def _load_file(path: Path, source: str) -> dict[str, dict[str, Any]]:
         print("aiuse: ignoring credit overrides: not a JSON object", file=sys.stderr)
         return {}
     out: dict[str, dict[str, Any]] = {}
-    for provider, raw in data.items():
-        if provider not in CREDIT_PROVIDERS:
-            print(f"aiuse: ignoring credit override for unknown pool {str(provider)[:40]!r}", file=sys.stderr)
+    for key, raw in data.items():
+        provider = CREDIT_PROVIDER_ALIASES.get(key)
+        if provider is None:
+            print(f"aiuse: ignoring credit override for unknown pool {str(key)[:40]!r}", file=sys.stderr)
             continue
         if isinstance(raw, Mapping):
             raw = {**raw, "source": source}  # the file decides the source, never its content
@@ -299,7 +300,9 @@ def _load_file(path: Path, source: str) -> dict[str, dict[str, Any]]:
             print(f"aiuse: ignoring {provider} credit override: {why}", file=sys.stderr)
             continue
         entry["source"] = source
-        out[provider] = entry
+        # Keep the canonical entry authoritative when both spellings exist.
+        if provider not in out or key == provider:
+            out[provider] = entry
     return out
 
 

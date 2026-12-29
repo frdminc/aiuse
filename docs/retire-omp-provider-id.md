@@ -1,6 +1,7 @@
 # Design: Retire legacy `omp` internal provider ID (`#192`)
 
-**Status:** Approved design for [issue #192](https://github.com/frdminc/aiuse/issues/192) (drafted 2026-12-20; decisions finalized 2026-12-26)  
+**Status:** Phase A implemented. Approved design for [issue #192](https://github.com/frdminc/aiuse/issues/192) (drafted 2026-12-20; decisions finalized 2026-12-26)
+
 **Builds on:** [`taxonomy-migration-plan.md`](taxonomy-migration-plan.md) (Phase 2 shipped `vendor`, `pool_id: "anthropic:claude_api"`, `transports: ["pi"]`, and `POOL: claude-api`)
 
 ## 1. Context
@@ -85,6 +86,10 @@ Counts are from `rg` / `graft grep` against `main` (`86a17f2`, 2026-12-20).
    - Fix stale `PROVIDER_CLI_BINARIES["omp"]` (`"omp"` → `"pi"`).
    - Accept `[credits.claude-api]` alongside `[credits.omp]` and `[credits.openai-api]` alongside `[credits.pi]`, plus `claude-api` and `openai-api` in CLI commands (`set-credits`, `note-exhausted`, `gate`) and state loaders (agent notes, rate gates, credit overrides).
    - Update stale `omp TUI` wording in `models_hint`, `SEMANTICS`, and docs (retaining explicit legacy-alias notes).
+   - If both credit table names exist, the legacy table takes precedence as a unit. State loaders
+     accept both names and continue writing compatible `omp` / `pi` keys. Gate evidence and clear
+     tombstones are shared across aliases. The automatic shared-Claude-window gate applies to the
+     Claude API pool.
 2. **Phase B — `djbclark-ade` consumer cutover:**
    - Update `config/ade.toml` and `bin/route_agent.py` to match by `pool_id` (`"anthropic:claude_api"` and `"openai:openai_api"`) with `claude-api`/`omp` and `openai-api`/`pi` fallbacks while fleet hosts upgrade.
    - Drop the dead `omp_anthropic_ready()` (`~/.omp/agent/agent.db`) readiness probe once confirmed unused on all hosts.

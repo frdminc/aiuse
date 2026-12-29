@@ -620,7 +620,7 @@ exhausted`, `reading frozen`, `no reading` or `not usable`. The other Claude
   `~/.omp/agent/models.yml` (path override: `AIUSE_OMP_MODELS_YML`), requires the
   `omp` binary on PATH, never executes or emits the `apiKey` value, and has
   `source: "omp_models_yml"`, `pool_family: "openai_api"` and `models_hint:
-"omp TUI - OpenAI API key (platform credits): openai/gpt-* models"`.
+"OpenAI API key in legacy oh-my-pi records (platform credits): openai/gpt-* models"`.
   Both local routes have `headroom_percent: null` (omp records no balance:
   unknown, not 0), window `state: "unknown"` and an `api_key_pool` object
   `{usable, reason, enabled_credentials}` plus optional provider/source fields.
@@ -1439,7 +1439,7 @@ otherwise `resets_at` stays `null`:
 ### `omp` — an expiring dollar grant
 
 Added 2026-10-15. Provider `omp` (display name `omp`, `cli_binary` `omp`) is
-the Claude Platform API credit that ships with Max. The omp TUI spends it
+the Claude Platform API credit that ships with Max. Pi spends it
 through the Claude API. It is separate from the Claude 5h/weekly plan. Max
 20x deposits $200 and Max 5x deposits $100 each billing cycle; unused dollars
 expire at that reset. Source: CodexBar's Claude row

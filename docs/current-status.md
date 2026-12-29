@@ -118,7 +118,7 @@ in the same profile) and the frozen check loads 24.
 `late_cycle_remaining_summary` and the `--full` history section still parse
 up to 10,000 files.
 **omp (2026-10-15, released in 3.7.0):** Claude cloud-session credits
-(an expiring dollar grant, spent by the omp TUI through the Claude API) are a
+(an expiring dollar grant, spent by Pi through the Claude API) are a
 separate provider `omp`, derived from CodexBar's Claude row. The matrix has a
 new last column **OTHER** (omp `$left`, `Fable-cap`, wallets) and PACE
 now follows SCOPE; JSON carries `spent_usd`, `requires_operator_approval` and

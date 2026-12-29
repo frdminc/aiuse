@@ -30,7 +30,7 @@ Record that clock in config or with `aiuse set-credits omp` when collectors
 cannot see it:
 
 ```toml
-[credits.omp]
+[credits.claude-api]
 organization = "Freedom Included"
 grant_total_usd = 200
 granted_at = "2026-10-13"
@@ -126,7 +126,7 @@ only.
    `pool_family: "openai_api"`, internal key `omp_openai`, matrix scope
    `openai-api`), independent of the Claude grant and Anthropic key row.
    Claude shared-window gates and operator Claude-credit overrides do not
-   change it. Headroom stays unknown; models hint is `omp TUI - OpenAI API key
+   change it. Headroom stays unknown; models hint is `OpenAI API key in legacy oh-my-pi records
 (platform credits): openai/gpt-* models`.
 
 ## Rate-window gate, cache, disabling

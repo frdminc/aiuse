@@ -1058,6 +1058,17 @@ def plan_monthly_price(
     return _resolve_plan_price(meta, moment)
 
 
+def _credit_config_table(credits: Mapping[str, Any], provider: str) -> Mapping[str, Any] | None:
+    canonical = canonical_provider(provider)
+    alias = {"omp": "claude-api", "pi": "openai-api"}.get(canonical)
+    # Keep a complete legacy table authoritative when both spellings exist.
+    # Mixing fields could associate a grant with the wrong organization.
+    for key in (canonical, alias):
+        if key is not None and isinstance(table := credits.get(key), Mapping):
+            return table
+    return None
+
+
 def credit_grant_from_config(config: Any, provider: str) -> tuple[float, Any, Any] | None:
     """Configured promotional grant for ``omp`` / ``pi`` when the console/API omits dates.
 
@@ -1071,8 +1082,8 @@ def credit_grant_from_config(config: Any, provider: str) -> tuple[float, Any, An
     credits = config.get("credits")
     if not isinstance(credits, dict):
         return None
-    meta = credits.get(provider)
-    if not isinstance(meta, dict):
+    meta = _credit_config_table(credits, provider)
+    if meta is None:
         return None
     total = _positive_number(meta.get("grant_total_usd") or meta.get("total_usd"))
     granted = parse_dt(meta.get("granted_at"))
@@ -1177,8 +1188,8 @@ def credit_organization_name(config: Any, provider: str = "omp") -> str | None:
     credits = config.get("credits")
     if not isinstance(credits, dict):
         return None
-    meta = credits.get(provider)
-    if not isinstance(meta, dict):
+    meta = _credit_config_table(credits, provider)
+    if meta is None:
         return None
     for key in ("organization", "organization_name", "org", "org_name"):
         raw = meta.get(key)
@@ -1201,13 +1212,13 @@ def pi_anthropic_organization_name(config: Any) -> str | None:
     credits = config.get("credits")
     if not isinstance(credits, Mapping):
         return None
-    pi_meta = credits.get("pi")
+    pi_meta = _credit_config_table(credits, "pi")
     if isinstance(pi_meta, Mapping):
         for key in ("anthropic_organization", "organization", "organization_name", "org", "org_name"):
             raw = pi_meta.get(key)
             if isinstance(raw, str) and raw.strip():
                 return raw.strip()
-    omp_meta = credits.get("omp")
+    omp_meta = _credit_config_table(credits, "omp")
     if isinstance(omp_meta, Mapping):
         raw = omp_meta.get("pi_anthropic_organization")
         if isinstance(raw, str) and raw.strip():
