@@ -194,8 +194,8 @@ def _cursor_matrix_used_percent(
     return max(0.0, 100.0 - effective_left)
 
 
-# SCOPE names of the two OpenAI API wallet meters (pace.POOL_SCOPE_LABELS).
-_FUNDING_BALANCE = "api-balance"
+# Independently sourced Codex credit and Platform spend scopes.
+_CODEX_CREDITS_SCOPE = "codex-credits"
 _FUNDING_SPEND = "api-spend"
 
 # Codex limit-window reset counts; the old wording stays readable in cached snapshots.
@@ -835,6 +835,8 @@ def _api_inventory_note(account: AccountUsage) -> str:
     for window in account.windows:
         if window.reset_description:
             return window.reset_description
+    if canonical_provider(account.provider) == "omp":
+        return "API balance unknown"
     return "API"
 
 
@@ -1222,11 +1224,9 @@ def _services_needing_scope(rows: list[_MatrixRow]) -> set[str]:
     by_service: dict[str, set[str]] = {}
     for row in rows:
         by_service.setdefault(row.service, set()).add(row.scope)
-    # The OpenAI funding meters (balance, 30-day spend) can sit alone in their
-    # service, where a plain "more than one scope" test would hide the label
-    # that says which meter a row is. Always show those scopes.
-    funding = {_FUNDING_BALANCE, _FUNDING_SPEND}
-    return {service for service, scopes in by_service.items() if len(scopes) > 1 or scopes & funding}
+    # Keep these distinct labels visible even when either source is alone.
+    explicit = {_CODEX_CREDITS_SCOPE, _FUNDING_SPEND}
+    return {service for service, scopes in by_service.items() if len(scopes) > 1 or scopes & explicit}
 
 
 def _services_needing_account(rows: list[_MatrixRow]) -> set[str]:
@@ -2083,7 +2083,7 @@ def _build_matrix_rows(
                 # Compact on purpose: the narrow default matrix clamps notes to
                 # one line, so the slow/last-resort guidance must fit; the full
                 # notes still render in --json and --full.
-                note = "unlimited · slow — use sparingly / last resort"
+                note = "quota unknown · slow / last resort"
                 status_info = (account.raw or {}).get("status") or {}
                 if status_info.get("up") and status_info.get("latency_s") is not None:
                     note += f" · UP {float(status_info['latency_s']):.1f}s"
@@ -2141,12 +2141,14 @@ def _build_matrix_rows(
 
     _disambiguate_accounts(rows)
     rows.sort(key=lambda r: r.sort_key)
-    _pair_openai_funding(rows)
+    for row in rows:
+        if row.scope == _FUNDING_SPEND and (row.account_full or "").casefold() == "codexbar":
+            row.account = "—"  # No organization identity was reported.
     return rows
 
 
 _CODEX_ZERO_CREDITS = "↓ 0 credits"
-_CODEX_ZERO_UNVERIFIED = "credits unverified (Codex login shows 0)"
+_CODEX_ZERO_UNVERIFIED = "Codex login shows 0"
 
 
 def _codex_zero_credits_unverified(note: str | None) -> str | None:
@@ -2161,42 +2163,6 @@ def _codex_zero_credits_unverified(note: str | None) -> str | None:
     if note is not None and (note == _CODEX_ZERO_CREDITS or note.startswith(_CODEX_ZERO_CREDITS + " ")):
         return _CODEX_ZERO_UNVERIFIED + note[len(_CODEX_ZERO_CREDITS) :]
     return None
-
-
-def _pair_openai_funding(rows: list[_MatrixRow]) -> None:
-    """Show the two meters of one OpenAI API wallet as a pair.
-
-    The Codex credit balance (``api-balance``, reported under the ChatGPT
-    login) and the organization's 30-day spend (``api-spend``) meter the same
-    money (2026-12-19: a spent $200 Pro grant read as ``0 credits`` on one
-    row and ``200u`` on another, under different POOL names). Display only:
-    the balance row moves under POOL ``openai-api`` next to the spend row,
-    the spend row's ACCT drops the collector name CodexBar (it is not an
-    account), and each says which row it pairs with.
-    """
-    for row in rows:
-        if row.scope == _FUNDING_SPEND and (row.account_full or "").casefold() == "codexbar":
-            row.account = "—"
-    balance = [r for r in rows if r.scope == _FUNDING_BALANCE]
-    spend = [r for r in rows if r.scope == _FUNDING_SPEND]
-    if len(balance) != 1 or len(spend) != 1:
-        return  # several orgs or logins: no way to say which pairs
-    bal, sp = balance[0], spend[0]
-    bal.service = sp.service
-    # The pairing is a guess about where the money sits, never a measurement; an
-    # unverified zero must not read as the spend row's funds being known empty.
-    maybe = "maybe " if (bal.note or "").startswith(_CODEX_ZERO_UNVERIFIED) else ""
-    tag_bal, tag_sp = f"{maybe}same funds as {_FUNDING_SPEND}", f"{maybe}same funds as {_FUNDING_BALANCE}"
-    if bal.note:
-        bal.note = f"{bal.note} · {tag_bal}"
-    else:
-        bal.tail_note = f"{bal.tail_note} · {tag_bal}" if bal.tail_note else tag_bal
-    if sp.note:
-        sp.note = f"{sp.note} · {tag_sp}"
-    else:
-        sp.tail_note = f"{sp.tail_note} · {tag_sp}" if sp.tail_note else tag_sp
-    rows.remove(bal)
-    rows.insert(rows.index(sp) + 1, bal)
 
 
 def _row_from_alert(

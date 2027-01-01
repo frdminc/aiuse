@@ -98,7 +98,7 @@ def collect_sipb(
     config_url = f"{base_url}/config"
     models_url = f"{base_url}/models"
 
-    notes = ["SIPB LLMs (MIT): Unlimited quota.", "Slow (shared GPU) — use sparingly / as a last resort."]
+    notes = ["SIPB LLMs (MIT): Quota not measured.", "Slow (shared GPU) — use sparingly / as a last resort."]
 
     if ignore_expired_certificates:
         notes.append(

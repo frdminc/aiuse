@@ -1,6 +1,6 @@
 # Codex / OpenAI credits: expiry countdown
 
-The matrix `api-balance` row is the Codex CLI `credits` balance. CodexBar reports a
+The matrix `codex-credits` row is the Codex CLI `credits` balance, not the Platform API wallet. CodexBar reports a
 remaining figure and no date, so by default the row reads `monthly grant, date unset` on a
 ChatGPT Pro or Business plan (the API subscription benefit refills at renewal) and
 `prepaid (no reset)` otherwise. Record the date yourself in the config to get a day

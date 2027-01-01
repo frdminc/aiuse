@@ -159,7 +159,7 @@ enabled = false
 
 [collectors.sipb]
 # MIT SIPB LLM server (llms-dev-1.mit.edu). Opt-in only.
-# Unlimited quota but very slow (shared GPU) — use sparingly / as a last resort.
+# Quota is not measured; slow (shared GPU) — use sparingly / as a last resort.
 # Requires MITnet or VPN. Set MIT_SIPB_API_KEY (or secretspec) for auth'd models.
 # enabled = false
 

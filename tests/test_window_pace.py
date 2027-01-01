@@ -107,7 +107,7 @@ def test_long_nonquota_notes_do_not_shift_fixed_columns():
     codex = next(line for line in baseline.splitlines() if "openai" in line)
     sipb = next(line for line in baseline.splitlines() if "mit-sipb" in line)
     first_data = header.index("PACE")
-    assert sipb[first_data:].startswith("* [unlimited")
+    assert sipb[first_data:].startswith("* [quota unknown")
     assert "PACE" in header
     assert "last resort" in sipb
     # The note's length does not move the quota row's clock columns.

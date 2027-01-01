@@ -127,11 +127,20 @@ def test_set_credits_accepts_claude_api_and_openai_api(tmp_path, monkeypatch, ca
     from aiuse import credits_override as co
 
     monkeypatch.setattr(co, "overrides_path", lambda: tmp_path / "credit-overrides.json")
+    now = datetime(2026, 12, 31, 12, 0, tzinfo=UTC)
+    monkeypatch.setattr(co, "utcnow", lambda: now)
     rc = co.run_set_credits(["claude-api", "--remaining", "50", "--total", "100", "--expires", "2027-01-01"])
     assert rc == 0
     out = capsys.readouterr().out
     assert "recorded: claude-api $50.00 of $100.00 left" in out
     assert co.load_overrides()["omp"]["remaining_usd"] == 50.0
+    rc = co.run_set_credits(["openai-api", "--remaining", "25", "--total", "100", "--expires", "2027-01-01"])
+    assert rc == 0
+    assert "recorded: openai-api $25.00 of $100.00 left" in capsys.readouterr().out
+    overrides = co.load_overrides()
+    assert overrides["omp"]["remaining_usd"] == 50.0
+    assert overrides["pi"]["remaining_usd"] == 25.0
+    assert co.load_overrides(now=datetime(2027, 1, 1, tzinfo=UTC)) == {}
 
 
 def test_codexbar_parses_reset_credits_confidence_and_zai_rate():
