@@ -414,17 +414,17 @@ def test_codex_openai_api_row_hides_reset_credits_and_explains_no_reset():
     # A count of Codex limit-window resets, not dollars (2026-12-19: "1 reset
     # credits" beside a dollar balance read as money).
     assert by_scope["codex"].tail_note == "3 limit resets"
-    assert by_scope["api-balance"].tail_note is None
+    assert by_scope["codex-credits"].tail_note is None
     # A Pro plan's API credits refill monthly: never "no reset".
     # Zero on the Codex login is not a measured API wallet (2026-12-22).
-    assert by_scope["api-balance"].note == "credits unverified (Codex login shows 0) · monthly grant, date unset"
+    assert by_scope["codex-credits"].note == "Codex login shows 0 · monthly grant, date unset"
 
     text = render_clock_matrix([], snapshot=snap, color=False, width=200)
-    api_line = _row_line(text, "api-balance")
-    sub_line = next(line for line in text.splitlines() if "openai" in line and "api-balance" not in line)
+    api_line = _row_line(text, "codex-credits")
+    sub_line = next(line for line in text.splitlines() if "openai" in line and "codex-credits" not in line)
     assert "3 limit resets" in sub_line
     assert "3 limit resets" not in api_line
-    assert "* [credits unverified (Codex login shows 0) · monthly grant, date unset]" in api_line
+    assert "* [Codex login shows 0 · monthly grant, date unset]" in api_line
     assert "no reset" not in api_line
 
 
@@ -458,7 +458,7 @@ def test_codex_limit_resets_old_note_wording_and_non_monthly_plan():
     rows = _build_matrix_rows([], Snapshot(collected_at=now, accounts=[codex]), {})
     by_scope = {row.scope: row for row in rows}
     assert by_scope["codex"].tail_note == "2 limit resets"
-    assert by_scope["api-balance"].note == "↓ 12.5 credits · prepaid (no reset)"
+    assert by_scope["codex-credits"].note == "↓ 12.5 credits · prepaid (no reset)"
 
 
 def test_codex_openai_api_row_shows_expiry_countdown_when_configured():
@@ -482,7 +482,7 @@ def test_codex_openai_api_row_shows_expiry_countdown_when_configured():
     snap = Snapshot(collected_at=now, accounts=[codex])
     rows = _build_matrix_rows([], snap, {})
     by_scope = {row.scope: row for row in rows}
-    assert by_scope["api-balance"].note == "↓ 62.55 credits · expires in ~251d 12h"
+    assert by_scope["codex-credits"].note == "↓ 62.55 credits · expires in ~251d 12h"
 
 
 def test_empty_codex_openai_api_row_keeps_expiry_as_note():
@@ -505,12 +505,12 @@ def test_empty_codex_openai_api_row_keeps_expiry_as_note():
     )
     snap = Snapshot(collected_at=now, accounts=[codex])
     rows = _build_matrix_rows([], snap, {})
-    row = next(row for row in rows if row.scope == "api-balance")
+    row = next(row for row in rows if row.scope == "codex-credits")
     assert not row.clocks
-    assert row.note == "credits unverified (Codex login shows 0) · expires in ~7d 12h"
+    assert row.note == "Codex login shows 0 · expires in ~7d 12h"
     assert row.queue_score is None, "an unverified zero is not an 'empty' verdict"
-    assert "* [credits unverified (Codex login shows 0) · expires in ~7d 12h]" in _row_line(
-        render_clock_matrix([], snapshot=snap, color=False, width=200), "api-balance"
+    assert "* [Codex login shows 0 · expires in ~7d 12h]" in _row_line(
+        render_clock_matrix([], snapshot=snap, color=False, width=200), "codex-credits"
     )
 
 
@@ -563,27 +563,44 @@ def _funding_snapshot(*, second_codex: bool = False) -> Snapshot:
     return Snapshot(collected_at=now, accounts=accounts)
 
 
-def test_openai_api_balance_and_spend_rows_are_paired_under_one_pool():
-    # 2026-12-19: one $200 wallet read as "openai api-credits 0 credits" and
-    # "openai-api CodexBar org-payg 200u", with nothing tying the two rows.
-    rows = _build_matrix_rows([], _funding_snapshot(), {"plans": {"pi": {"monthly_spend_limit": 200}}})
-    scopes = [row.scope for row in rows]
-    spend_at = scopes.index("api-spend")
-    assert scopes[spend_at + 1] == "api-balance", "the balance row sits right under the spend row"
-    spend, balance = rows[spend_at], rows[spend_at + 1]
-    assert spend.service == balance.service == "openai-api"
+def test_openai_platform_spend_and_codex_login_credit_are_separate():
+    snap = _funding_snapshot()
+    rows = _build_matrix_rows([], snap, {"plans": {"pi": {"monthly_spend_limit": 200}}})
+    spend = next(row for row in rows if row.scope == "api-spend")
+    balance = next(row for row in rows if row.scope == "codex-credits")
+    assert (spend.service, balance.service) == ("openai-api", "openai")
     assert spend.account == "—"  # CodexBar is the collector, not an account
-    # The pairing is adjacency, not proof: a zero login count may sit beside a funded API grant.
-    assert balance.note is not None and balance.note.endswith("· maybe same funds as api-spend")
-    assert "maybe same funds as api-balance" in ((spend.tail_note or "") + (spend.note or ""))
-    assert spend.queue_score is None and balance.queue_score is None, "neither row claims 'empty'"
-    codex_row = next(row for row in rows if row.scope == "codex")
-    assert codex_row.service == "openai"
-    text = render_clock_matrix([], snapshot=_funding_snapshot(), color=False, width=220)
-    assert "org-payg" not in text and "api-credits" not in text
+    assert spend.queue_score is None and balance.queue_score is None
+    text = render_clock_matrix([], snapshot=snap, color=False, width=220)
+    assert "same funds" not in text
+    assert "last 30d" in _row_line(text, "api-spend")
+    assert "Codex login shows 0" in _row_line(text, "codex-credits")
+    assert "API balance unknown" not in _row_line(text, "codex-credits")
 
 
-def test_openai_funding_pair_keeps_plain_same_funds_tag_for_a_positive_count():
+@pytest.mark.parametrize("grant_account", ["user@example.com", "different@example.com"])
+def test_zero_codex_login_does_not_describe_separate_verified_platform_grant(grant_account):
+    snap = _funding_snapshot()
+    snap.accounts.append(
+        AccountUsage(
+            provider="pi",
+            source="operator-override",
+            account=grant_account,
+            billing_kind=BillingKind.PREPAID_BALANCE,
+            balance_usd=123.45,
+        )
+    )
+    rows = _build_matrix_rows([], snap, {})
+    login = next(r for r in rows if r.scope == "codex-credits")
+    grant = next(r for r in rows if r.service == "openai-api" and r.account_full == grant_account)
+    assert login.note == "Codex login shows 0 · monthly grant, date unset"
+    assert login.queue_score is None
+    assert grant.note is not None and "123.45" in grant.note
+    assert next(r for r in rows if r.scope == "api-spend").account == "—"
+    assert "same funds" not in render_clock_matrix([], snapshot=snap, color=False, width=220)
+
+
+def test_positive_codex_credits_do_not_populate_platform_balance():
     snap = _funding_snapshot()
     codex = next(a for a in snap.accounts if a.provider == "codex")
     codex.credits_remaining = 62.55
@@ -592,15 +609,60 @@ def test_openai_funding_pair_keeps_plain_same_funds_tag_for_a_positive_count():
             window.remaining_percent = None
             window.raw = {"credits_remaining": 62.55}
     rows = _build_matrix_rows([], snap, {})
-    balance = next(row for row in rows if row.scope == "api-balance")
+    balance = next(row for row in rows if row.scope == "codex-credits")
     assert balance.note is not None and "62.55 credits" in balance.note
-    assert balance.note.endswith("· same funds as api-spend") and "maybe" not in balance.note
+    assert balance.service == "openai"
+    assert "same funds" not in balance.note
 
 
-def test_openai_funding_rows_are_not_paired_when_the_balance_is_ambiguous():
+def test_multiple_codex_logins_stay_separate_from_platform_spend():
     rows = _build_matrix_rows([], _funding_snapshot(second_codex=True), {})
-    balances = [row for row in rows if row.scope == "api-balance"]
+    balances = [row for row in rows if row.scope == "codex-credits"]
     assert len(balances) == 2
     assert all(row.service == "openai" for row in balances)
     assert not any("same funds" in ((row.note or "") + (row.tail_note or "")) for row in rows)
     assert next(row for row in rows if row.scope == "api-spend").account == "—"
+
+
+def test_sipb_liveness_is_not_a_quota_measurement():
+    now = utcnow()
+    row = AccountUsage(source="sipb", provider="sipb", raw={"status": {"up": True, "latency_s": 0.1}})
+    text = render_clock_matrix([], snapshot=Snapshot(collected_at=now, accounts=[row]), color=False, width=160)
+    assert "quota unknown" in text
+    assert "UP 0.1s" in text
+    assert "last resort" in text
+    assert "unlimited" not in text
+
+
+def test_cli_displays_five_quota_sources_without_inventing_funding(monkeypatch, capsys):
+    from aiuse import cli
+    from aiuse.models import BillingKind
+
+    snapshot = _funding_snapshot()
+    snapshot.accounts.extend(
+        [
+            AccountUsage(source="codexbar", provider="omp", account="Example Org", billing_kind=BillingKind.PAYG_API),
+            AccountUsage(
+                source="rfab",
+                provider="rfab",
+                balance_usd=12.34,
+                billing_kind=BillingKind.PREPAID_BALANCE,
+                requires_operator_approval=True,
+            ),
+            AccountUsage(source="sipb", provider="sipb", raw={"status": {"up": True, "latency_s": 0.1}}),
+        ]
+    )
+    monkeypatch.setattr(cli, "check_dependencies", lambda _cfg: [])
+    monkeypatch.setattr(cli, "should_persist_snapshots", lambda _cfg: False)
+    monkeypatch.setattr(cli, "run_collectors", lambda _cfg: snapshot)
+    monkeypatch.setattr(cli, "maybe_local_runtime_alerts", lambda *_a, **_kw: [])
+    monkeypatch.setenv("COLUMNS", "220")
+    assert cli.main(["--no-tui", "--no-color", "-q"]) in (0, 2)
+    out = capsys.readouterr().out
+    assert "API balance unknown" in _row_line(out, "claude-api")
+    assert "last 30d" in _row_line(out, "api-spend")
+    assert "Codex login shows 0" in _row_line(out, "codex-credits")
+    assert "same funds" not in out
+    assert "12.34" in _row_line(out, "rfab")
+    assert "operator" in _row_line(out, "rfab").lower()
+    assert "quota unknown" in _row_line(out, "mit-sipb-llms")

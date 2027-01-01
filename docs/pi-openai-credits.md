@@ -116,17 +116,14 @@ aiuse set-credits pi --remaining 140 --total 200 --granted 2026-12-16 --expires 
 A recorded grant is shown as `↓ $140.00/$200.00 plan`; the trailing spend stays
 informational.
 
-### The `api-balance` row is the Codex login's credit count
+### The `codex-credits` row is separate from Platform billing
 
-The matrix `api-balance` row is CodexBar's `codex` credit count for the ChatGPT
-login, not the OpenAI Platform wallet that the organization cost meter spends
-from. A **zero** there therefore proves nothing about API funds (a Pro API grant
-can sit beside it), and no collector or `set-credits` path verifies that wallet
-for `codex`. A zero is rendered `credits unverified (Codex login shows 0)`, the
-row sits in the `n/a` band instead of `empty`, and the pairing tag reads
-`maybe same funds as api-spend`. A positive count is shown as reported, with the
-plain `same funds` tag. The JSON `credits_remaining` and the window's routing
-state for the Codex login are unchanged.
+The matrix labels CodexBar’s ChatGPT login credit count as `codex-credits` under
+`openai`. A zero on the login does not show whether the organization has an
+OpenAI Platform grant. The organization’s rolling cost meter remains
+`openai-api / api-spend`; neither row implies the two have shared funds.
+Record verified API grant figures via the separate Platform workflow above.
+The JSON credit fields and routing are unchanged.
 
 The reader follows all pages and rejects malformed/non-USD costs, negative
 adjustments needing reconciliation, repeated buckets/cursors, empty reports,

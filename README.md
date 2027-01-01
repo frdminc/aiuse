@@ -597,7 +597,7 @@ API-equivalent cost estimates (use ccusage-class tools for local burn, not plan 
 
 ## OpenAI API credits (`openai-api`, legacy `pi`): independent grant accounting
 
-OpenAI API organization spend uses `POOL` `openai-api` (`SCOPE` `api-spend`), never Codex subscription quota (`POOL` `openai`, `SCOPE` `codex`). The Codex CLI prepaid credit balance is its own row, `POOL` `openai` with `SCOPE` `api-balance`.
+OpenAI API organization spend uses `POOL` `openai-api` (`SCOPE` `api-spend`), never Codex subscription quota (`POOL` `openai`, `SCOPE` `codex`). The Codex CLI prepaid credit balance is its own row, `POOL` `openai` with `SCOPE` `codex-credits`.
 Verified console grants can be recorded with `aiuse set-credits openai-api` (or `pi`); an optional
 organization Admin API cost refresh derives a conservative estimate, not a live
 cash balance. Missing funding data remains unknown. See

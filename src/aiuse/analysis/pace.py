@@ -497,7 +497,7 @@ POOL_SCOPE_LABELS = {
     "omp_claude": "—",
     "omp_openai": "openai-api",
     "pi_codex_api": "api-spend",
-    "codex_openai_api": "api-balance",
+    "codex_openai_api": "codex-credits",
     "cursor_total": "total",
     "cursor_third_party": "3rd-party",
     "cursor_auto": "auto",

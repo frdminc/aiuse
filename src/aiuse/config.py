@@ -325,7 +325,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         },
         "sipb": {
             "name": "MIT SIPB LLMs",
-            "notes": "Free unlimited MIT SIPB endpoint; slow — use sparingly / last resort.",
+            "notes": "MIT SIPB endpoint; quota not measured; slow — use sparingly / last resort.",
         },
     },
     # Per-service headroom floors (schema 1.8): an ADVISORY reserve a consumer
