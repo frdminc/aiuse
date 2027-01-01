@@ -90,6 +90,65 @@ def test_projection_is_recomputed_not_carried_over_from_a_stored_value():
     assert "projected_remaining_percent" not in window
 
 
+def test_projection_normalizes_equivalent_read_and_reset_timezones():
+    now = READ_AT + timedelta(minutes=11)
+    expected = _five_hour(47.0)
+    project_window(expected, read_at=READ_AT, now=now)
+    offset = timezone(timedelta(hours=-5))
+    for read_at, current, reset in (
+        (READ_AT.replace(tzinfo=None), now.replace(tzinfo=None), RESETS.replace(tzinfo=None)),
+        (READ_AT.astimezone(offset), now.astimezone(offset), RESETS.astimezone(offset)),
+    ):
+        window = _five_hour(47.0, resets=reset)
+        project_window(window, read_at=read_at, now=current)
+        assert window["projected_remaining_percent"] == expected["projected_remaining_percent"]
+        assert window["projected_exhausted_at"] == expected["projected_exhausted_at"]
+
+
+def test_projection_invalid_input_clears_stale_values():
+    now = READ_AT + timedelta(minutes=11)
+    for field, value in (
+        ("remaining_percent", float("nan")),
+        ("remaining_percent", True),
+        ("remaining_percent", "53"),
+        ("remaining_percent", 10**400),
+        ("window_minutes", float("inf")),
+        ("window_minutes", 10**400),
+        ("resets_at", "0001-01-01T00:00:00+01:00"),
+    ):
+        window = _five_hour(47.0)
+        window.update({field: value, "projected_remaining_percent": 5, "projected_exhausted_at": "stale"})
+        project_window(window, read_at=READ_AT, now=now)
+        assert "projected_remaining_percent" not in window
+        assert "projected_exhausted_at" not in window
+
+
+def test_projection_measurement_precedence_and_fallback():
+    now = READ_AT + timedelta(minutes=11)
+    expected = _five_hour(47.0)
+    project_window(expected, read_at=READ_AT, now=now)
+    fallback = _five_hour(47.0)
+    del fallback["remaining_percent"]
+    contradictory = _five_hour(47.0)
+    contradictory["used_percent"] = 99.0
+    for window in (fallback, contradictory):
+        project_window(window, read_at=READ_AT, now=now)
+        assert window["projected_remaining_percent"] == expected["projected_remaining_percent"]
+        assert window["projected_exhausted_at"] == expected["projected_exhausted_at"]
+    assert "remaining_percent" not in fallback
+    assert contradictory["used_percent"] == 99.0
+    assert contradictory["remaining_percent"] == 53.0
+
+
+def test_projection_invalid_used_fallback_clears_stale_output():
+    window = _five_hour(47.0)
+    del window["remaining_percent"]
+    window.update(used_percent=float("inf"), projected_remaining_percent=5, projected_exhausted_at="stale")
+    project_window(window, read_at=READ_AT, now=READ_AT + timedelta(minutes=11))
+    assert "projected_remaining_percent" not in window
+    assert "projected_exhausted_at" not in window
+
+
 # ── pool entries ────────────────────────────────────────────────────────────
 
 

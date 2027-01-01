@@ -18,7 +18,7 @@ snapshot-shaped dicts (no I/O) so live ``--json``, the on-disk cache,
 from __future__ import annotations
 
 import math
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Iterable, Mapping
 
 from aiuse.analysis.ceilings import window_is_ceiling
@@ -357,29 +357,52 @@ def project_window(window: dict[str, Any], *, read_at: datetime | None, now: dat
     """
     window.pop("projected_remaining_percent", None)
     window.pop("projected_exhausted_at", None)
-    minutes = window.get("window_minutes")
-    resets = parse_dt(window.get("resets_at"))
-    rem = window_remaining(window)
-    if (
-        read_at is None
-        or resets is None
-        or rem is None
-        or not isinstance(minutes, (int, float))
-        or isinstance(minutes, bool)
-        or not 0 < minutes <= PROJECTION_MAX_WINDOW_MINUTES
-        or window.get("state") in ("exhausted", "blocked")
-        or now >= resets
-    ):
+    try:
+        minutes = finite_number(window.get("window_minutes"))
+        resets = parse_dt(window.get("resets_at"))
+        raw_rem = window.get("remaining_percent")
+        if raw_rem is not None:
+            rem = finite_number(raw_rem)
+        else:
+            used_measurement = finite_number(window.get("used_percent"))
+            rem = max(0.0, 100.0 - used_measurement) if used_measurement is not None else None
+        if not isinstance(read_at, datetime) or not isinstance(now, datetime):
+            return
+        # Treat naive timestamps as UTC, as parse_dt does for ISO strings.
+        read_at = (
+            read_at.replace(tzinfo=timezone.utc) if read_at.utcoffset() is None else read_at.astimezone(timezone.utc)
+        )
+        now = now.replace(tzinfo=timezone.utc) if now.utcoffset() is None else now.astimezone(timezone.utc)
+        if (
+            resets is None
+            or rem is None
+            or not 0 <= rem <= 100
+            or minutes is None
+            or not 0 < minutes <= PROJECTION_MAX_WINDOW_MINUTES
+            or window.get("state") in ("exhausted", "blocked")
+            or now >= resets
+        ):
+            return
+        used = 100.0 - rem
+        span = minutes * 60.0
+        elapsed = (read_at - (resets - timedelta(seconds=span))).total_seconds()
+        age = (now - read_at).total_seconds()
+        if (
+            used <= 0
+            or elapsed <= 0
+            or elapsed < span * PROJECTION_MIN_ELAPSED_FRACTION
+            or age < PROJECTION_MIN_AGE_SECONDS
+        ):
+            return
+        rate = used / elapsed  # percent per second
+        projected = rem - rate * age
+        seconds_left = rem / rate
+        if not all(math.isfinite(value) for value in (rate, projected, seconds_left)):
+            return
+        exhausted_at = read_at + timedelta(seconds=seconds_left)
+    except (OverflowError, ValueError, OSError, ZeroDivisionError):
         return
-    used = 100.0 - rem
-    span = float(minutes) * 60.0
-    elapsed = (read_at - (resets - timedelta(seconds=span))).total_seconds()
-    age = (now - read_at).total_seconds()
-    if used <= 0 or elapsed < span * PROJECTION_MIN_ELAPSED_FRACTION or age < PROJECTION_MIN_AGE_SECONDS:
-        return
-    rate = used / elapsed  # percent per second
-    window["projected_remaining_percent"] = round(max(0.0, rem - rate * age), 1)
-    exhausted_at = read_at + timedelta(seconds=rem / rate)
+    window["projected_remaining_percent"] = round(max(0.0, projected), 1)
     if exhausted_at < resets:
         window["projected_exhausted_at"] = exhausted_at.isoformat()
 
