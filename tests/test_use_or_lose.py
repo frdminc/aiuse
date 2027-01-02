@@ -1632,3 +1632,478 @@ def test_value_multiplier_still_scales_an_accounts_own_price():
     (alert,) = analyze_use_or_lose(snap, cfg)
     five_hour_share = 300 / (16 * 30.44 * 60)
     assert alert.flexibility_profile.value_at_risk_usd == pytest.approx(200 * five_hour_share * 1.4 * 0.95, abs=0.01)
+
+
+# --- Hardening guards: non-finite values, bools, MappingProxyType, tz, overflow ---
+
+
+@pytest.mark.parametrize(
+    "bad_mult",
+    [False, True, "bad", None, 10**400, float("nan"), float("inf"), float("-inf"), -2.0],
+)
+def test_window_value_multiplier_rejects_invalid_and_bool_values(bad_mult: object):
+    from types import MappingProxyType
+
+    from aiuse.analysis.use_or_lose import window_value_multiplier
+
+    meta = MappingProxyType({"value_multiplier": MappingProxyType({"5h": bad_mult})})
+    assert window_value_multiplier(meta, 300) == 1.0
+
+
+def test_window_value_multiplier_accepts_mapping_proxy_and_normalizes_neg_zero():
+    import math
+    from types import MappingProxyType
+
+    from aiuse.analysis.use_or_lose import window_value_multiplier
+
+    meta = MappingProxyType({"value_multiplier": MappingProxyType({"5h": 1.4, "weekly": -0.0})})
+    assert window_value_multiplier(meta, 300) == 1.4
+    zero = window_value_multiplier(meta, 10080)
+    assert zero == 0.0
+    assert math.copysign(1.0, zero) == 1.0
+    assert window_value_multiplier(meta, True) == 1.0
+    assert window_value_multiplier(meta, 0) == 1.0
+    assert window_value_multiplier(meta, -10) == 1.0
+
+
+def test_compute_value_at_risk_guards_nonfinite_bool_and_overflow():
+    import math
+    from typing import Any
+
+    bad_vals: list[Any] = [float("nan"), float("inf"), float("-inf"), True, False, "bad", 10**400, None]
+    for bad in bad_vals:
+        assert (
+            _compute_value_at_risk(remaining=bad, window_minutes=300, monthly_price=20.0, waking_hours_per_day=16)
+            == 0.0
+        )
+        assert (
+            _compute_value_at_risk(remaining=50.0, window_minutes=bad, monthly_price=20.0, waking_hours_per_day=16)
+            == 0.0
+        )
+        assert (
+            _compute_value_at_risk(remaining=50.0, window_minutes=300, monthly_price=bad, waking_hours_per_day=16)
+            == 0.0
+        )
+        assert (
+            _compute_value_at_risk(remaining=50.0, window_minutes=300, monthly_price=20.0, waking_hours_per_day=bad)
+            == 0.0
+        )
+        assert (
+            _compute_value_at_risk(
+                remaining=50.0,
+                window_minutes=300,
+                monthly_price=20.0,
+                waking_hours_per_day=16,
+                value_multiplier=bad,
+            )
+            == 0.0
+        )
+    # Overflow product and huge waking hours
+    assert (
+        _compute_value_at_risk(
+            remaining=100.0,
+            window_minutes=44640,
+            monthly_price=1e308,
+            waking_hours_per_day=16,
+            value_multiplier=10.0,
+        )
+        == 0.0
+    )
+    assert (
+        _compute_value_at_risk(
+            remaining=100.0,
+            window_minutes=300,
+            monthly_price=20.0,
+            waking_hours_per_day=1e308,
+        )
+        == 0.0
+    )
+    # -0.0 normalization
+    zero = _compute_value_at_risk(
+        remaining=50.0,
+        window_minutes=300,
+        monthly_price=20.0,
+        waking_hours_per_day=16,
+        value_multiplier=-0.0,
+    )
+    assert zero == 0.0
+    assert math.copysign(1.0, zero) == 1.0
+
+
+@pytest.mark.parametrize("bad_flex", ["bad", float("nan"), float("inf"), float("-inf"), True, False, 10**400, None])
+def test_classify_flexibility_guards_malformed_values_and_mappings(bad_flex: object):
+    from types import MappingProxyType
+
+    cfg = MappingProxyType(
+        {
+            "consumption_flexibility_defaults": MappingProxyType({"5h": bad_flex}),
+            "provider_overrides": MappingProxyType(
+                {"claude": MappingProxyType({"5h": MappingProxyType({"flexibility": bad_flex})})}
+            ),
+        }
+    )
+    cls, score = _classify_flexibility(window_minutes=300, provider="claude", config=cfg)
+    assert cls == FlexibilityClass.SEMI_THROTTLED
+    assert score == 0.5
+
+
+def test_classify_flexibility_falls_back_on_non_mapping_config():
+    from typing import Any
+
+    bad_configs: list[Any] = [None, "bad", 123, ["list"]]
+    for bad_cfg in bad_configs:
+        cls, score = _classify_flexibility(window_minutes=300, provider="claude", config=bad_cfg)
+        assert cls == FlexibilityClass.SEMI_THROTTLED
+        assert score == 0.5
+
+
+def test_classify_flexibility_bad_override_falls_back_to_valid_default():
+    from types import MappingProxyType
+
+    cfg = MappingProxyType(
+        {
+            "consumption_flexibility_defaults": MappingProxyType({"5h": 0.95}),
+            "provider_overrides": MappingProxyType(
+                {"claude": MappingProxyType({"5h": MappingProxyType({"flexibility": "bad"})})}
+            ),
+        }
+    )
+    cls, score = _classify_flexibility(window_minutes=300, provider="claude", config=cfg)
+    assert cls == FlexibilityClass.BURSTABLE
+    assert score == 0.95
+
+
+@pytest.mark.parametrize(
+    "bad_days",
+    [None, float("nan"), float("inf"), float("-inf"), True, False, "bad", 10**400],
+)
+def test_human_when_guards_nonfinite_and_bool(bad_days: object):
+    from typing import Any
+
+    val: Any = bad_days
+    assert _human_when(val) == "on an unknown schedule"
+    assert _human_when(val, estimated=True) == "on an unknown schedule"
+
+
+def test_human_when_handles_neg_zero_and_extreme_hours():
+    assert _human_when(-0.0) == "in 0h"
+    assert _human_when(-1e308) == "on an unknown schedule"
+
+
+def test_score_multi_dimension_guards_nonfinite_and_normalizes_neg_zero():
+    import math
+    from typing import Any
+
+    bad_any: Any = float("nan")
+    profile = FlexibilityProfile(
+        flexibility_class=FlexibilityClass.BURSTABLE,
+        consumption_flexibility=bad_any,
+        value_at_risk_usd=float("inf"),
+    )
+    urgency, score = _score_multi_dimension(
+        profile=profile,
+        remaining=50.0,
+        days=float("nan"),
+        monthly_price=float("inf"),
+    )
+    assert urgency == Urgency.NONE
+    assert math.isfinite(score)
+    assert score == pytest.approx(5.625)
+
+    # Non-finite or bool remaining -> NONE, 0.0
+    for rem in (float("nan"), float("inf"), float("-inf"), True, False, 10**400):
+        rem_val: Any = rem
+        assert _score_multi_dimension(profile=profile, remaining=rem_val, days=1.0) == (Urgency.NONE, 0.0)
+
+    # Mixed naive earliest_start_calendar against aware utcnow
+    naive_past = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(hours=1)
+    throttled = FlexibilityProfile(
+        flexibility_class=FlexibilityClass.THROTTLED,
+        consumption_flexibility=0.0,
+        value_at_risk_usd=2.0,
+        earliest_start_calendar=naive_past,
+    )
+    urg, sc = _score_multi_dimension(profile=throttled, remaining=40.0, days=0.5)
+    assert math.isfinite(sc)
+    assert urg in (Urgency.HIGH, Urgency.MEDIUM)
+
+    # -0.0 normalization in _score_multi_dimension and _redistribute_weights
+    zero_profile = FlexibilityProfile(
+        flexibility_class=FlexibilityClass.BURSTABLE,
+        consumption_flexibility=1.0,
+        value_at_risk_usd=-0.0,
+    )
+    z_urg, z_score = _score_multi_dimension(profile=zero_profile, remaining=50.0, days=None, monthly_price=20.0)
+    assert z_urg == Urgency.NONE
+    assert z_score == 0.0
+    assert math.copysign(1.0, z_score) == 1.0
+    assert _redistribute_weights(float("nan")) == (0.425, 0.15, 0.425)
+    assert all(math.copysign(1.0, w) == 1.0 for w in _redistribute_weights(1.0))
+
+
+def test_analyze_use_or_lose_mixed_naive_aware_and_extreme_dates(monkeypatch):
+    # Case 1: naive utcnow() + offset-aware non-UTC resets_at
+    fixed_naive = datetime(2026, 12, 20, 12, 0, 0)
+    monkeypatch.setattr("aiuse.analysis.use_or_lose.utcnow", lambda: fixed_naive)
+    plus_two = timezone(timedelta(hours=2))
+    snap = Snapshot(
+        collected_at=fixed_naive,
+        accounts=[
+            AccountUsage(
+                source="test",
+                provider="claude",
+                billing_kind=BillingKind.SUBSCRIPTION_WINDOW,
+                windows=[
+                    QuotaWindow(
+                        label="Weekly",
+                        used_percent=10.0,
+                        remaining_percent=90.0,
+                        resets_at=datetime(2026, 12, 23, 14, 0, 0, tzinfo=plus_two),
+                        window_minutes=10080,
+                    ),
+                    QuotaWindow(
+                        label="Extreme",
+                        used_percent=10.0,
+                        remaining_percent=90.0,
+                        resets_at=datetime.min.replace(tzinfo=timezone(timedelta(hours=1))),
+                        window_minutes=10080,
+                    ),
+                ],
+            )
+        ],
+    )
+    alerts = analyze_use_or_lose(snap, _pace_cfg())
+    assert any(a.window_label == "Weekly" and a.kind == "burn" for a in alerts)
+
+    # Case 2: aware utcnow() + naive resets_at
+    fixed_aware = datetime(2026, 12, 20, 12, 0, 0, tzinfo=timezone.utc)
+    monkeypatch.setattr("aiuse.analysis.use_or_lose.utcnow", lambda: fixed_aware)
+    snap2 = Snapshot(
+        collected_at=fixed_aware,
+        accounts=[
+            AccountUsage(
+                source="test",
+                provider="claude",
+                billing_kind=BillingKind.SUBSCRIPTION_WINDOW,
+                windows=[
+                    QuotaWindow(
+                        label="Weekly",
+                        used_percent=10.0,
+                        remaining_percent=90.0,
+                        resets_at=datetime(2026, 12, 23, 12, 0, 0),
+                        window_minutes=10080,
+                    )
+                ],
+            )
+        ],
+    )
+    alerts2 = analyze_use_or_lose(snap2, _pace_cfg())
+    assert len(alerts2) == 1
+    assert alerts2[0].kind == "burn"
+
+
+def test_analyze_use_or_lose_guards_malformed_config_nan_remaining_and_non_str_label():
+    from types import MappingProxyType
+    from typing import Any
+
+    now = _now()
+    non_str_label: Any = 123
+    non_str_provider: Any = None
+    snap = Snapshot(
+        collected_at=now,
+        accounts=[
+            AccountUsage(
+                source="test",
+                provider="claude",
+                account="user@example.com",
+                billing_kind=BillingKind.SUBSCRIPTION_WINDOW,
+                windows=[
+                    # NaN remaining must be skipped without crashing or suppressing valid sibling
+                    QuotaWindow(
+                        label="Weekly",
+                        used_percent=None,
+                        remaining_percent=float("nan"),
+                        resets_at=now + timedelta(days=3.5),
+                        window_minutes=10080,
+                    ),
+                    QuotaWindow(
+                        label=non_str_label,
+                        used_percent=10.0,
+                        remaining_percent=90.0,
+                        resets_at=now + timedelta(hours=1),
+                        window_minutes=300,
+                    ),
+                ],
+            ),
+            AccountUsage(
+                source="test",
+                provider=non_str_provider,
+                billing_kind=BillingKind.PREPAID_BALANCE,
+                balance_usd=float("nan"),
+            ),
+        ],
+    )
+    bad_config: Any = MappingProxyType(
+        {
+            "analysis": MappingProxyType(
+                {
+                    "learn_from_history": False,
+                    "scoring_mode": "pace",
+                    "min_remaining_percent": True,
+                    "max_days_until_reset": "bad",
+                    "urgent_remaining_percent": 10**400,
+                    "urgent_days_until_reset": float("nan"),
+                    "min_value_at_risk_usd": False,
+                    "min_value_fraction": float("inf"),
+                    "waking_hours_per_day": 10**400,
+                    "snapshot_retention_days": True,
+                    "provider_priority": "claude",
+                    "provider_overrides": MappingProxyType(
+                        {
+                            "claude": MappingProxyType(
+                                {
+                                    "shared_allotment": True,
+                                    "overage_state": "enabled",
+                                    "5h": MappingProxyType({"flexibility": "bad"}),
+                                }
+                            )
+                        }
+                    ),
+                    "pace": MappingProxyType(
+                        {
+                            "waste_alert_fraction": float("nan"),
+                            "min_elapsed_fraction": True,
+                            "conserve_min_lead_hours": 1e20,
+                        }
+                    ),
+                }
+            ),
+            "plans": MappingProxyType(
+                {
+                    "claude": MappingProxyType(
+                        {
+                            "monthly_price": 10**400,
+                            "value_multiplier": MappingProxyType({"5h": False}),
+                        }
+                    )
+                }
+            ),
+        }
+    )
+    # Must not raise in pace, multi_dim, legacy, or completely non-Mapping configs
+    alerts_pace = analyze_use_or_lose(snap, bad_config)
+    assert all(a.window_label != "Weekly" for a in alerts_pace)
+    assert isinstance(
+        analyze_use_or_lose(snap, {"analysis": {"learn_from_history": False, "scoring_mode": "multi_dim"}}),
+        list,
+    )
+    assert isinstance(
+        analyze_use_or_lose(
+            snap, {"analysis": {"learn_from_history": False, "scoring_mode": "legacy", "min_remaining_percent": "bad"}}
+        ),
+        list,
+    )
+    non_mapping_cfg: Any = "not-a-dict"
+    assert isinstance(analyze_use_or_lose(snap, non_mapping_cfg), list)
+
+
+def test_plan_meta_accepts_mapping_proxy_and_guards_huge_price():
+    from types import MappingProxyType
+
+    plans = MappingProxyType(
+        {
+            "claude": MappingProxyType(
+                {
+                    "name": "Claude",
+                    "monthly_price": 20,
+                    "max@x.com": MappingProxyType({"monthly_price": 200}),
+                }
+            ),
+            "huge": MappingProxyType({"name": "Huge", "monthly_price": 10**400}),
+        }
+    )
+    assert _plan_meta("claude", plans, "max@x.com")["monthly_price"] == 200.0
+    assert _plan_meta("huge", plans)["monthly_price"] == 10**400
+    assert _plan_meta("claude", None) == {}
+
+
+def test_auxiliary_helpers_guard_malformed_inputs():
+    from typing import Any
+
+    from aiuse.analysis.use_or_lose import (
+        _chronic_series_key,
+        _mark_operator_gate,
+        _series_exhausted,
+        _shared_allotment_child_keys,
+    )
+    from aiuse.models import UseOrLoseAlert
+
+    now = _now()
+    # _compute_flexibility_profile with NaN remaining returns None; huge capacity does not overflow timedelta
+    assert (
+        _compute_flexibility_profile(
+            window=QuotaWindow(label="5h", remaining_percent=float("nan"), window_minutes=300),
+            provider="claude",
+            config={},
+            monthly_price=20.0,
+        )
+        is None
+    )
+    profile = _compute_flexibility_profile(
+        window=QuotaWindow(
+            label="5h",
+            remaining_percent=100.0,
+            resets_at=now + timedelta(hours=2),
+            window_minutes=300,
+            refill_capacity=1e20,
+            refill_capacity_unit="requests",
+        ),
+        provider="claude",
+        config={"max_requests_per_minute": "bad"},
+        monthly_price=10**400,
+        learned={"claude:-:5h": float("nan")},
+    )
+    assert profile is not None
+    assert profile.earliest_start_calendar is None
+
+    # _series_exhausted rejects NaN, bool, and non-mapping entries
+    bad_entries: list[Any] = [
+        [{"remaining_percent": float("nan")}],
+        [{"remaining_percent": False}],
+        ["not-a-dict"],
+    ]
+    for entries in bad_entries:
+        assert _series_exhausted(entries) is False
+
+    # _chronic_series_key handles non-mapping and non-str fields
+    assert isinstance(_chronic_series_key(None), str)
+    assert isinstance(_chronic_series_key({"window_key": 123, "provider": None, "label": 456}), str)
+
+    # _mark_operator_gate handles non-str provider/account/message
+    non_str: Any = 123
+    snap = Snapshot(
+        collected_at=now,
+        accounts=[
+            AccountUsage(
+                source="test",
+                provider="omp",
+                account="a@x.com",
+                billing_kind=BillingKind.SUBSCRIPTION_WINDOW,
+                requires_operator_approval=True,
+            )
+        ],
+    )
+    alert = UseOrLoseAlert(
+        urgency=Urgency.INFO,
+        provider=non_str,
+        account=non_str,
+        window_label=non_str,
+        remaining_percent=50.0,
+        days_until_reset=1.0,
+        plan=None,
+        message=non_str,
+        source="test",
+        score=0.0,
+    )
+    _mark_operator_gate([alert], snap)
+    assert _shared_allotment_child_keys(snap, None) == set()
