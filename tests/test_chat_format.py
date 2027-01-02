@@ -12,7 +12,10 @@ Covers the full spec from https://github.com/frdminc/aiuse/issues/29:
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+import math
+from datetime import datetime, timedelta, timezone, tzinfo
+from types import MappingProxyType
+from typing import Any
 
 from aiuse.chat_format import (
     EMOJI_GREEN,
@@ -20,11 +23,27 @@ from aiuse.chat_format import (
     EMOJI_PREPAID,
     EMOJI_RED,
     EMOJI_YELLOW,
+    _alert_pace,
     _apply_governing_warnings,
     _build_action_items,
     _chat_deadline,
     _format_remaining,
+    _grant_fragment,
     _monthly_pacing_note,
+    _normalize_utc,
+    _pace_emoji,
+    _prepaid_sort_key,
+    _projected_exhaustion_before_reset,
+    _projection_disagrees_with_ratio,
+    _remaining_emoji,
+    _render_prepaid_row,
+    _safe_days_until_reset,
+    _safe_dt_lt,
+    _safe_exhaustion_lead_seconds,
+    _safe_format_clock,
+    _safe_overall_pace,
+    _safe_timestamp,
+    _safe_window_pace,
     _select_long_cycle_highlights,
     _WindowRow,
     pace_interpretation,
@@ -39,6 +58,7 @@ from aiuse.models import (
     RoutingContext,
     Snapshot,
     Urgency,
+    UsageCredits,
     UseOrLoseAlert,
 )
 
@@ -1212,3 +1232,443 @@ class TestPaceHeadlinesAndWindowPace:
         output = render_chat_report(snap, [])
         expected_legend = "+ ahead / - behind · ~ = early · ↑$ PAYG counts up · ↓$ plan or prepaid counts down"
         assert output.strip().endswith(expected_legend)
+
+
+# -----------------------------------------------------------------------
+# 9. Hardening: non-finite floats, bools, -0.0, overflow, tz, controls
+# -----------------------------------------------------------------------
+
+
+def _bad_numeric_values() -> list[Any]:
+    return [float("nan"), float("inf"), float("-inf"), True, False, 10**400]
+
+
+def _make_pace(
+    pace_ratio: Any = 1.5,
+    projected_used_fraction: Any = None,
+    projected_exhaust_at: datetime | None = None,
+    elapsed_fraction: Any = 0.5,
+    exhaustion_lead_seconds: Any = None,
+) -> PaceProfile:
+    return PaceProfile(
+        elapsed_fraction=elapsed_fraction,
+        used_fraction=0.5,
+        pace_ratio=pace_ratio,
+        projected_used_fraction=projected_used_fraction,
+        projected_waste_fraction=None,
+        projected_waste_usd=None,
+        projected_exhaust_at=projected_exhaust_at,
+        exhaustion_lead_seconds=exhaustion_lead_seconds,
+    )
+
+
+class TestNonFiniteAndTypeGuards:
+    """Non-finite floats, booleans, -0.0, and huge integers fail closed cleanly."""
+
+    def test_remaining_emoji_guards(self):
+        for bad in _bad_numeric_values():
+            assert _remaining_emoji(bad) == EMOJI_RED
+        assert _remaining_emoji(-0.0) == EMOJI_RED
+
+    def test_pace_emoji_guards(self):
+        for bad in _bad_numeric_values():
+            assert _pace_emoji(bad) is None
+        assert _pace_emoji(-0.0) == EMOJI_GREEN
+
+    def test_projected_exhaustion_and_disagreement_guards(self):
+        resets = NOW + timedelta(days=2)
+        exhaust = NOW + timedelta(hours=6)
+        for bad in _bad_numeric_values():
+            assert (
+                _projected_exhaustion_before_reset(_make_pace(pace_ratio=bad, projected_used_fraction=1.2), resets)
+                is False
+            )
+            assert (
+                _projected_exhaustion_before_reset(_make_pace(pace_ratio=1.5, projected_used_fraction=bad), resets)
+                is False
+            )
+            assert _projection_disagrees_with_ratio(_make_pace(pace_ratio=bad, projected_used_fraction=1.2)) is False
+            assert _projection_disagrees_with_ratio(_make_pace(pace_ratio=0.5, projected_used_fraction=bad)) is False
+        assert (
+            _projected_exhaustion_before_reset(_make_pace(pace_ratio=-0.0, projected_exhaust_at=exhaust), resets)
+            is False
+        )
+        assert _projection_disagrees_with_ratio(_make_pace(pace_ratio=-0.0, projected_used_fraction=1.2)) is True
+
+    def test_pace_interpretation_guards(self):
+        resets = NOW + timedelta(days=2)
+        exhaust = NOW + timedelta(hours=6)
+        for bad in _bad_numeric_values():
+            assert pace_interpretation(_make_pace(pace_ratio=bad, projected_used_fraction=1.2), resets) is None
+        assert pace_interpretation(_make_pace(pace_ratio=-0.0, projected_used_fraction=1.2), resets) == (
+            "History projects exhaustion before reset"
+        )
+        # Non-finite or huge exhaustion_lead_seconds falls back cleanly without raising.
+        for bad_lead in (*_bad_numeric_values(), 1e308):
+            pace = _make_pace(
+                pace_ratio=1.5,
+                projected_used_fraction=1.2,
+                projected_exhaust_at=exhaust,
+                exhaustion_lead_seconds=bad_lead,
+            )
+            result = pace_interpretation(pace, None)
+            assert result == "Projected to exhaust before reset"
+        # Extreme timestamp does not crash format_clock.
+        extreme = _make_pace(
+            pace_ratio=1.5,
+            projected_used_fraction=1.2,
+            projected_exhaust_at=datetime(9999, 12, 31, 23, 59, tzinfo=timezone.utc),
+            exhaustion_lead_seconds=3600.0,
+        )
+        assert pace_interpretation(extreme, None) is not None
+
+    def test_chat_deadline_guards(self):
+        for bad in (*_bad_numeric_values(), 1e308, 1e10):
+            assert _chat_deadline(bad) == "reset time unavailable"
+            assert _chat_deadline(bad, estimated=True) == "reset time unavailable"
+        assert _chat_deadline(-0.0) == "reset imminent"
+
+    def test_format_remaining_guards(self):
+        for bad in _bad_numeric_values():
+            assert _format_remaining(bad) == "?"
+        assert _format_remaining(-0.0) == "0%"
+
+    def test_alert_pace_guards(self):
+        for bad in (*_bad_numeric_values(), 1e307):
+            alert = _alert(pace_ratio=bad)
+            assert _alert_pace(alert, None, None) == (None, False)
+        neg_zero_alert = _alert(pace_ratio=-0.0)
+        assert _alert_pace(neg_zero_alert, None, None) == (-100, False)
+        # Bad elapsed_fraction yields early=False rather than raising or treating False as 0.0.
+        for bad_elapsed in _bad_numeric_values():
+            alert = _alert(pace_ratio=1.5)
+            alert.pace = _make_pace(pace_ratio=1.5, elapsed_fraction=bad_elapsed)
+            assert _alert_pace(alert, None, None) == (50, False)
+
+    def test_prepaid_sort_key_guards_and_strict_weak_ordering(self):
+        bad_accounts = [
+            _account(
+                provider="p", account=f"bad-{i}", billing_kind=BillingKind.PREPAID_BALANCE, balance_usd=bad, windows=[]
+            )
+            for i, bad in enumerate(_bad_numeric_values())
+        ]
+        none_acc = _account(
+            provider="p", account="none", billing_kind=BillingKind.PREPAID_BALANCE, balance_usd=None, windows=[]
+        )
+        neg_acc = _account(
+            provider="p", account="neg", billing_kind=BillingKind.PREPAID_BALANCE, balance_usd=-1.0, windows=[]
+        )
+        neg_zero_acc = _account(
+            provider="p", account="neg0", billing_kind=BillingKind.PREPAID_BALANCE, balance_usd=-0.0, windows=[]
+        )
+        pos_acc = _account(
+            provider="p", account="pos", billing_kind=BillingKind.PREPAID_BALANCE, balance_usd=5.0, windows=[]
+        )
+
+        for acc in (*bad_accounts, none_acc):
+            assert _prepaid_sort_key(acc) == (1, float("inf"))
+        assert _prepaid_sort_key(neg_zero_acc) == (0, 0.0)
+        assert math.copysign(1.0, _prepaid_sort_key(neg_zero_acc)[1]) == 1.0
+
+        ordered = sorted([*bad_accounts, pos_acc, none_acc, neg_zero_acc, neg_acc], key=_prepaid_sort_key)
+        assert ordered[0] is neg_acc
+        assert ordered[1] is neg_zero_acc
+        assert ordered[2] is pos_acc
+        assert all(_prepaid_sort_key(a) == (1, float("inf")) for a in ordered[3:])
+
+    def test_grant_fragment_guards(self):
+        win_bad_cap: Any = _window("monthly", remaining=50.0, window_minutes=43200)
+        win_bad_cap.refill_capacity_unit = "usd"
+
+        for bad in _bad_numeric_values():
+            acc_bad_spent: Any = _account(
+                provider="omp", billing_kind=BillingKind.SUBSCRIPTION_WINDOW, balance_usd=10.0
+            )
+            acc_bad_spent.spent_usd = bad
+            assert _grant_fragment(acc_bad_spent, win_bad_cap) is None
+
+            acc_bad_bal: Any = _account(provider="omp", billing_kind=BillingKind.SUBSCRIPTION_WINDOW, balance_usd=bad)
+            acc_bad_bal.spent_usd = 2.0
+            assert _grant_fragment(acc_bad_bal, win_bad_cap) == "↑ $2.00 spent"
+
+            acc_ok: Any = _account(provider="omp", billing_kind=BillingKind.SUBSCRIPTION_WINDOW, balance_usd=10.0)
+            acc_ok.spent_usd = 2.0
+            win_bad_cap.refill_capacity = bad
+            assert _grant_fragment(acc_ok, win_bad_cap) == "↑ $2.00 spent · ↓ $10.00 plan"
+
+        acc_neg_zero: Any = _account(provider="omp", billing_kind=BillingKind.SUBSCRIPTION_WINDOW, balance_usd=-0.0)
+        acc_neg_zero.spent_usd = -0.0
+        win_bad_cap.refill_capacity = -0.0
+        rendered = _grant_fragment(acc_neg_zero, win_bad_cap)
+        assert rendered == "↑ $0.00 spent · ↓ $0.00 plan"
+        assert "$-0.00" not in rendered
+
+    def test_render_prepaid_row_guards(self):
+        for bad in _bad_numeric_values():
+            acc_bal = _account(
+                provider="deepseek", billing_kind=BillingKind.PREPAID_BALANCE, balance_usd=bad, windows=[]
+            )
+            line = _render_prepaid_row(acc_bal)[0]
+            assert line.endswith(": API")
+            assert "nan" not in line.lower() and "inf" not in line.lower()
+
+            acc_cred: Any = _account(
+                provider="deepseek", billing_kind=BillingKind.PREPAID_BALANCE, balance_usd=None, windows=[]
+            )
+            acc_cred.credits_remaining = bad
+            assert _render_prepaid_row(acc_cred)[0].endswith(": API")
+
+            acc_payg: Any = _account(
+                provider="deepseek", billing_kind=BillingKind.PAYG_API, balance_usd=None, windows=[]
+            )
+            acc_payg.usage_credits = UsageCredits(used=bad, limit=bad)
+            assert _render_prepaid_row(acc_payg)[0].endswith(": API")
+
+            acc_bedrock: Any = _account(
+                provider="bedrock", billing_kind=BillingKind.PAYG_API, balance_usd=None, windows=[]
+            )
+            acc_bedrock.usage_credits = UsageCredits(used=bad, limit=bad)
+            assert "`UNKNOWN`" in _render_prepaid_row(acc_bedrock)[0]
+
+            acc_spent: Any = _account(
+                provider="omp", billing_kind=BillingKind.PREPAID_BALANCE, balance_usd=10.0, windows=[]
+            )
+            acc_spent.spent_usd = bad
+            assert "`↓ $10.00 prepaid`" in _render_prepaid_row(acc_spent)[0]
+
+        win_bad_cap: Any = _window("monthly", remaining=50.0, window_minutes=43200)
+        win_bad_cap.refill_capacity_unit = "usd"
+        win_bad_cap.refill_capacity = 10**400
+        acc_grant: Any = _account(
+            provider="omp", billing_kind=BillingKind.PREPAID_BALANCE, balance_usd=10.0, windows=[win_bad_cap]
+        )
+        acc_grant.spent_usd = -0.0
+        assert "`↑ $0.00 spent · ↓ $10.00 plan`" in _render_prepaid_row(acc_grant)[0]
+
+        acc_neg0_bal = _account(
+            provider="deepseek", billing_kind=BillingKind.PREPAID_BALANCE, balance_usd=-0.0, windows=[]
+        )
+        assert "`empty`" in _render_prepaid_row(acc_neg0_bal)[0]
+
+        acc_neg0_cred: Any = _account(
+            provider="deepseek", billing_kind=BillingKind.PREPAID_BALANCE, balance_usd=None, windows=[]
+        )
+        acc_neg0_cred.credits_remaining = -0.0
+        assert "`empty`" in _render_prepaid_row(acc_neg0_cred)[0]
+
+        acc_neg0_payg: Any = _account(
+            provider="deepseek", billing_kind=BillingKind.PAYG_API, balance_usd=None, windows=[]
+        )
+        acc_neg0_payg.usage_credits = UsageCredits(used=-0.0, limit=10.0)
+        assert "`↑ $0.00 of $10.00 PAYG`" in _render_prepaid_row(acc_neg0_payg)[0]
+
+
+class TestTimezoneNormalizationAndOrdering:
+    """Naive and aware datetimes compare and sort cleanly without TypeError or OverflowError."""
+
+    def test_projected_exhaustion_naive_vs_aware(self):
+        naive_exhaust = datetime(2026, 8, 4, 6, 0, 0)
+        aware_reset = datetime(2026, 8, 5, 6, 0, 0, tzinfo=timezone.utc)
+        aware_exhaust = datetime(2026, 8, 4, 6, 0, 0, tzinfo=timezone.utc)
+        naive_reset = datetime(2026, 8, 5, 6, 0, 0)
+
+        assert (
+            _projected_exhaustion_before_reset(
+                _make_pace(pace_ratio=1.5, projected_exhaust_at=naive_exhaust), aware_reset
+            )
+            is True
+        )
+        assert (
+            _projected_exhaustion_before_reset(
+                _make_pace(pace_ratio=1.5, projected_exhaust_at=aware_exhaust), naive_reset
+            )
+            is True
+        )
+        line = pace_interpretation(_make_pace(pace_ratio=1.5, projected_exhaust_at=naive_exhaust), aware_reset)
+        assert line is not None and "before reset" in line
+
+    def test_window_row_naive_aware_and_extreme_sorting(self):
+        naive_win = QuotaWindow(
+            label="naive", remaining_percent=50.0, resets_at=datetime(2026, 8, 5, 1, 0, 0), window_minutes=10080
+        )
+        aware_win = QuotaWindow(
+            label="aware",
+            remaining_percent=50.0,
+            resets_at=datetime(2026, 8, 4, 12, 0, 0, tzinfo=timezone.utc),
+            window_minutes=10080,
+        )
+        none_win = QuotaWindow(label="none", remaining_percent=50.0, resets_at=None, window_minutes=10080)
+        year1_win = QuotaWindow(
+            label="year1", remaining_percent=50.0, resets_at=datetime(1, 1, 1, 0, 0, 0), window_minutes=10080
+        )
+
+        rows = [
+            _WindowRow("claude", "a", none_win, None, now=NOW),
+            _WindowRow("claude", "a", naive_win, None, now=NOW),
+            _WindowRow("claude", "a", aware_win, None, now=NOW),
+            _WindowRow("claude", "a", year1_win, None, now=NOW),
+        ]
+        # status_line must not raise on naive vs aware now.
+        assert "resets in" in rows[1].status_line
+        rows.sort(key=lambda r: r.sort_key())
+        assert rows[-1].window.label == "none"
+
+    def test_build_action_items_ignores_nan_in_primary_min(self):
+        routing = RoutingContext(primary_model="gpt-5", primary_provider="openai-codex")
+        win_nan = _window("weekly", remaining=float("nan"), window_minutes=10080)
+        win_ok = _window("5h", remaining=40.0, window_minutes=300)
+        row_nan = _WindowRow("codex", "user@example.com", win_nan, None)
+        row_ok = _WindowRow("codex", "user@example.com", win_ok, None)
+        # Put NaN first so unguarded min([nan, 40.0]) would return nan.
+        items = _build_action_items([], routing_context=routing, sub_rows=[row_nan, row_ok])
+        assert len(items) == 1
+        assert "40%" in items[0]
+        assert "Keep openai as primary" in items[0]
+
+        # When all primary rows are non-finite, do not emit a misleading threshold action.
+        assert _build_action_items([], routing_context=routing, sub_rows=[row_nan]) == []
+
+        # Non-finite alert remaining_percent formats as "?" rather than crashing or claiming exhausted.
+        nan_alert = _alert(remaining=float("nan"), kind="conserve", urgency=Urgency.HIGH)
+        alert_items = _build_action_items([nan_alert])
+        assert len(alert_items) == 1
+        assert "`?`" in alert_items[0]
+        assert "exhausted" not in alert_items[0]
+
+    def test_misbehaving_tzinfo_never_raises(self):
+        class _BoomTZ(tzinfo):
+            def __init__(self, exc: Exception) -> None:
+                self._exc = exc
+
+            def utcoffset(self, dt: datetime | None) -> timedelta | None:
+                raise self._exc
+
+            def dst(self, dt: datetime | None) -> timedelta | None:
+                return None
+
+            def tzname(self, dt: datetime | None) -> str | None:
+                return "BOOM"
+
+        good_win = _window("weekly", remaining=50.0, resets_hours=48.0, window_minutes=10080)
+        expected_good_pace = _safe_window_pace(good_win, NOW)
+
+        for exc in (OverflowError("boom tz"), ValueError("bad offset")):
+            boom_dt = datetime(2026, 8, 5, 1, 0, 0, tzinfo=_BoomTZ(exc))
+            boom_win = QuotaWindow(label="boom", remaining_percent=50.0, resets_at=boom_dt, window_minutes=10080)
+
+            assert _normalize_utc(boom_dt) is None
+            assert _safe_dt_lt(boom_dt, NOW) is False
+            assert _safe_dt_lt(NOW, boom_dt) is False
+            assert _safe_timestamp(boom_dt) == float("inf")
+            assert _safe_format_clock(boom_dt) == "?"
+            assert _safe_exhaustion_lead_seconds(boom_dt, NOW) is None
+            assert _safe_exhaustion_lead_seconds(NOW, boom_dt) is None
+            assert _safe_days_until_reset(boom_win, NOW) is None
+            assert _safe_days_until_reset(good_win, boom_dt) is None
+            assert _safe_window_pace(boom_win, NOW) == (None, False)
+            assert _safe_window_pace(good_win, boom_dt) == (None, False)
+            assert _safe_overall_pace([boom_win], NOW) == (None, False)
+            assert _safe_overall_pace([good_win], boom_dt) == (None, False)
+            assert _safe_overall_pace([boom_win, good_win], NOW) == expected_good_pace
+
+    def test_aware_extreme_astimezone_overflow_never_raises(self):
+        # Converting 0001-01-01T00:00+02:00 to UTC underflows datetime.min.
+        extreme_dt = datetime(1, 1, 1, 0, 0, 0, tzinfo=timezone(timedelta(hours=2)))
+        extreme_win = QuotaWindow(label="extreme", remaining_percent=50.0, resets_at=extreme_dt, window_minutes=10080)
+
+        assert _normalize_utc(extreme_dt) is None
+        assert _safe_dt_lt(extreme_dt, NOW) is False
+        assert _safe_dt_lt(NOW, extreme_dt) is False
+        assert _safe_timestamp(extreme_dt) == float("inf")
+        assert _safe_format_clock(extreme_dt) == "?"
+        assert _safe_exhaustion_lead_seconds(extreme_dt, NOW) is None
+        assert _safe_days_until_reset(extreme_win, NOW) is None
+        assert _safe_window_pace(extreme_win, NOW) == (None, False)
+        assert _safe_overall_pace([extreme_win], NOW) == (None, False)
+
+
+class TestControlCharSanitization:
+    """ANSI CSI/OSC escapes and C0/DEL/C1 control chars are stripped across report fields."""
+
+    def test_render_chat_report_strips_ansi_and_controls(self):
+        csi = "\x1b[31m"
+        csi_reset = "\x1b[0m"
+        osc_bel = "\x1b]8;;https://evil.example\x07"
+        osc_st = "\x1b]0;spoof\x1b\\"
+        csi_8bit = "\x9b32m"
+        controls = "\x00\x07\x0b\x1f\x7f\x80\x85\x9f"
+
+        def dirty(text: str) -> str:
+            return f"{csi}{osc_bel}{osc_st}{csi_8bit}{text}{controls}\r\nline2{csi_reset}"
+
+        sub_acc = AccountUsage(
+            source="test",
+            provider="claude",
+            account=dirty("acct1@example.com"),
+            billing_kind=BillingKind.SUBSCRIPTION_WINDOW,
+            windows=[_window(dirty("Claude Code weekly"), remaining=50.0)],
+            rate_gated_by={
+                "window_label": dirty("5-hour"),
+                "resets_at": f"{csi}soon{controls}{csi_reset}",
+            },
+        )
+        sub_acc2 = AccountUsage(
+            source="test",
+            provider="codex",
+            account=dirty("acct2@example.com"),
+            billing_kind=BillingKind.SUBSCRIPTION_WINDOW,
+            windows=[_window("weekly", remaining=60.0)],
+        )
+        err_acc = AccountUsage(
+            source="test",
+            provider="gemini",
+            account=dirty("err@example.com"),
+            billing_kind=BillingKind.SUBSCRIPTION_WINDOW,
+            windows=[],
+            error=dirty("boom"),
+        )
+        snap = Snapshot(
+            collected_at=NOW,
+            aiuse_version=dirty("5.1.3"),
+            accounts=[sub_acc, sub_acc2, err_acc],
+            collector_errors=[dirty("collector failed")],
+            disabled_services={dirty("grok"): dirty("maintenance")},
+            hidden_pools={dirty("claude/fable"): dirty("operator hidden")},
+        )
+        routing = RoutingContext(
+            primary_model=dirty("claude-sonnet"),
+            primary_provider="claude",
+            fallback_model=dirty("gpt-5"),
+            fallback_provider="codex",
+        )
+        output = render_chat_report(snap, [], routing_context=routing)
+
+        assert "\x1b" not in output
+        assert "\r" not in output
+        assert "\t" not in output
+        for code in (*range(0x00, 0x0A), *range(0x0B, 0x20), *range(0x7F, 0xA0)):
+            assert chr(code) not in output, f"Found control char U+{code:04X} in output"
+        assert "5.1.3" in output
+        assert "maintenance" in output
+        assert "operator hidden" in output
+        assert "claude-sonnet" in output
+        assert "gpt-5" in output
+        assert "acct1@example.com" in output
+        assert "boom" in output
+        assert "collector failed" in output
+
+
+class TestNonMappingInputs:
+    """Non-Mapping config, disabled_services, and hidden_pools do not crash rendering."""
+
+    def test_render_chat_report_non_mapping_fields(self):
+        snap: Any = _snapshot([_account()])
+        snap.disabled_services = ["not", "a", "mapping"]
+        snap.hidden_pools = "not-a-mapping"
+
+        for bad_config in (None, "bad", ["bad"], 123, MappingProxyType({"analysis": "bad"})):
+            bad_cfg: Any = bad_config
+            output = render_chat_report(snap, [], config=bad_cfg)
+            assert "AI USAGE" in output
+            assert "Disabled by operator" not in output
+            assert "Hidden by operator" not in output
