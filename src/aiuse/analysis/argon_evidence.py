@@ -36,10 +36,13 @@ import fcntl
 import hashlib
 import json
 import os
+import stat
+import tempfile
 import time
+from collections.abc import Iterable, Iterator, Mapping
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Iterable, Iterator, Mapping
+from typing import Any
 
 from aiuse.models import parse_dt
 
@@ -52,12 +55,57 @@ MIN_ABSENT_SECONDS = 6 * 3600.0
 MIN_ABSENT_READINGS = 3
 _PRUNE_AFTER = timedelta(days=30)
 _MAX_RECORDS = 50
+_MAX_STORE_BYTES = 2 * 1024 * 1024
 _DEFAULT_STORE = "~/.local/state/aiuse/argon-evidence.json"
+_FALLBACK_STORE = Path(".local/state/aiuse/argon-evidence.json")
+_O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+_O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+_O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
+_NON_ITERABLE_TYPES = (str, bytes, bytearray, memoryview, Mapping)
+
+
+def _expand_store_path(raw: str) -> Path | None:
+    if "\x00" in raw:
+        return None
+    stripped = raw.strip()
+    if not stripped or (raw != stripped and stripped.startswith("~")):
+        return None
+    if (stripped == "~" or stripped.startswith("~/")) and not os.environ.get("HOME"):
+        return None
+    try:
+        expanded = Path(stripped).expanduser()
+    except (RuntimeError, ValueError, OSError):
+        return None
+    expanded_text = os.fspath(expanded)
+    if not expanded_text or "\x00" in expanded_text or expanded_text.startswith("~"):
+        return None
+    return expanded
 
 
 def store_path() -> Path:
     override = os.environ.get("AIUSE_ARGON_EVIDENCE_STORE")
-    return Path(override) if override else Path(os.path.expanduser(_DEFAULT_STORE))
+    if override is not None:
+        resolved = _expand_store_path(override)
+        if resolved is not None:
+            return resolved
+    return _expand_store_path(_DEFAULT_STORE) or _FALLBACK_STORE
+
+
+def _resolve_store_path(path: object) -> Path | None:
+    if path is None:
+        return store_path()
+    if isinstance(path, bytes) or not isinstance(path, (str, os.PathLike)):
+        return None
+    try:
+        raw = os.fspath(path)
+    except TypeError:
+        return None
+    if not isinstance(raw, str) or "\x00" in raw:
+        return None
+    stripped = raw.strip()
+    if not stripped or stripped.startswith("~"):
+        return None
+    return Path(raw)
 
 
 UNNAMED_ACCOUNT_KEY = "unnamed"
@@ -74,11 +122,26 @@ def account_key(provider: str, account: object) -> str:
     no name to hash and gets the fixed non-hex ``UNNAMED_ACCOUNT_KEY``, which no
     real account's 16-hex key can equal.
     """
-    name = str(account or "").strip().lower()
+    if not isinstance(account, str):
+        return UNNAMED_ACCOUNT_KEY
+    name = account.strip().lower()
     if not name:
         return UNNAMED_ACCOUNT_KEY
-    raw = f"{provider.strip().lower()}|{name}"
+    prov = provider.strip().lower() if isinstance(provider, str) else ""
+    raw = f"{prov}|{name}"
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
+
+def _as_utc(value: object) -> datetime | None:
+    """Normalize a datetime (naive treated as UTC) to aware UTC; anything else or unrepresentable is None."""
+    if not isinstance(value, datetime):
+        return None
+    try:
+        if value.tzinfo is None or value.utcoffset() is None:
+            return value.replace(tzinfo=timezone.utc)
+        return value.astimezone(timezone.utc)
+    except (OverflowError, ValueError):
+        return None
 
 
 def _aware(value: object) -> datetime | None:
@@ -87,7 +150,9 @@ def _aware(value: object) -> datetime | None:
         return None
     try:
         parsed = parse_dt(value)
-        return parsed.astimezone(timezone.utc) if parsed is not None else None
+        if parsed is None or parsed.tzinfo is None or parsed.utcoffset() is None:
+            return None
+        return parsed.astimezone(timezone.utc)
     except (ValueError, OverflowError, TypeError):
         return None
 
@@ -131,33 +196,79 @@ def _clean_record(record: object, now: datetime) -> dict[str, Any] | None:
 
 def _load(path: Path, now: datetime) -> dict[str, dict[str, Any]]:
     """The valid records of the store; a missing, unreadable or foreign-shaped file reads as empty."""
-    try:
-        data = json.loads(path.read_text("utf-8"))
-    except (OSError, ValueError, RecursionError):
+    now_utc = _as_utc(now)
+    if now_utc is None or "\x00" in os.fspath(path):
         return {}
+    fd: int | None = None
+    try:
+        fd = os.open(path, os.O_RDONLY | _O_NONBLOCK | _O_CLOEXEC | _O_NOFOLLOW)
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return {}
+        chunks: list[bytes] = []
+        total = 0
+        limit = _MAX_STORE_BYTES + 1
+        while total < limit:
+            chunk = os.read(fd, min(65536, limit - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        if total > _MAX_STORE_BYTES:
+            return {}
+        data = json.loads(b"".join(chunks).decode("utf-8"))
+    except (OSError, ValueError, UnicodeError, RecursionError):
+        return {}
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
     records = data.get("accounts") if isinstance(data, dict) else None
     if not isinstance(records, dict):
         return {}
-    cleaned = {str(k): _clean_record(v, now) for k, v in records.items()}
+    cleaned = {str(k): _clean_record(v, now_utc) for k, v in records.items()}
     return {k: v for k, v in cleaned.items() if v is not None}
 
 
 def _write(path: Path, records: Mapping[str, Any]) -> bool:
     """Replace the store atomically; the temp file is created 0600 and removed on any failure."""
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    if "\x00" in os.fspath(path):
+        return False
+    tmp: Path | None = None
     try:
+        payload = (
+            json.dumps({"schema_version": 1, "accounts": records}, indent=1, sort_keys=True, allow_nan=False) + "\n"
+        )
         path.parent.mkdir(parents=True, exist_ok=True)
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+        tmp = Path(tmp_name)
         try:
             os.fchmod(fd, 0o600)
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                handle.write(json.dumps({"schema_version": 1, "accounts": records}, indent=1, sort_keys=True) + "\n")
+                fd = -1
+                handle.write(payload)
+                handle.flush()
+                os.fsync(handle.fileno())
         except BaseException:
-            tmp.unlink(missing_ok=True)
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            tmp = None
             raise
         os.replace(tmp, path)
     except (OSError, ValueError):
-        tmp.unlink(missing_ok=True)
+        if tmp is not None:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
         return False  # durability only: the in-process decision still applies
     return True
 
@@ -167,20 +278,28 @@ def argon_hidden(hidden_pools: object) -> bool:
     if not isinstance(hidden_pools, Mapping):
         return False
     return any(
-        str(key).strip().lower() in ("antigravity/gemini_argon", "antigravity", "antigravity/*") for key in hidden_pools
+        isinstance(key, str) and key.strip().lower() in ("antigravity/gemini_argon", "antigravity", "antigravity/*")
+        for key in hidden_pools
     )
 
 
 def _has_family_window(windows: Iterable[Any], family: str, provider: str) -> bool:
     from aiuse.analysis.pace import independent_pool_key
 
+    if isinstance(windows, _NON_ITERABLE_TYPES) or not isinstance(windows, Iterable):
+        return False
+    prov = provider if isinstance(provider, str) else None
     for window in windows:
         if not isinstance(window, Mapping):
             continue
-        if window.get("pool_family") == family:
+        pool_family = window.get("pool_family")
+        if isinstance(pool_family, str) and pool_family == family:
             return True
-        wid = str(window.get("window_id") or "").strip().casefold() or None
-        if independent_pool_key(str(window.get("label") or ""), window_id=wid, provider=provider) == family:
+        raw_wid = window.get("window_id")
+        wid = raw_wid.strip().casefold() or None if isinstance(raw_wid, str) else None
+        raw_label = window.get("label")
+        label = raw_label if isinstance(raw_label, str) else ""
+        if independent_pool_key(label, window_id=wid, provider=prov) == family:
             return True
     return False
 
@@ -224,9 +343,17 @@ def record_readings(
     skew) is skipped, never clamped to ``now``: clamping let one future-stamped
     snapshot count as a fresh reading on every re-read.
     """
-    target = Path(path) if path is not None else store_path()
+    target = _resolve_store_path(path)
+    now_utc = _as_utc(now)
+    if (
+        target is None
+        or now_utc is None
+        or isinstance(accounts, _NON_ITERABLE_TYPES)
+        or not isinstance(accounts, Iterable)
+    ):
+        return {}
     with _store_lock(target) if record else contextlib.nullcontext():
-        return _judge(accounts, collected_at, hidden_pools, now, target, record)
+        return _judge(accounts, collected_at, hidden_pools, now_utc, target, record)
 
 
 @contextlib.contextmanager
@@ -241,8 +368,13 @@ def _store_lock(path: Path) -> Iterator[None]:
     """
     fd: int | None = None
     try:
+        if "\x00" in os.fspath(path):
+            raise OSError("NUL in lock path")
         path.parent.mkdir(parents=True, exist_ok=True)
-        fd = os.open(path.with_name(path.name + ".lock"), os.O_CREAT | os.O_RDWR, 0o600)
+        fd = os.open(path.with_name(path.name + ".lock"), os.O_CREAT | os.O_RDWR | _O_NOFOLLOW | _O_CLOEXEC, 0o600)
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError("lock path is not a regular file")
+        os.fchmod(fd, 0o600)
         deadline = time.monotonic() + LOCK_WAIT_SECONDS
         while True:
             try:
@@ -254,35 +386,54 @@ def _store_lock(path: Path) -> Iterator[None]:
                 time.sleep(0.05)
     except OSError:  # includes BlockingIOError once the deadline passes
         if fd is not None:
-            os.close(fd)
+            try:
+                os.close(fd)
+            except OSError:
+                pass
             fd = None
     try:
         yield
     finally:
         if fd is not None:
-            fcntl.flock(fd, fcntl.LOCK_UN)
-            os.close(fd)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 
 
 def _judge(
-    accounts: Iterable[Mapping[str, Any]],
+    accounts: object,
     collected_at: object,
     hidden_pools: object,
     now: datetime,
     target: Path,
     record: bool,
 ) -> dict[str, bool]:
+    now_utc = _as_utc(now)
+    if now_utc is None or isinstance(accounts, _NON_ITERABLE_TYPES) or not isinstance(accounts, Iterable):
+        return {}
     hidden = argon_hidden(hidden_pools)
-    records = _load(target, now)
-    before = json.dumps(records, sort_keys=True)
+    records = _load(target, now_utc)
+    before = json.dumps(records, sort_keys=True, allow_nan=False)
     proven: dict[str, bool] = {}
     for account in accounts:
-        if str(account.get("provider") or "") != "antigravity":
+        if not isinstance(account, Mapping):
             continue
-        windows = [w for w in (account.get("windows") or []) if isinstance(w, Mapping)]
+        provider = account.get("provider")
+        if not isinstance(provider, str) or provider != "antigravity":
+            continue
+        raw_windows = account.get("windows")
+        if isinstance(raw_windows, _NON_ITERABLE_TYPES) or not isinstance(raw_windows, Iterable):
+            windows: list[Mapping[str, Any]] = []
+        else:
+            windows = [w for w in raw_windows if isinstance(w, Mapping)]
         key = account_key("antigravity", account.get("account"))
         read_at = _aware(account.get("collected_at")) or _aware(collected_at)
-        if not windows or read_at is None or read_at > now or hidden:
+        if not windows or read_at is None or read_at > now_utc or hidden:
             proven[key] = False
             continue
         argon = has_argon_window(windows)
@@ -306,23 +457,30 @@ def _judge(
                 )
             else:
                 since = _aware(entry.get("absent_since"))
+                prev_readings = entry.get("readings_absent")
+                if isinstance(prev_readings, bool) or not isinstance(prev_readings, int) or prev_readings < 0:
+                    prev_readings = 0
                 entry.update(
                     absent_since=(since or read_at).isoformat(),
-                    readings_absent=min(int(entry.get("readings_absent") or 0) + 1, _MAX_READINGS),
+                    readings_absent=min(prev_readings + 1, _MAX_READINGS),
                     last_reading=read_at.isoformat(),
                 )
         proven[key] = not argon and _span_proves(entry)
     if not record:
         return proven
-    cutoff = now - _PRUNE_AFTER
-    for key in [k for k, r in records.items() if (_aware(r.get("last_reading")) or cutoff) < cutoff]:
-        records.pop(key)
+    try:
+        cutoff: datetime | None = now_utc - _PRUNE_AFTER
+    except OverflowError:
+        cutoff = None
+    if cutoff is not None:
+        for key in [k for k, r in records.items() if (_aware(r.get("last_reading")) or cutoff) < cutoff]:
+            records.pop(key)
     if len(records) > _MAX_RECORDS:
         for key in sorted(records, key=lambda k: str(records[k].get("last_reading") or ""))[
             : len(records) - _MAX_RECORDS
         ]:
             records.pop(key)
-    if json.dumps(records, sort_keys=True) != before:
+    if json.dumps(records, sort_keys=True, allow_nan=False) != before:
         _write(target, records)
     return proven
 
@@ -341,7 +499,9 @@ def proven_absent(
     )
 
 
-def _span_proves(record: Mapping[str, Any]) -> bool:
+def _span_proves(record: object) -> bool:
+    if not isinstance(record, Mapping):
+        return False
     since = _aware(record.get("absent_since"))
     last = _aware(record.get("last_reading"))
     if since is None or last is None:
@@ -349,4 +509,8 @@ def _span_proves(record: Mapping[str, Any]) -> bool:
     readings = record.get("readings_absent")
     if isinstance(readings, bool) or not isinstance(readings, int):
         return False
-    return readings >= MIN_ABSENT_READINGS and (last - since).total_seconds() >= MIN_ABSENT_SECONDS
+    try:
+        span = (last - since).total_seconds()
+    except OverflowError:
+        return False
+    return readings >= MIN_ABSENT_READINGS and span >= MIN_ABSENT_SECONDS

@@ -462,3 +462,399 @@ def test_an_unnamed_account_and_a_named_one_keep_separate_records():
     records = json.loads(store_path().read_text())["accounts"]
     assert set(records) == {account_key("antigravity", "acct"), account_key("antigravity", None)}
     assert records[account_key("antigravity", None)]["readings_absent"] == 1  # same reading time: counted once
+
+
+def test_load_rejects_oversized_fifo_directory_and_nul_store_paths(tmp_path):
+    import os
+    from pathlib import Path
+
+    from aiuse.analysis.argon_evidence import _MAX_STORE_BYTES, _load
+
+    key = account_key("antigravity", "acct")
+    valid_payload = json.dumps(
+        {
+            "schema_version": 1,
+            "accounts": {
+                key: {
+                    "absent_since": (T0 - timedelta(hours=9)).isoformat(),
+                    "last_reading": (T0 - timedelta(hours=1)).isoformat(),
+                    "readings_absent": 3,
+                }
+            },
+        }
+    ).encode("utf-8")
+
+    exact = tmp_path / "exact.json"
+    exact.write_bytes(valid_payload + b" " * (_MAX_STORE_BYTES - len(valid_payload)))
+    assert key in _load(exact, T0)
+
+    oversized = tmp_path / "oversized.json"
+    oversized.write_bytes(valid_payload + b" " * (_MAX_STORE_BYTES + 1 - len(valid_payload)))
+    assert _load(oversized, T0) == {}
+
+    fifo = tmp_path / "fifo.json"
+    os.mkfifo(fifo)
+    assert _load(fifo, T0) == {}
+
+    directory = tmp_path / "dir.json"
+    directory.mkdir()
+    assert _load(directory, T0) == {}
+
+    assert _load(Path(f"{tmp_path}/bad\x00.json"), T0) == {}
+
+
+def test_naive_now_is_treated_as_utc_and_non_datetime_now_returns_empty(monkeypatch):
+    from aiuse.analysis import argon_evidence
+    from aiuse.analysis.argon_evidence import _as_utc, _aware, _load
+
+    naive_t0 = T0.replace(tzinfo=None)
+    hours = MIN_ABSENT_SECONDS / 3600
+    assert record_readings([_reading(0, FLASH)], now=naive_t0)[account_key("antigravity", "acct")] is False
+    assert (
+        record_readings([_reading(hours / 2, FLASH)], now=naive_t0 + timedelta(hours=hours / 2))[
+            account_key("antigravity", "acct")
+        ]
+        is False
+    )
+    assert (
+        record_readings([_reading(hours, FLASH)], now=naive_t0 + timedelta(hours=hours))[
+            account_key("antigravity", "acct")
+        ]
+        is True
+    )
+    assert account_key("antigravity", "acct") in _load(store_path(), naive_t0 + timedelta(hours=hours))
+
+    for bad_now in ("2026-11-21T00:00:00+00:00", None, 12345):
+        assert record_readings([_reading(0, FLASH)], now=bad_now) == {}
+        assert _load(store_path(), bad_now) == {}
+
+    assert _as_utc(datetime(1, 1, 1, 0, 0, tzinfo=timezone(timedelta(hours=5)))) is None
+    monkeypatch.setattr(argon_evidence, "parse_dt", lambda _v: datetime(2026, 11, 21, 0, 0))
+    assert _aware("2026-11-21T00:00:00") is None
+
+
+def test_datetime_min_now_skips_prune_overflow_and_still_records(monkeypatch):
+    from aiuse.analysis import argon_evidence
+    from aiuse.analysis.argon_evidence import _span_proves
+
+    early = datetime.min.replace(tzinfo=timezone.utc)
+    reading = {
+        "provider": "antigravity",
+        "account": "acct",
+        "collected_at": early.isoformat(),
+        "windows": [FLASH],
+    }
+    proven = record_readings([reading], now=early)
+    key = account_key("antigravity", "acct")
+    assert proven == {key: False}
+    assert json.loads(store_path().read_text())["accounts"][key]["readings_absent"] == 1
+
+    assert _span_proves("not-a-mapping") is False
+    assert _span_proves(None) is False
+    fake_since = datetime(2026, 11, 21, 0, 0, tzinfo=timezone.utc)
+
+    class _BadDelta(datetime):
+        def __sub__(self, other):
+            raise OverflowError("span overflow")
+
+    monkeypatch.setattr(
+        argon_evidence,
+        "_aware",
+        lambda v: _BadDelta(2026, 11, 22, 0, 0, tzinfo=timezone.utc) if v == "last" else fake_since,
+    )
+    assert _span_proves({"absent_since": "since", "last_reading": "last", "readings_absent": 5}) is False
+
+
+def test_record_readings_rejects_invalid_paths(tmp_path):
+    from pathlib import Path
+
+    from aiuse.analysis.argon_evidence import _write
+
+    class _BytesPath:
+        def __fspath__(self) -> bytes:
+            return b"argon.json"
+
+    class _BadPath:
+        def __fspath__(self):
+            raise TypeError("bad fspath")
+
+    invalid_paths = [
+        b"argon.json",
+        f"{tmp_path}/bad\x00.json",
+        "~",
+        "~/argon.json",
+        Path("~/argon.json"),
+        "",
+        "   ",
+        123,
+        _BytesPath(),
+        _BadPath(),
+    ]
+    for bad in invalid_paths:
+        assert record_readings([_reading(0, FLASH)], now=T0, path=bad) == {}
+    assert not store_path().exists()
+    assert _write(Path(f"{tmp_path}/bad\x00.json"), {}) is False
+    bad_nan_target = tmp_path / "nan.json"
+    assert _write(bad_nan_target, {"k": float("nan")}) is False
+    assert not bad_nan_target.exists()
+    assert [p.name for p in tmp_path.iterdir() if p.name.endswith(".tmp")] == []
+
+
+def test_store_path_ignores_blank_nul_and_unexpanded_tilde_overrides(tmp_path, monkeypatch):
+    import os
+    from pathlib import Path
+
+    from aiuse.analysis.argon_evidence import _FALLBACK_STORE
+
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    monkeypatch.setenv("HOME", str(fake_home))
+    default_expected = fake_home / ".local" / "state" / "aiuse" / "argon-evidence.json"
+
+    for bad in ("", "   "):
+        monkeypatch.setenv("AIUSE_ARGON_EVIDENCE_STORE", bad)
+        assert store_path() == default_expected
+
+    with monkeypatch.context() as ctx:
+        fake_env = {**dict(os.environ), "AIUSE_ARGON_EVIDENCE_STORE": f"{tmp_path}/a\x00b.json"}
+        ctx.setattr(os, "environ", fake_env)
+        assert store_path() == default_expected
+
+    padded = tmp_path / "custom.json"
+    monkeypatch.setenv("AIUSE_ARGON_EVIDENCE_STORE", f"  {padded}  ")
+    assert store_path() == padded
+
+    monkeypatch.setenv("AIUSE_ARGON_EVIDENCE_STORE", "~/custom-argon.json")
+    assert store_path() == fake_home / "custom-argon.json"
+
+    monkeypatch.setattr(Path, "expanduser", lambda self: self)
+    assert store_path() == _FALLBACK_STORE
+
+    def _raise_runtime(self):
+        raise RuntimeError("no home")
+
+    monkeypatch.setattr(Path, "expanduser", _raise_runtime)
+    assert store_path() == _FALLBACK_STORE
+
+
+def test_account_key_and_window_guards_handle_non_str_provider_and_account():
+    from aiuse.analysis.argon_evidence import UNNAMED_ACCOUNT_KEY, has_gemini_window
+
+    for bad_account in (None, 123, True, ["acct"], {"name": "acct"}):
+        assert account_key("antigravity", bad_account) == UNNAMED_ACCOUNT_KEY
+    assert account_key(123, "acct") == account_key("", "acct")
+
+    class _SpoofStr:
+        def __str__(self) -> str:
+            return "antigravity"
+
+    assert argon_hidden({123: "x", None: "y", _SpoofStr(): "z"}) is False
+    assert (
+        has_argon_window([{"label": 123, "window_id": ["bad"], "pool_family": object()}, ARGON], provider=123) is True
+    )
+    assert has_gemini_window([{"label": 123, "window_id": None, "pool_family": 42}], provider=None) is False
+    for bad_windows in ("Gemini weekly", b"Gemini weekly", bytearray(b"x"), memoryview(b"x"), ARGON, 123, None):
+        assert has_argon_window(bad_windows) is False
+
+
+def test_record_readings_and_windows_reject_non_iterable_str_mapping_and_non_mapping_entries():
+    for bad_accounts in (
+        "antigravity",
+        b"abc",
+        bytearray(b"abc"),
+        memoryview(b"abc"),
+        {"provider": "antigravity"},
+        123,
+        None,
+    ):
+        assert record_readings(bad_accounts, now=T0) == {}
+    assert not store_path().exists()
+    assert not store_path().with_name(store_path().name + ".lock").exists()
+
+    key = account_key("antigravity", "acct")
+    mixed = [
+        "bad",
+        None,
+        42,
+        {"provider": 123, "account": "other", "windows": [FLASH]},
+        {**_reading(0, FLASH, account="bad-win"), "windows": "Gemini weekly"},
+        {**_reading(0, FLASH, account="map-win"), "windows": FLASH},
+        _reading(0, FLASH),
+    ]
+    proven = record_readings(mixed, now=T0)
+    assert proven[key] is False
+    assert proven[account_key("antigravity", "bad-win")] is False
+    assert proven[account_key("antigravity", "map-win")] is False
+    assert set(json.loads(store_path().read_text())["accounts"]) == {key}
+
+
+def test_judge_guards_corrupt_readings_absent_before_increment(monkeypatch):
+    from aiuse.analysis import argon_evidence
+
+    key = account_key("antigravity", "acct")
+    for bad_count in ("bad", -3, True, None):
+        monkeypatch.setattr(
+            argon_evidence,
+            "_load",
+            lambda _path, _now, count=bad_count: {
+                key: {
+                    "absent_since": (T0 - timedelta(hours=8)).isoformat(),
+                    "last_reading": (T0 - timedelta(hours=1)).isoformat(),
+                    "readings_absent": count,
+                    "argon_last_seen": None,
+                }
+            },
+        )
+        record_readings([_reading(0, FLASH)], now=T0)
+        saved = json.loads(store_path().read_text())["accounts"][key]
+        assert saved["readings_absent"] == 1
+
+
+def test_store_lock_refuses_symlink_and_closes_fd_when_lock_un_fails(tmp_path, monkeypatch):
+    import fcntl
+    import os
+
+    from aiuse.analysis.argon_evidence import _store_lock
+
+    target = tmp_path / "real.txt"
+    target.write_text("keep", encoding="utf-8")
+    os.chmod(target, 0o644)
+    store = tmp_path / "store.json"
+    lock = store.with_name(store.name + ".lock")
+    lock.symlink_to(target)
+
+    with _store_lock(store):
+        pass
+    assert lock.is_symlink()
+    assert target.read_text(encoding="utf-8") == "keep"
+    assert os.stat(target).st_mode & 0o777 == 0o644
+
+    lock.unlink()
+    os.mkfifo(lock)
+    with _store_lock(store):
+        pass
+    lock.unlink()
+
+    closed: list[int] = []
+    opened: list[int] = []
+    real_open = os.open
+    real_flock = fcntl.flock
+    real_close = os.close
+
+    def spy_open(*args, **kwargs):
+        fd = real_open(*args, **kwargs)
+        opened.append(fd)
+        return fd
+
+    def fail_unlock(fd, op):
+        if op == fcntl.LOCK_UN:
+            raise OSError("unlock failed")
+        return real_flock(fd, op)
+
+    def spy_close(fd):
+        closed.append(fd)
+        return real_close(fd)
+
+    monkeypatch.setattr(os, "open", spy_open)
+    monkeypatch.setattr(fcntl, "flock", fail_unlock)
+    monkeypatch.setattr(os, "close", spy_close)
+    with _store_lock(store):
+        pass
+    assert len(opened) == 1
+    assert closed == opened
+
+
+def test_write_uses_unique_tmp_files_ending_in_tmp(monkeypatch):
+    import os
+
+    from aiuse.analysis.argon_evidence import _write
+
+    stale = store_path().with_name(f".{store_path().name}.{os.getpid()}.tmp")
+    stale.write_text("stale", encoding="utf-8")
+
+    names: list[str] = []
+    real_replace = os.replace
+
+    def spy_replace(src, dst):
+        names.append(os.path.basename(src))
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", spy_replace)
+    assert _write(store_path(), {"a": {"readings_absent": 1}}) is True
+    assert _write(store_path(), {"a": {"readings_absent": 2}}) is True
+    assert len(names) == 2
+    assert names[0] != names[1]
+    assert all(name.endswith(".tmp") for name in names)
+    assert stale.read_text(encoding="utf-8") == "stale"
+    assert [p.name for p in store_path().parent.iterdir() if p.name.endswith(".tmp")] == [stale.name]
+
+
+def test_store_path_helpers_reject_tilde_user_empty_home_leading_space_and_unexpanded_expanduser(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    from aiuse.analysis.argon_evidence import _FALLBACK_STORE, _expand_store_path, _resolve_store_path
+
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    monkeypatch.setenv("HOME", str(fake_home))
+    default_expected = fake_home / ".local" / "state" / "aiuse" / "argon-evidence.json"
+
+    assert _resolve_store_path("~nosuchuser/argon.json") is None
+    assert _expand_store_path("~nosuchuser/argon.json") is None
+    monkeypatch.setenv("AIUSE_ARGON_EVIDENCE_STORE", "~nosuchuser/argon.json")
+    assert store_path() == default_expected
+
+    assert _resolve_store_path("  ~/argon.json") is None
+    assert _expand_store_path("  ~/argon.json") is None
+    monkeypatch.setenv("AIUSE_ARGON_EVIDENCE_STORE", "  ~/argon.json")
+    assert store_path() == default_expected
+
+    monkeypatch.setenv("HOME", "")
+    assert _resolve_store_path("~/argon.json") is None
+    assert _expand_store_path("~/argon.json") is None
+    monkeypatch.setenv("AIUSE_ARGON_EVIDENCE_STORE", "~/argon.json")
+    assert store_path() == _FALLBACK_STORE
+
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setattr(Path, "expanduser", lambda _self: Path("~still-unexpanded/argon.json"))
+    assert _expand_store_path("~/argon.json") is None
+    assert _expand_store_path("~nosuchuser/argon.json") is None
+    assert _resolve_store_path("~/argon.json") is None
+    assert _resolve_store_path("~nosuchuser/argon.json") is None
+    monkeypatch.setenv("AIUSE_ARGON_EVIDENCE_STORE", "~/argon.json")
+    assert store_path() == _FALLBACK_STORE
+
+    for exc_type in (ValueError, OSError):
+
+        def _raise(_self, _exc=exc_type):
+            raise _exc("bad home")
+
+        monkeypatch.setattr(Path, "expanduser", _raise)
+        assert _expand_store_path("~/argon.json") is None
+        assert store_path() == _FALLBACK_STORE
+
+
+def test_load_refuses_symlink_pointing_to_valid_store(tmp_path):
+    from aiuse.analysis.argon_evidence import _load
+
+    key = account_key("antigravity", "acct")
+    valid_payload = json.dumps(
+        {
+            "schema_version": 1,
+            "accounts": {
+                key: {
+                    "absent_since": (T0 - timedelta(hours=9)).isoformat(),
+                    "last_reading": (T0 - timedelta(hours=1)).isoformat(),
+                    "readings_absent": 3,
+                }
+            },
+        }
+    )
+    target = tmp_path / "real.json"
+    target.write_text(valid_payload, encoding="utf-8")
+    assert key in _load(target, T0)
+
+    link = tmp_path / "link.json"
+    link.symlink_to(target)
+    assert _load(link, T0) == {}
+    assert link.is_symlink()
